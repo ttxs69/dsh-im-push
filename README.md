@@ -25,7 +25,7 @@
   name: dsh-im-push
   inject: [im]
   config:
-    bot: qq:1906645236          # dsh-im 的 bot id：<platform>:<appId>，不是 im_connector.json 里的 bot-… 存储 id
+    bot: qq:<appId>             # dsh-im 的 bot id：<platform>:<appId>，不是 im_connector.json 里的 bot-… 存储 id
     ownerOpenId: XXXX          # 该 bot 的 owner openid（~/.dsh/storages/im_connector.json → bots.<id>.owner）
     preset: im-push            # 只推这个预设的会话
 ```
@@ -63,7 +63,7 @@
 
 ## 文件
 
-- `$DSH_HOME/logs/im-push.jsonl`：每行一个事件（loaded / turn / send / result / retry / circuit / budget / pause / skip / quiet / cooldown / error）。
+- `$DSH_HOME/logs/im-push.jsonl`：每行一个事件，`ts` 是 epoch 毫秒。loaded / turn / send / result / retry / circuit / hold（reason=quiet|cooldown|circuit）/ digest / digest-dropped / truncated / budget / pause / resume / rollover / skip / hint / error。不含正文、openid、chat key。
 - `$DSH_HOME/im-push/state.json`（0600，目录 0700）：当天计数、最近 10 条、held、boundTo、circuitOpenAt、paused 任务 id、holder pid。损坏或被另一个活着的进程持有时拒绝加载并记 error，不猜预算。
 
 ## 宿主侧留存
@@ -72,7 +72,27 @@ dsh-im 会把 bot 收发的每条消息明文写进 `~/.dsh/storages/im_messages
 
 ## 验证
 
-`npm test`（node --test，无依赖）。隔离宿主 e2e：
+## 排障
+
+日志在 `$DSH_HOME/logs/im-push.jsonl`，先看最后一行 `loaded`：它带 held 条数、熔断开关、被暂停的任务数。常用查询：
+
+```sh
+tail -1 ~/.dsh/logs/im-push.jsonl            # loaded：preset / bound / held / circuit / paused
+grep '"event":"skip"' ~/.dsh/logs/im-push.jsonl | tail -5   # 为什么没发：reason 字段
+grep -E '"event":"(circuit|budget|pause|resume)"' ~/.dsh/logs/im-push.jsonl | tail -10
+cat ~/.dsh/im-push/state.json | jq '{day, held: (.held|length), circuitOpenAt, paused}'
+```
+
+| 现象 | 看哪里 |
+|---|---|
+| 一条都没发 | loaded 的 bound 是否 true；skip 的 reason：unbound / no-chat / quiet / budget / daily-limit |
+| 该来的没来 | turn 行的 reason（当天 token 与 turn 数）；pause 行（任务被暂停） |
+| 发了但 QQ 没收到 | result 行 outcome：failed:refused（用户关了主动消息）/ failed:too-long / uncertain |
+| 一直合并不发 | hold 行的 reason；digest-dropped 表示发失败已放回 |
+
+## 验证
+
+`npm test`（tsc --noEmit + node --test；开发依赖只有 typescript 和 @types/node）。隔离宿主 e2e：
 
 ```sh
 DSH_HOME=/tmp/im-push-home dsh web --patch spike/e2e.patch.yml --port 3139 --no-open

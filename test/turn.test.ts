@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { scheduleIdOf, textOf, TurnTracker } from '../src/turn.ts'
+import { textOf, TurnTracker } from '../src/turn.ts'
 
 const s = { id: 's1', header: { agentPreset: 'p' } }
 const foreign = { id: 's2', header: { agentPreset: 'other' } }
@@ -28,7 +28,6 @@ test('completed turn yields last non-interrupted text and summed input tokens', 
   assert.equal(out.text, 'final')
   assert.equal(out.inputTokens, 30)
   assert.equal(out.turn, 7)
-  assert.equal(out.scheduleId, 'schedule-abc')
   assert.equal(tr.observe(s, { type: 'turn/end', data: { reason: { kind: 'completed' } } }), undefined, 'no state after end')
 })
 
@@ -62,6 +61,4 @@ test('tokens follow the host caliber: attempt and message of one step count once
 test('helpers', () => {
   assert.equal(textOf([{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }, { type: 'image' }]), 'ab')
   assert.equal(textOf('str'), '')
-  assert.equal(scheduleIdOf(reminder('schedule-1f')), 'schedule-1f')
-  assert.equal(scheduleIdOf('nope'), undefined)
 })

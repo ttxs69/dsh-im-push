@@ -5,7 +5,6 @@ export interface TrackedTurn {
   lastText: string
   /** step -> largest uncached input seen for that step (attempt and message events both report it). */
   steps: Map<number, number>
-  scheduleId?: string
 }
 
 export interface SessionLike {
@@ -45,12 +44,6 @@ function charge(t: TrackedTurn, step: number | undefined, usage: any): void {
   t.steps.set(key, Math.max(t.steps.get(key) ?? 0, n))
 }
 
-/** schedule-reminder user messages carry the task id in their text. */
-export function scheduleIdOf(text: string): string | undefined {
-  const m = /schedule_id_json: "(schedule-[0-9a-f-]+)"/.exec(text)
-  return m?.[1]
-}
-
 /**
  * Accumulates one managed session's events and yields a TurnOutcome on every turn end.
  * A non-completed turn yields completed=false with empty text so the caller still charges its tokens.
@@ -85,10 +78,6 @@ export class TurnTracker {
     }
     const t = this.turns.get(session.id)
     if (!t) return undefined
-    if (event.type === 'user/message') {
-      if (d?.source?.kind === 'schedule') t.scheduleId = scheduleIdOf(textOf(d?.content))
-      return undefined
-    }
     if (event.type === 'assistant/attempt') {
       charge(t, d.step, streamUsage(d.stream))
       return undefined
@@ -109,7 +98,6 @@ export class TurnTracker {
         completed,
         text: completed ? t.lastText : '',
         inputTokens: [...t.steps.values()].reduce((a, b) => a + b, 0),
-        scheduleId: t.scheduleId,
       }
     }
     return undefined

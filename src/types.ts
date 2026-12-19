@@ -41,7 +41,6 @@ export interface PushState {
   /** Held across rollover: content already paid for must not vanish at midnight. */
   held: HeldItem[]
   circuitOpenAt?: number
-  probeSeq: number
   /** Schedule ids this plugin paused, by reason; resumed when the reason clears. */
   paused: { budget: string[]; circuit: string[] }
   /** Sessions created with the managed preset (ids only), so session-target schedules can be matched. */
@@ -63,7 +62,6 @@ export interface TurnOutcome {
   completed: boolean
   text: string
   inputTokens: number
-  scheduleId?: string
 }
 
 export type Decision =
@@ -90,5 +88,10 @@ export interface EventRecord {
   reason?: string
   outcome?: string
   chars?: number
+  /** Held items in a digest, or the held item dropped to make room (its ts). */
+  items?: number
+  ts_of?: number
+  /** Characters cut from a pushed text. */
+  truncated?: number
   level?: 'info' | 'warn' | 'error'
 }

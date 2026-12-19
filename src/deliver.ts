@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { RECENT_MAX } from './state.ts'
 import type { EventRecord, PushState, SendResultLike, Sender } from './types.ts'
 
 export const bodyHash = (text: string): string => createHash('sha256').update(text).digest('hex')
@@ -42,8 +43,9 @@ export function errorTag(result: SendResultLike | undefined, thrown: unknown): s
   }
   // Host error sentences may echo ids or the message body; the log gets the classification only.
   if (result?.status === 'confirmed') return 'confirmed'
-  if (isRefused(result ?? {})) return 'failed:refused'
-  if (isTooLong(result ?? {})) return 'failed:too-long'
+  const r: SendResultLike = result ?? { status: 'failed' }
+  if (isRefused(r)) return 'failed:refused'
+  if (isTooLong(r)) return 'failed:too-long'
   if (RATE_LIMIT.test(hay(result ?? { status: 'failed' }))) return 'failed:rate-limit'
   return `failed:${result?.status ?? 'unknown'}`
 }
@@ -92,7 +94,7 @@ export async function deliver(deps: DeliverDeps, op: string, text: string): Prom
       state.day.lastConfirmedAt = deps.now()
       state.day.refusedStreak = 0
       state.day.recent.push({ hash: bodyHash(body), ts: state.day.lastConfirmedAt })
-      if (state.day.recent.length > 10) state.day.recent.splice(0, state.day.recent.length - 10)
+      if (state.day.recent.length > RECENT_MAX) state.day.recent.splice(0, state.day.recent.length - RECENT_MAX)
       record(id, 'confirmed')
       return
     }

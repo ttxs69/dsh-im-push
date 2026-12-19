@@ -84,7 +84,7 @@ test('binding is to the configured recipient: a second push inside cooldown is h
   await new Promise((r) => setTimeout(r, 10))
   h.turn('s2', 'b')
   assert.equal(h.sent.length, 1, 'cooldown holds the second one')
-  assert.equal(h.log().at(-1)?.event, 'cooldown')
+  assert.deepEqual([h.log().at(-1)?.event, h.log().at(-1)?.reason], ['hold', 'cooldown'])
   assert.equal(h.sent.length, 1)
 })
 
@@ -95,7 +95,7 @@ test('circuit close resumes the tasks the circuit paused', async (t) => {
   h.dispose()
   const h2 = host(t, { cooldownMinutes: 0 }, [{ id: 'sched-1', target: { kind: 'new_once', create: { agentPreset: 'p' } } }], (home) => {
     mkdirSync(join(home, 'im-push'), { recursive: true })
-    writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, probeSeq: 0, day: { date: '2026-12-20', count: 0, recent: [], inputTokens: 0, turns: 0, refusedStreak: 0 }, held: [], circuitOpenAt: Date.now(), paused: { budget: [], circuit: ['sched-1'] }, sessions: [] }))
+    writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, day: { date: '2026-12-20', count: 0, recent: [], inputTokens: 0, turns: 0, refusedStreak: 0 }, held: [], circuitOpenAt: Date.now(), paused: { budget: [], circuit: ['sched-1'] }, sessions: [] }))
   })
   h2.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
   await new Promise((r) => setTimeout(r, 10))
@@ -229,4 +229,31 @@ test('when held is full the oldest item is dropped and the newest kept', (t) => 
   assert.equal(held.length, 5)
   assert.equal(held.at(-1).text, 'held 6')
   assert.ok(h.log().some((l: any) => l.event === 'skip' && l.reason === 'held-dropped'))
+})
+
+test('a resume the host does not apply keeps the id for the next attempt', async (t) => {
+  const h = host(t, {})
+  h.dispose()
+  writeFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), JSON.stringify({ version: 1, day: { date: '2026-12-20', count: 0, recent: [], inputTokens: 0, turns: 0, refusedStreak: 0 }, held: [], circuitOpenAt: Date.now(), paused: { budget: [], circuit: ['sched-gone'] }, sessions: [], scanned: { budget: '', circuit: '' } }))
+  const handlers = new Map<string, (...a: any[]) => void>()
+  const edits: any[] = []
+  const ctx: any = { ...h.ctx, on: (e: string, f: (...a: any[]) => void) => { handlers.set(e, f); return () => {} }, effect: (body: () => () => void) => body(), get: () => ({ edit: async (r: any) => { edits.push(r); return { id: r.id, code: 'schedule_not_found' } }, list: async () => ({ items: [] }) }) }
+  apply(ctx, ctx.config)
+  handlers.get('im/stored')!({ chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(edits[0]?.patch?.active, true)
+  const st = JSON.parse(readFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), 'utf8'))
+  assert.deepEqual(st.paused.circuit, ['sched-gone'], 'a missed resume is not forgotten')
+  assert.ok(h.log().some((l: any) => l.event === 'loaded' && /circuit=open/.test(l.reason)))
+})
+
+test('a digest in flight at dispose is written back to the state file', async (t) => {
+  const h = host(t, { quietHours: '00:00-23:59' })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.turn('s1', 'held one', 'completed', 'sched-1')
+  h.ctx.im.send = () => new Promise(() => {})
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  await new Promise((r) => setTimeout(r, 10))
+  h.dispose()
+  assert.equal(h.state().held.length, 1, 'the disposer writes the in-flight items back')
 })

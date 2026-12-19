@@ -14,12 +14,13 @@ export const inject = ['im']
 
 export interface ContextLike {
   im?: {
-    send(chat: string, content: unknown, options?: { operationId?: string }): Promise<any>
+    send(chat: string, content: unknown, options?: { operationId?: string; quote?: string }): Promise<any>
     chat(key: string): unknown
   }
   get(name: string): any
   on(event: string, handler: (...args: any[]) => void): () => void
   effect(body: () => () => void): unknown
+  logger?: { error(...args: unknown[]): void }
   config: RawConfig
 }
 
@@ -69,6 +70,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
   } catch {
     /* not created yet */
   }
+  let logBroken = false
   const emit: Emit = (rec: EventRecord) => {
     try {
       const fd = openSync(logPath, 'a', 0o600)
@@ -78,7 +80,15 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
         closeSync(fd)
       }
     } catch {
-      /* logging must never break delivery */
+      // Logging must never break delivery; say once through the host logger so a dead log file is not silent.
+      if (!logBroken) {
+        logBroken = true
+        try {
+          ctx.logger?.error('im-push: cannot write its log file; events continue without a trace')
+        } catch {
+          /* nothing left */
+        }
+      }
     }
   }
   const now = () => Date.now()
@@ -129,7 +139,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
   /** Passive replies are allowed only inside the platform window after the owner's last message (QQ: 60 min, 4 replies). */
   const PASSIVE_WINDOW_MS = 55 * 60_000
   const quoteFor = (): string | undefined => (state.inbound && now() - state.inbound.at < PASSIVE_WINDOW_MS ? state.inbound.key : undefined)
-  const send = (op: string, text: string, session?: string, turn?: number, quote?: string): Promise<void> =>
+  const send = (op: string, text: string, session?: string, turn?: number, quote?: string): Promise<boolean> =>
     deliver(
       {
         send: (id, body) => ctx.im!.send(key, body, quote === undefined ? { operationId: id } : { operationId: id, quote }),
@@ -160,20 +170,32 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
     if (state.held.length === 0) return
     if (state.boundTo !== key || ctx.im!.chat(key) === undefined) return
     const held = state.held.splice(0, state.held.length)
+    inFlight = held
     const text = digestText(held, config.maxChars)
     const op = digestOp({ ...state, held }, now(), config.timeZone)
     emit({ ts: now(), event: 'digest', op, items: held.length, chars: text.length })
     void send(op, text).then((reached) => {
+      inFlight = undefined
       if (!reached) {
         state.held.unshift(...held.filter((h) => !state.held.includes(h)))
         if (state.held.length > HELD_MAX) state.held.splice(HELD_MAX, state.held.length - HELD_MAX)
         emit({ ts: now(), event: 'digest-dropped', op, items: held.length, level: 'warn' })
+      }
+      if (disposed) {
+        // The disposer already wrote the file without these items; write them back or they vanish.
+        try {
+          saveState(statePath, state)
+        } catch {
+          /* last write */
+        }
       }
       save()
     })
   }
 
   /** Held content must not wait for the next turn: wake at the next moment the gate could open. */
+  /** Held items handed to a send that has not settled; the disposer puts them back. */
+  let inFlight: PushState['held'] | undefined
   let releaseTimer: ReturnType<typeof setTimeout> | undefined
   const scheduleRelease = (): void => {
     if (releaseTimer !== undefined) {
@@ -194,18 +216,27 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
     timers.add(releaseTimer)
   }
 
-  const editTasks = async (ids: readonly string[], patch: { active: boolean }, why: string): Promise<void> => {
+  /** Edit tasks; returns the ids the host did not change, so a resume can keep them. */
+  const editTasks = async (ids: readonly string[], patch: { active: boolean }, why: string): Promise<string[]> => {
     const schedule = ctx.get('schedule')
     if (!schedule?.edit) {
-      emit({ ts: now(), event: 'pause', reason: 'no-schedule-service', level: 'error' })
-      return
+      if (!warnedNoSchedule) {
+        warnedNoSchedule = true
+        emit({ ts: now(), event: 'pause', reason: 'no-schedule-service', level: 'error' })
+      }
+      return [...ids]
     }
+    const missed: string[] = []
     for (const id of ids) {
       const r: any = await schedule.edit({ id, action: 'update', patch })
       const ok = r?.id === id && r.code === undefined
+      if (!ok) missed.push(id)
       emit({ ts: now(), event: patch.active ? 'resume' : 'pause', reason: ok ? `${why}` : `edit-miss:${r?.code ?? 'unknown'}`, op: id, level: ok ? 'warn' : 'error' })
     }
+    return missed
   }
+
+  let warnedNoSchedule = false
 
   /** Pause every active schedule that feeds this preset, once per reason per day. Ids are kept so resume can undo exactly these. */
   const pauseAll = (why: PauseReason): void => {
@@ -224,8 +255,10 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
         }
         state.scanned[why] = state.day.date
         const ids = tasks.filter((task: any) => targetsPreset(task, config.preset, state.sessions)).map((task: any) => String(task.id))
-        await editTasks(ids, { active: false }, `paused:${why}`)
-        state.paused[why] = ids
+        const missed = await editTasks(ids, { active: false }, `paused:${why}`)
+        // Only tasks the host really paused are ours to resume; the misses are reported and left alone.
+        state.paused[why] = ids.filter((id) => !missed.includes(id))
+        if (ids.length === 0) emit({ ts: now(), event: 'pause', reason: 'no-schedule-matches-preset' })
         save()
       })
       .catch((e: any) => emit({ ts: now(), event: 'pause', reason: `edit-failed:${redact(String(e?.message ?? e))}`, level: 'error' }))
@@ -234,9 +267,12 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
   const resumeAll = (why: PauseReason): void => {
     const ids = state.paused[why]
     if (ids.length === 0) return
-    state.paused[why] = []
     state.scanned[why] = ''
-    void editTasks(ids, { active: true }, `resumed:${why}`).then(save)
+    void editTasks(ids, { active: true }, `resumed:${why}`).then((missed) => {
+      // A failed resume must not orphan a paused task: keep its id for the next attempt.
+      state.paused[why] = missed
+      save()
+    })
   }
 
   /** New calendar day: counters reset, budget-paused tasks go back on, held content goes out. */
@@ -264,6 +300,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
       turn: outcome.turn,
       chars: outcome.text.length,
       outcome: `${outcome.completed ? 'completed' : 'incomplete'}:${outcome.inputTokens}t`,
+      reason: `day ${state.day.inputTokens}/${config.dailyInputTokens}t turns ${state.day.turns}/${config.maxTurnsPerDay}`,
     })
     const paid = overBudget(state, config)
     if (paid) {
@@ -286,6 +323,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
       paid,
     })
     if (decision.kind === 'send') {
+      if (decision.truncated > 0) emit({ ts: now(), event: 'truncated', session: outcome.sessionId, turn: outcome.turn, truncated: decision.truncated })
       void send(decision.op, decision.text, outcome.sessionId, outcome.turn, quoteFor())
     } else if (decision.kind === 'hold') {
       if (state.held.length >= HELD_MAX) {
@@ -293,7 +331,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
         emit({ ts: now(), event: 'skip', reason: 'held-dropped', session: outcome.sessionId, turn: outcome.turn, ts_of: dropped?.ts })
       }
       state.held.push({ text: outcome.text.slice(0, config.maxChars), ts: now(), reason: decision.reason })
-      emit({ ts: now(), event: decision.reason, session: outcome.sessionId, turn: outcome.turn, reason: 'held' })
+      emit({ ts: now(), event: 'hold', session: outcome.sessionId, turn: outcome.turn, reason: decision.reason })
       scheduleRelease()
     } else {
       emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: decision.reason })
@@ -333,8 +371,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
           return
         }
         state.circuitOpenAt = undefined
-        state.probeSeq += 1
-        emit({ ts: now(), event: 'circuit', outcome: 'closed-by-inbound', op: `push:probe:${state.probeSeq}` })
+        emit({ ts: now(), event: 'circuit', outcome: 'closed-by-inbound' })
         resumeAll('circuit')
         save()
         releaseHeld()
@@ -363,6 +400,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
     scheduleMidnight()
     return () => {
       disposed = true
+      if (inFlight !== undefined) {
+        // Settles after this instance is gone: put the items back before the final write.
+        state.held.unshift(...inFlight)
+        inFlight = undefined
+      }
       offEvent()
       offStored()
       offDisposed()
@@ -376,5 +418,9 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
     }
   })
   save()
-  emit({ ts: now(), event: 'loaded', reason: `preset=${config.preset} bound=${state.boundTo === key}` })
+  emit({
+    ts: now(),
+    event: 'loaded',
+    reason: `preset=${config.preset} bound=${state.boundTo === key} held=${state.held.length} circuit=${state.circuitOpenAt === undefined ? 'closed' : 'open'} pausedBudget=${state.paused.budget.length} pausedCircuit=${state.paused.circuit.length} day=${state.day.date}`,
+  })
 }

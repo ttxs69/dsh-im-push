@@ -3,15 +3,16 @@ import { dirname } from 'node:path'
 import { dateKey } from './quiet.ts'
 import type { DayState, PushState } from './types.ts'
 
-export const RECENT_MAX = 10
 export const HELD_MAX = 5
+/** Confirmed bodies kept for the 60-minute duplicate check. */
+export const RECENT_MAX = 10
 
 export function emptyDay(date: string): DayState {
   return { date, count: 0, recent: [], inputTokens: 0, turns: 0, refusedStreak: 0 }
 }
 
 export function emptyState(date = ''): PushState {
-  return { version: 1, day: emptyDay(date), held: [], probeSeq: 0, paused: { budget: [], circuit: [] }, sessions: [], scanned: { budget: '', circuit: '' } }
+  return { version: 1, day: emptyDay(date), held: [], paused: { budget: [], circuit: [] }, sessions: [], scanned: { budget: '', circuit: '' } }
 }
 
 /** Fill fields an older or hand-edited file may lack, so later code never sees undefined arrays. */
@@ -29,7 +30,6 @@ export function normalize(parsed: PushState): PushState {
       refusedStreak: num(day.refusedStreak),
     },
     held: Array.isArray(parsed.held) ? parsed.held.filter((h) => typeof h?.text === 'string') : [],
-    probeSeq: num(parsed.probeSeq),
     paused: {
       budget: ids((parsed as any).paused?.budget),
       circuit: ids((parsed as any).paused?.circuit),
@@ -106,12 +106,10 @@ export function saveState(file: string, state: PushState): void {
 export function rollover(state: PushState, now: number, tz: string): boolean {
   const today = dateKey(now, tz)
   if (state.day.date === today) return false
-  const yesterday = state.day.date === '' ? '' : ` (${state.day.date})`
   const prev = state.day
   state.day = emptyDay(today)
   // A push sent just before midnight still anchors the cooldown and the duplicate window.
   state.day.lastConfirmedAt = prev.lastConfirmedAt
   state.day.recent = prev.recent.filter((r) => now - r.ts < 60 * 60_000)
-  void yesterday
   return true
 }

@@ -11,7 +11,7 @@ const tz = 'UTC'
 // 2026-12-20T12:00:00Z, outside 22:00-08:00
 const DAY = Date.UTC(2026, 11, 20, 12, 0, 0)
 const config = resolveConfig({ bot: 'stub:1', ownerOpenId: 'o', preset: 'p', timeZone: tz, quietHours: '22:00-08:00' })
-const outcome = (text: string): TurnOutcome => ({ sessionId: 's1', turn: 1, completed: true, text, inputTokens: 100, endedAt: DAY })
+const outcome = (text: string): TurnOutcome => ({ sessionId: 's1', turn: 1, completed: true, text, inputTokens: 100 })
 const fresh = (): PushState => emptyState('2026-12-20')
 const ok = { hasChat: true, bound: true }
 

@@ -5,6 +5,11 @@
   "type": "module",
   "description": "Push the final text of dedicated DSH sessions to the owner's IM chat after code-level gates",
   "scripts": {
-    "test": "node --test test/"
+    "test": "npm run check && node --test test/",
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
   }
 }
