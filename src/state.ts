@@ -43,6 +43,8 @@ export function normalize(parsed: PushState): PushState {
   }
   const h = holder((parsed as any).holder)
   if (h) next.holder = h
+  const ib = (parsed as any).inbound
+  if (typeof ib?.key === 'string' && typeof ib.at === 'number') next.inbound = { key: ib.key, at: ib.at }
   return next
 }
 
@@ -105,7 +107,11 @@ export function rollover(state: PushState, now: number, tz: string): boolean {
   const today = dateKey(now, tz)
   if (state.day.date === today) return false
   const yesterday = state.day.date === '' ? '' : ` (${state.day.date})`
+  const prev = state.day
   state.day = emptyDay(today)
+  // A push sent just before midnight still anchors the cooldown and the duplicate window.
+  state.day.lastConfirmedAt = prev.lastConfirmedAt
+  state.day.recent = prev.recent.filter((r) => now - r.ts < 60 * 60_000)
   void yesterday
   return true
 }

@@ -1,7 +1,8 @@
+import { bodyHash } from '../src/deliver.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { resolveConfig } from '../src/config.ts'
-import { canRelease, decide, digestText, isSilent, overBudget, truncate } from '../src/gate.ts'
+import { canRelease, decide, digestText, isSilent, nextReleaseAt, overBudget, truncate } from '../src/gate.ts'
 import { parseQuietHours } from '../src/quiet.ts'
 import { emptyDay, emptyState } from '../src/state.ts'
 import type { PushState, TurnOutcome } from '../src/types.ts'
@@ -9,7 +10,7 @@ import type { PushState, TurnOutcome } from '../src/types.ts'
 const tz = 'UTC'
 // 2026-12-20T12:00:00Z, outside 22:00-08:00
 const DAY = Date.UTC(2026, 11, 20, 12, 0, 0)
-const config = resolveConfig({ bot: 'b', ownerOpenId: 'o', preset: 'p', timeZone: tz, quietHours: '22:00-08:00' })
+const config = resolveConfig({ bot: 'stub:1', ownerOpenId: 'o', preset: 'p', timeZone: tz, quietHours: '22:00-08:00' })
 const outcome = (text: string): TurnOutcome => ({ sessionId: 's1', turn: 1, completed: true, text, inputTokens: 100, endedAt: DAY })
 const fresh = (): PushState => emptyState('2026-12-20')
 const ok = { hasChat: true, bound: true }
@@ -45,7 +46,7 @@ test('decision order', () => {
   st.day.lastConfirmedAt = DAY - 10 * 60_000
   assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true }), { kind: 'hold', reason: 'cooldown' })
   delete st.day.lastConfirmedAt
-  st.day.recent.push({ text: 'a', ts: 0 })
+  st.day.recent.push({ hash: bodyHash('a'), ts: 0 })
   assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true }), { kind: 'skip', reason: 'duplicate' })
   st.day.recent = []
   st.day.count = config.dailyLimit
@@ -57,9 +58,9 @@ test('decision order', () => {
 })
 
 test('disabled and no quiet hours', () => {
-  const off = resolveConfig({ enabled: false, bot: 'b', ownerOpenId: 'o', preset: 'p', timeZone: tz })
+  const off = resolveConfig({ enabled: false, bot: 'stub:1', ownerOpenId: 'o', preset: 'p', timeZone: tz })
   assert.equal(decide({ config: off, state: fresh(), now: DAY, outcome: outcome('a'), hasChat: true, bound: true }).kind, 'skip')
-  const noQuiet = resolveConfig({ bot: 'b', ownerOpenId: 'o', preset: 'p', timeZone: tz })
+  const noQuiet = resolveConfig({ bot: 'stub:1', ownerOpenId: 'o', preset: 'p', timeZone: tz })
   const NIGHT = Date.UTC(2026, 11, 20, 23, 0, 0)
   assert.equal(decide({ config: noQuiet, state: fresh(), now: NIGHT, outcome: outcome('a'), hasChat: true, bound: true }).kind, 'send')
 })
@@ -97,4 +98,32 @@ test('digest merges held items in order and truncates', () => {
   const big = digestText([{ text: 'x'.repeat(3000), ts: 1 }], 200)
   assert.ok(big.length <= 200 + 10)
   assert.match(big, /截断/)
+})
+
+test('digest text spends the budget per item and keeps the newest', () => {
+  const held = [1, 2, 3, 4].map((i) => ({ text: 'item' + i + ':' + 'x'.repeat(300), ts: i }))
+  const text = digestText(held, 500)
+  assert.ok(text.length <= 500, 'inside the limit: ' + text.length)
+  assert.match(text, /item4/)
+  assert.match(text, /item1/)
+  assert.match(text, /另有 \d+ 条放不下|…/)
+  const tiny = digestText(held, 60)
+  assert.match(tiny, /另有 4 条放不下/)
+})
+
+test('next release time follows quiet end, cooldown end and budget reset', () => {
+  const state = fresh()
+  // 23:00Z is inside quiet; it ends at 08:00Z next day
+  const night = Date.UTC(2026, 11, 20, 23, 0, 0)
+  assert.equal(nextReleaseAt(state, config, night), Date.UTC(2026, 11, 21, 8, 0, 0))
+  // daytime, nothing sent yet, circuit closed: nothing to wait for
+  assert.equal(nextReleaseAt(state, config, DAY), Number.POSITIVE_INFINITY)
+  // cooldown running
+  const cooling = fresh()
+  cooling.day.lastConfirmedAt = DAY - 10 * 60_000
+  assert.equal(nextReleaseAt(cooling, config, DAY), DAY + 20 * 60_000)
+  // daily limit reached: local midnight
+  const full = fresh()
+  full.day.count = config.dailyLimit
+  assert.equal(nextReleaseAt(full, config, DAY), Date.UTC(2026, 11, 21, 0, 0, 0))
 })

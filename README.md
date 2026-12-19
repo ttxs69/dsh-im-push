@@ -25,7 +25,7 @@
   name: dsh-im-push
   inject: [im]
   config:
-    bot: bot-xxxxxxxxxxxx      # 侧边栏「机器人」里的 bot id
+    bot: qq:1906645236          # dsh-im 的 bot id：<platform>:<appId>，不是 im_connector.json 里的 bot-… 存储 id
     ownerOpenId: XXXX          # 该 bot 的 owner openid（~/.dsh/storages/im_connector.json → bots.<id>.owner）
     preset: im-push            # 只推这个预设的会话
 ```
@@ -57,12 +57,18 @@
 - `operationId` 是 `push:<session>:<turn>`，宿主按它幂等；同 id 不同内容返回 conflict。
 - 发送结果只看宿主的英文句：拒收（`does not allow active messages` / `rejected messages from this bot` / …）、超长（`exceeds the platform length limit`）、限额（`quota exceeded` / `frequency limit exceeded`）。平台数字码不会出现在结果里。
 - 普通失败或限额：60 秒后重试一次（`…:r1`）；超长：截半重试一次。dropped / partial / uncertain 不重试。
-- 连续两次拒收开熔断，直到 owner 再发一条消息进来。
+- 合并消息在这几个时刻发出：静默期结束、冷却结束、当天额度在本地零点重置、owner 自己发来消息（此时作为被动回复，不看静默期）。合并发送失败或结果不确定时，内容放回队列等下一次，不会丢；合并队列最多 5 条，满了丢最旧的。
+- 连续两次拒收开熔断，直到 owner 再发一条消息进来；熔断解除后的合并以那条消息为引用（`quote`）发出，走被动回复。
+- owner 发消息后 55 分钟内的发送都带 `quote`，走 QQ 被动回复窗口（60 分钟 / 4 条）；其余是主动消息，需要用户没关「主动消息」开关。
 
 ## 文件
 
 - `$DSH_HOME/logs/im-push.jsonl`：每行一个事件（loaded / turn / send / result / retry / circuit / budget / pause / skip / quiet / cooldown / error）。
 - `$DSH_HOME/im-push/state.json`（0600，目录 0700）：当天计数、最近 10 条、held、boundTo、circuitOpenAt、paused 任务 id、holder pid。损坏或被另一个活着的进程持有时拒绝加载并记 error，不猜预算。
+
+## 宿主侧留存
+
+dsh-im 会把 bot 收发的每条消息明文写进 `~/.dsh/storages/im_messages.json`（保留 30 天），会话里的 agent 可用 `im_history` 读到。推送正文因此不只在本插件的 state 里，也在宿主的存储里；不想留下的内容不要让这个预设输出。
 
 ## 验证
 

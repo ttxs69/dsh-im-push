@@ -45,3 +45,25 @@ export function inQuiet(ms: number, range: QuietRange | undefined, tz: string): 
   if (range.startMin < range.endMin) return m >= range.startMin && m < range.endMin
   return m >= range.startMin || m < range.endMin
 }
+
+/** Start of the next local minute after `ms` at which inQuiet flips to false; undefined without quiet hours. */
+export function nextQuietEnd(ms: number, range: QuietRange | undefined, tz: string): number | undefined {
+  if (!range) return undefined
+  if (!inQuiet(ms, range, tz)) return undefined
+  // Walk forward in minute steps from the next minute; quiet ranges are at most 24h, so this is bounded.
+  const next = Math.floor(ms / 60_000) * 60_000 + 60_000
+  let t = next
+  for (let i = 0; i < 24 * 60 + 1; i++) {
+    if (!inQuiet(t, range, tz)) return t
+    t += 60_000
+  }
+  return next
+}
+
+/** Local midnight after `ms` in `tz`, as epoch ms. */
+export function nextLocalMidnight(ms: number, tz: string): number {
+  const next = Math.floor(ms / 60_000) * 60_000 + 60_000
+  let t = next
+  while (dateKey(t, tz) === dateKey(ms, tz)) t += 60_000
+  return t
+}

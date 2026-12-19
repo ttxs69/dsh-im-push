@@ -20,12 +20,13 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
   const edits: any[] = []
   let dispose: (() => void) | undefined
   let chatExists = true
+  let sendStatus = 'confirmed'
   const ctx: any = {
     im: {
-      chat: (key: string) => (chatExists && key === 'stub|user:owner' ? { key } : undefined),
+      chat: (key: string) => (chatExists && key === 'stub:1|user:owner' ? { key } : undefined),
       send: async (key: string, content: unknown, options: any) => {
         sent.push({ key, text: content, op: options?.operationId })
-        return { status: 'confirmed' }
+        return sendStatus === 'confirmed' ? { status: 'confirmed' } : { status: sendStatus, error: sendStatus === 'failed' ? 'this chat does not allow active messages' : undefined }
       },
     },
     get: (n: string) => n === 'schedule' ? {
@@ -34,7 +35,7 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
     } : undefined,
     on: (e: string, h: (...a: any[]) => void) => { handlers.set(e, h); return () => handlers.delete(e) },
     effect: (body: () => () => void) => { dispose = body(); return dispose },
-    config: { bot: 'stub', ownerOpenId: 'owner', preset: 'p', timeZone: 'UTC', ...config },
+    config: { bot: 'stub:1', ownerOpenId: 'owner', preset: 'p', timeZone: 'UTC', ...config },
   }
   beforeApply?.(home)
   apply(ctx, ctx.config)
@@ -48,7 +49,7 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
     emit('session/event', s, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] }, usage: { inputTokens: 500 } } })
     emit('session/event', s, { type: 'turn/end', data: { turn: 1, reason: { kind } } })
   }
-  return { ctx, emit, sent, edits, log, state, turn, handlers, dispose: () => dispose?.(), noChat: () => (chatExists = false) }
+  return { ctx, emit, sent, edits, log, state, turn, handlers, dispose: () => dispose?.(), noChat: () => (chatExists = false), sendFails: (s = 'failed') => (sendStatus = s) }
 }
 
 test('effect body takes no argument and returns a disposer; nothing sends before the owner is bound', (t) => {
@@ -65,19 +66,19 @@ test('effect body takes no argument and returns a disposer; nothing sends before
 
 test('after an inbound owner message, a completed turn pushes the plain text with an idempotent operationId', (t) => {
   const h = host(t, {})
-  h.emit('im/stored', { chat: { key: 'stub|user:owner' }, sender: { id: 'someone-else', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'someone-else', self: false } })
   h.turn('s1', 'a')
   assert.equal(h.sent.length, 0)
-  h.emit('im/stored', { chat: { key: 'stub|user:owner' }, sender: { id: 'owner', self: false } })
-  assert.equal(h.state().boundTo, 'stub|user:owner')
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  assert.equal(h.state().boundTo, 'stub:1|user:owner')
   h.turn('s1', 'HELLO')
-  assert.deepEqual(h.sent, [{ key: chatKey('stub', 'owner'), text: 'HELLO', op: 'push:s1:1' }])
+  assert.deepEqual(h.sent, [{ key: chatKey('stub:1', 'owner'), text: 'HELLO', op: 'push:s1:1' }])
   assert.equal(h.state().day.count, 1)
 })
 
 test('binding is to the configured recipient: a second push inside cooldown is held', async (t) => {
   const h = host(t, {})
-  h.emit('im/stored', { chat: { key: 'stub|user:owner' }, sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
   h.turn('s1', 'a')
   assert.equal(h.sent.length, 1)
   await new Promise((r) => setTimeout(r, 10))
@@ -89,14 +90,14 @@ test('binding is to the configured recipient: a second push inside cooldown is h
 
 test('circuit close resumes the tasks the circuit paused', async (t) => {
   const h = host(t, { cooldownMinutes: 0 }, [{ id: 'sched-1', target: { kind: 'new_once', create: { agentPreset: 'p' } } }, { id: 'sched-2', target: { kind: 'session', sessionId: 'nope' } }])
-  h.emit('im/stored', { chat: { key: 'stub|user:owner' }, sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
   h.sent.length = 0
   h.dispose()
   const h2 = host(t, { cooldownMinutes: 0 }, [{ id: 'sched-1', target: { kind: 'new_once', create: { agentPreset: 'p' } } }], (home) => {
     mkdirSync(join(home, 'im-push'), { recursive: true })
     writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, probeSeq: 0, day: { date: '2026-12-20', count: 0, recent: [], inputTokens: 0, turns: 0, refusedStreak: 0 }, held: [], circuitOpenAt: Date.now(), paused: { budget: [], circuit: ['sched-1'] }, sessions: [] }))
   })
-  h2.emit('im/stored', { chat: { key: 'stub|user:owner' }, sender: { id: 'owner', self: false } })
+  h2.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
   await new Promise((r) => setTimeout(r, 10))
   assert.deepEqual(h2.edits, [{ id: 'sched-1', action: 'update', patch: { active: true } }])
   assert.ok(h2.log().some((l) => l.event === 'resume' && l.reason === 'resumed:circuit'))
@@ -119,7 +120,7 @@ test('over budget pauses new_once and known session targets of the preset', asyn
 
 test('a missing chat record skips even when bound; a non-completed turn only charges', (t) => {
   const h = host(t, {})
-  h.emit('im/stored', { chat: { key: 'stub|user:owner' }, sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
   h.noChat()
   h.turn('s1', 'a')
   assert.equal(h.log().at(-1)?.reason, 'no-chat')
@@ -161,7 +162,7 @@ test('disposed instance never writes state again', (t) => {
   assert.equal(readFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), 'utf8'), before)
 })
 
-test('a second host on the same DSH_HOME refuses to run and says so', (t) => {
+test('a corrupt state file is refused without echoing its content; a second host is refused too', (t) => {
   const h = host(t, {})
   h.dispose()
   // Same pid does not count as another holder; fake one.
@@ -169,13 +170,16 @@ test('a second host on the same DSH_HOME refuses to run and says so', (t) => {
   s.holder = { pid: process.ppid, startedAt: 0 }
   writeFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), JSON.stringify(s))
   const before = h.log().length
+  // A corrupt file whose body looks like a secret must not echo it.
+  writeFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), '{"BODYSECRET_7788": 1}')
   const handlers = new Map<string, (...a: any[]) => void>()
   const ctx: any = { ...h.ctx, on: (e: string, f: (...a: any[]) => void) => { handlers.set(e, f); return () => handlers.delete(e) }, effect: (body: () => () => void) => body() }
   apply(ctx, ctx.config)
   assert.equal(handlers.size, 0, 'nothing registered')
   const last = h.log().at(-1)!
   assert.equal(last.event, 'error')
-  assert.ok(String(last.reason).startsWith('another im-push instance'))
+  assert.ok(String(last.reason).startsWith('state file unreadable'))
+  assert.equal(JSON.stringify(h.log()).includes('BODYSECRET'), false)
   assert.ok(h.log().length > before)
 })
 
@@ -197,4 +201,32 @@ test('a stale 0644 tmp file does not leak into the state file mode', (t) => {
   const ctx: any = { ...h.ctx, on: () => () => {}, effect: (body: () => () => void) => body() }
   apply(ctx, ctx.config)
   assert.equal(statSync(file).mode & 0o777, 0o600)
+})
+
+test('held content survives a failed digest; an owner message releases it as a passive reply', async (t) => {
+  const h = host(t, { quietHours: '00:00-23:59' })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.turn('s1', 'held one', 'completed', 'sched-1')
+  assert.equal(h.sent.length, 0, 'quiet: held')
+  assert.equal(h.state().held.length, 1)
+  h.sendFails('failed')
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(h.sent.length, 1, 'inbound inside the passive window forces the digest out')
+  assert.equal(h.state().held.length, 1, 'a failed digest puts the items back')
+  assert.ok(h.log().some((l: any) => l.event === 'digest-dropped'))
+  h.sendFails('uncertain')
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(h.state().held.length, 1, 'uncertain is not retried either')
+})
+
+test('when held is full the oldest item is dropped and the newest kept', (t) => {
+  const h = host(t, { quietHours: '00:00-23:59' })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  for (let i = 1; i <= 6; i++) h.turn('s' + i, 'held ' + i, 'completed', 'sched-' + i)
+  const held = h.state().held
+  assert.equal(held.length, 5)
+  assert.equal(held.at(-1).text, 'held 6')
+  assert.ok(h.log().some((l: any) => l.event === 'skip' && l.reason === 'held-dropped'))
 })

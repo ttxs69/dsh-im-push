@@ -2,7 +2,7 @@
 
 export interface PushConfig {
   enabled: boolean
-  /** Bot id as dsh-im knows it, e.g. "qq:1906645236". */
+  /** Bot id as dsh-im knows it (the id shown in the 机器人 sidebar). */
   bot: string
   /** Platform openid of the one person allowed to receive pushes. */
   ownerOpenId: string
@@ -28,7 +28,8 @@ export interface DayState {
   /** Every attempt that reached send: confirmed, uncertain, failed and thrown. */
   count: number
   lastConfirmedAt?: number
-  recent: { text: string; ts: number }[]
+  /** sha-256 of each confirmed body, for the 60-minute duplicate check; the body itself is not kept. */
+  recent: { hash: string; ts: number }[]
   inputTokens: number
   turns: number
   refusedStreak: number
@@ -51,6 +52,8 @@ export interface PushState {
   scanned: { budget: string; circuit: string }
   /** Process that owns this state file. Another live holder means a second host shares the file; refuse. */
   holder?: { pid: number; startedAt: number }
+  /** Last inbound message key from the owner and its time: a quote makes a send a passive reply inside the platform window. */
+  inbound?: { key: string; at: number }
 }
 
 /** One ended model turn of a managed session. completed=false still charges tokens and never pushes. */

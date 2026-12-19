@@ -3,7 +3,8 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { resolveConfig, type RawConfig } from './config.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
-import { canRelease, decide, digestOp, digestText, overBudget } from './gate.ts'
+import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
+import { inQuiet, nextLocalMidnight, parseQuietHours } from './quiet.ts'
 import { HELD_MAX, heldByOther, hostStartedAt, loadState, rollover, saveState } from './state.ts'
 import { TurnTracker } from './turn.ts'
 import type { EventRecord, PushState, TurnOutcome } from './types.ts'
@@ -63,6 +64,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
   const logPath = logFile()
   mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 })
   chmodSync(dirname(logPath), 0o700)
+  try {
+    chmodSync(logPath, 0o600)
+  } catch {
+    /* not created yet */
+  }
   const emit: Emit = (rec: EventRecord) => {
     try {
       const fd = openSync(logPath, 'a', 0o600)
@@ -81,7 +87,9 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
     state = loadState(statePath)
   } catch (e) {
     // Counters are unknown: refuse to push rather than guess a fresh budget.
-    emit({ ts: now(), event: 'error', reason: String((e as Error)?.message ?? e), level: 'error' })
+    // V8's JSON.parse message can echo file content; the file holds message bodies, so never copy the message.
+    const code = (e as NodeJS.ErrnoException).code ?? (e as Error).name
+    emit({ ts: now(), event: 'error', reason: `state file unreadable (${redact(String(code))})`, level: 'error' })
     return
   }
   if (heldByOther(state)) {
@@ -111,34 +119,79 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
     try {
       saveState(statePath, state)
     } catch (e) {
-      emit({ ts: now(), event: 'error', reason: `save: ${String((e as Error)?.message ?? e)}`, level: 'error' })
+      emit({ ts: now(), event: 'error', reason: `save: ${redact(String((e as Error)?.message ?? e))}`, level: 'error' })
     }
   }
   const tracker = new TurnTracker(config.preset)
+  const quietRange = parseQuietHours(config.quietHours)
   const key = chatKey(config.bot, config.ownerOpenId)
 
-  const send = (op: string, text: string, session?: string, turn?: number): Promise<void> =>
+  /** Passive replies are allowed only inside the platform window after the owner's last message (QQ: 60 min, 4 replies). */
+  const PASSIVE_WINDOW_MS = 55 * 60_000
+  const quoteFor = (): string | undefined => (state.inbound && now() - state.inbound.at < PASSIVE_WINDOW_MS ? state.inbound.key : undefined)
+  const send = (op: string, text: string, session?: string, turn?: number, quote?: string): Promise<void> =>
     deliver(
       {
-        send: (id, body) => ctx.im!.send(key, body, { operationId: id }),
+        send: (id, body) => ctx.im!.send(key, body, quote === undefined ? { operationId: id } : { operationId: id, quote }),
         state,
         now,
         emit,
         sleep,
         disposed: () => disposed,
-        canRetry: () => state.day.count < config.dailyLimit && state.circuitOpenAt === undefined,
+        canRetry: () => state.day.count < config.dailyLimit && state.circuitOpenAt === undefined && !inQuiet(now(), quietRange, config.timeZone),
         session,
         turn,
         onCircuitOpen: () => pauseAll('circuit'),
       },
       op,
       text,
-    ).then(save)
+    ).then((reached) => {
+      save()
+      scheduleRelease()
+      return reached
+    })
 
-  const releaseHeld = (): void => {
-    if (!canRelease(state, config, now())) return
+  /**
+   * Hand held content out as one digest. The items leave the list only when the chat got them;
+   * otherwise they go back and the next trigger (a turn, an inbound message, a timer) tries again.
+   */
+  const releaseHeld = (force = false): void => {
+    if (!force && !canRelease(state, config, now())) return
+    if (state.held.length === 0) return
+    if (state.boundTo !== key || ctx.im!.chat(key) === undefined) return
     const held = state.held.splice(0, state.held.length)
-    void send(digestOp(state, now(), config.timeZone), digestText(held, config.maxChars))
+    const text = digestText(held, config.maxChars)
+    const op = digestOp({ ...state, held }, now(), config.timeZone)
+    emit({ ts: now(), event: 'digest', op, items: held.length, chars: text.length })
+    void send(op, text).then((reached) => {
+      if (!reached) {
+        state.held.unshift(...held.filter((h) => !state.held.includes(h)))
+        if (state.held.length > HELD_MAX) state.held.splice(HELD_MAX, state.held.length - HELD_MAX)
+        emit({ ts: now(), event: 'digest-dropped', op, items: held.length, level: 'warn' })
+      }
+      save()
+    })
+  }
+
+  /** Held content must not wait for the next turn: wake at the next moment the gate could open. */
+  let releaseTimer: ReturnType<typeof setTimeout> | undefined
+  const scheduleRelease = (): void => {
+    if (releaseTimer !== undefined) {
+      clearTimeout(releaseTimer)
+      releaseTimer = undefined
+    }
+    if (disposed || state.held.length === 0) return
+    const at = nextReleaseAt(state, config, now())
+    if (!Number.isFinite(at)) return
+    releaseTimer = setTimeout(() => {
+      releaseTimer = undefined
+      if (disposed) return
+      onRollover()
+      releaseHeld()
+      scheduleRelease()
+    }, Math.max(1_000, at - now() + 1_000))
+    releaseTimer.unref?.()
+    timers.add(releaseTimer)
   }
 
   const editTasks = async (ids: readonly string[], patch: { active: boolean }, why: string): Promise<void> => {
@@ -165,13 +218,17 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
     }
     void listAll(schedule)
       .then(async (tasks: any[]) => {
+        if (disposed) {
+          emit({ ts: now(), event: 'pause', reason: 'aborted:disposed', level: 'warn' })
+          return
+        }
         state.scanned[why] = state.day.date
         const ids = tasks.filter((task: any) => targetsPreset(task, config.preset, state.sessions)).map((task: any) => String(task.id))
         await editTasks(ids, { active: false }, `paused:${why}`)
         state.paused[why] = ids
         save()
       })
-      .catch((e: any) => emit({ ts: now(), event: 'pause', reason: `edit-failed:${String(e?.message ?? e)}`, level: 'error' }))
+      .catch((e: any) => emit({ ts: now(), event: 'pause', reason: `edit-failed:${redact(String(e?.message ?? e))}`, level: 'error' }))
   }
 
   const resumeAll = (why: PauseReason): void => {
@@ -218,6 +275,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
       return
     }
     releaseHeld()
+    if (state.held.length > 0 && state.circuitOpenAt === undefined && state.inbound && now() - state.inbound.at < PASSIVE_WINDOW_MS) releaseHeld(true)
     const decision = decide({
       config,
       state,
@@ -228,10 +286,15 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
       paid,
     })
     if (decision.kind === 'send') {
-      void send(decision.op, decision.text, outcome.sessionId, outcome.turn)
+      void send(decision.op, decision.text, outcome.sessionId, outcome.turn, quoteFor())
     } else if (decision.kind === 'hold') {
-      if (state.held.length < HELD_MAX) state.held.push({ text: outcome.text.slice(0, config.maxChars), ts: now(), reason: decision.reason })
+      if (state.held.length >= HELD_MAX) {
+        const dropped = state.held.shift()
+        emit({ ts: now(), event: 'skip', reason: 'held-dropped', session: outcome.sessionId, turn: outcome.turn, ts_of: dropped?.ts })
+      }
+      state.held.push({ text: outcome.text.slice(0, config.maxChars), ts: now(), reason: decision.reason })
       emit({ ts: now(), event: decision.reason, session: outcome.sessionId, turn: outcome.turn, reason: 'held' })
+      scheduleRelease()
     } else {
       emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: decision.reason })
       if (decision.reason === 'unbound' && state.boundTo === undefined && !hinted) {
@@ -260,9 +323,13 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
       try {
         if (message?.chat?.key !== key || message?.sender?.self || message?.sender?.id !== config.ownerOpenId) return
         state.boundTo = key
+        if (typeof message.key === 'string') state.inbound = { key: message.key, at: now() }
         onRollover()
         if (state.circuitOpenAt === undefined) {
           save()
+          // The owner just wrote: a held digest is a passive reply now, whatever the clock says.
+          releaseHeld(true)
+          scheduleRelease()
           return
         }
         state.circuitOpenAt = undefined
@@ -270,15 +337,16 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
         emit({ ts: now(), event: 'circuit', outcome: 'closed-by-inbound', op: `push:probe:${state.probeSeq}` })
         resumeAll('circuit')
         save()
-      } catch (e) {
+        releaseHeld()
+        scheduleRelease()
+        // The digest after a circuit closes is a passive reply to the owner's message: it must go out even if the active-message switch is still off.
+          } catch (e) {
         emit({ ts: now(), event: 'error', reason: redact(String((e as Error)?.message ?? e)), level: 'error' })
       }
     })
     // No turn may come for hours; the day must still roll over at local midnight.
     const scheduleMidnight = (): void => {
-      const midnight = new Date(`${state.day.date || '1970-01-01'}T00:00:00Z`)
-      midnight.setUTCDate(midnight.getUTCDate() + 1)
-      let wait = midnight.getTime() - now() + 1000
+      let wait = nextLocalMidnight(now(), config.timeZone) - now() + 1000
       if (state.day.date === '' || wait < 0 || wait > 86_400_000) wait = 60_000
       const t = setTimeout(() => {
         timers.delete(t)

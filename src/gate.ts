@@ -1,4 +1,5 @@
-import { dateKey, inQuiet, parseQuietHours } from './quiet.ts'
+import { bodyHash } from './deliver.ts'
+import { dateKey, inQuiet, nextLocalMidnight, nextQuietEnd, parseQuietHours } from './quiet.ts'
 import type { Decision, PushConfig, PushState, TurnOutcome } from './types.ts'
 
 export const QUIET_TOKEN = '.'
@@ -48,7 +49,7 @@ export function decide(input: GateInput): Decision {
   if (inQuiet(now, range, config.timeZone)) return { kind: 'hold', reason: 'quiet' }
   const last = state.day.lastConfirmedAt
   if (last !== undefined && now - last < config.cooldownMinutes * 60_000) return { kind: 'hold', reason: 'cooldown' }
-  if (state.day.recent.some((r) => r.text === outcome.text)) return { kind: 'skip', reason: 'duplicate' }
+  if (state.day.recent.some((r) => r.hash === bodyHash(outcome.text))) return { kind: 'skip', reason: 'duplicate' }
   if (state.day.count >= config.dailyLimit) return { kind: 'skip', reason: 'daily-limit' }
   if (!input.bound) return { kind: 'skip', reason: 'unbound' }
   if (!input.hasChat) return { kind: 'skip', reason: 'no-chat' }
@@ -69,15 +70,44 @@ export function canRelease(state: PushState, config: PushConfig, now: number): b
   return state.day.count < config.dailyLimit
 }
 
-/** Merge held items into one text. Latest last. */
+/** When a held digest may next go out: the earliest of quiet end, cooldown end and local midnight (budget reset). Infinity when nothing can release it. */
+export function nextReleaseAt(state: PushState, config: PushConfig, now: number): number {
+  const range = parseQuietHours(config.quietHours)
+  const quietEnd = nextQuietEnd(now, range, config.timeZone)
+  if (quietEnd !== undefined) return quietEnd
+  if (state.circuitOpenAt !== undefined) return Number.POSITIVE_INFINITY
+  const last = state.day.lastConfirmedAt
+  const cooldownEnd = last !== undefined && now - last < config.cooldownMinutes * 60_000 ? last + config.cooldownMinutes * 60_000 : undefined
+  if (state.day.count >= config.dailyLimit) return nextLocalMidnight(now, config.timeZone)
+  return cooldownEnd ?? Number.POSITIVE_INFINITY
+}
+
+/**
+ * Merge held items into one text, latest last, inside maxChars.
+ * Every item gets an equal share; an item longer than its share is cut with its own marker. Items that do not fit at all are counted.
+ */
 export function digestText(held: readonly { text: string; ts: number }[], maxChars: number): string {
   const sorted = [...held].sort((a, b) => a.ts - b.ts)
   const head = `期间积累 ${sorted.length} 条：\n\n`
-  let body = sorted.map((h, i) => `${i + 1}. ${h.text.trim()}`).join('\n\n')
-  if (head.length + body.length > maxChars) {
-    body = body.slice(0, Math.max(0, maxChars - head.length - 40)) + '…（截断）'
+  const sep = '\n\n'
+  const room = Math.max(0, maxChars - head.length)
+  // Newest items first: when space is short, the latest information survives.
+  const newest = [...sorted].reverse()
+  const kept: string[] = []
+  let used = 0
+  let left = newest.length
+  for (const h of newest) {
+    const share = Math.floor((room - used) / left) - sep.length - 6
+    if (share < 40) break
+    const t = truncate(h.text.trim(), share)
+    kept.unshift(`${h.text.trim().length > share ? '…' : ''}${t.text}`)
+    used += t.text.length + sep.length + 6
+    left--
   }
-  return head + body
+  const missing = sorted.length - kept.length
+  const body = kept.map((t, i) => `${i + 1}. ${t}`).join(sep)
+  const tail = missing > 0 ? `${sep}（另有 ${missing} 条放不下，未显示）` : ''
+  return head + body + tail
 }
 
 export function digestOp(state: PushState, now: number, tz: string): string {

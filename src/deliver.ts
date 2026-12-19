@@ -1,15 +1,18 @@
+import { createHash } from 'node:crypto'
 import type { EventRecord, PushState, SendResultLike, Sender } from './types.ts'
+
+export const bodyHash = (text: string): string => createHash('sha256').update(text).digest('hex')
 
 export type Emit = (rec: EventRecord) => void
 
-const hay = (r: SendResultLike) => `${r.error ?? ''} ${r.report ?? ''}`
+const hay = (r: SendResultLike) => `${(r as any).error ?? ''} ${(r as any).report ?? ''}`
 
 /** Host sentences meaning "this user does not accept active messages from this bot". Codes are not in ImSendResult. */
 export const REFUSED = /does not allow active messages|rejected messages from this bot|ACTIVE_MESSAGE_REFUSED|no friend relationship with the user/
 /** Host sentences meaning "too long". */
 export const TOO_LONG = /exceeds the platform length limit/
 /** Host sentences meaning a quota: worth one late retry, never the circuit. */
-export const RATE_LIMIT = /quota exceeded|frequency limit exceeded/
+export const RATE_LIMIT = /quota exceeded|frequency limit exceeded|quota or frequency limit|rate limiting this bot/
 
 export interface DeliverDeps {
   send: Sender
@@ -37,7 +40,12 @@ export function errorTag(result: SendResultLike | undefined, thrown: unknown): s
     const code = (thrown as any)?.code
     return `reject:${typeof code === 'string' ? redact(code) : 'error'}`
   }
-  return result?.status === 'confirmed' ? 'confirmed' : `failed:${redact(hay(result ?? { status: 'failed' })).slice(0, 80) || result?.status}`
+  // Host error sentences may echo ids or the message body; the log gets the classification only.
+  if (result?.status === 'confirmed') return 'confirmed'
+  if (isRefused(result ?? {})) return 'failed:refused'
+  if (isTooLong(result ?? {})) return 'failed:too-long'
+  if (RATE_LIMIT.test(hay(result ?? { status: 'failed' }))) return 'failed:rate-limit'
+  return `failed:${result?.status ?? 'unknown'}`
 }
 
 export const isRefused = (r: SendResultLike) => REFUSED.test(hay(r))
@@ -52,7 +60,9 @@ export const isTooLong = (r: SendResultLike) => TOO_LONG.test(hay(r))
  * - uncertain or partial: recorded, never retried (partial already reached the chat).
  * - thrown: recorded as reject:<code>; conflict is an error.
  */
-export async function deliver(deps: DeliverDeps, op: string, text: string): Promise<void> {
+/** Resolves true when the chat got the text (confirmed or partial); false otherwise, so the caller can keep what it handed over. */
+export async function deliver(deps: DeliverDeps, op: string, text: string): Promise<boolean> {
+  let reached = false
   const { state, emit } = deps
   const base = { session: deps.session, turn: deps.turn }
   const record = (id: string, outcome: string, level: EventRecord['level'] = 'info') =>
@@ -78,19 +88,21 @@ export async function deliver(deps: DeliverDeps, op: string, text: string): Prom
       return
     }
     if (result.status === 'confirmed') {
+      reached = true
       state.day.lastConfirmedAt = deps.now()
       state.day.refusedStreak = 0
-      state.day.recent.push({ text: body, ts: state.day.lastConfirmedAt })
+      state.day.recent.push({ hash: bodyHash(body), ts: state.day.lastConfirmedAt })
       if (state.day.recent.length > 10) state.day.recent.splice(0, state.day.recent.length - 10)
       record(id, 'confirmed')
       return
     }
     if (result.status === 'uncertain' || result.status === 'partial') {
+      reached = result.status === 'partial'
       record(id, result.status, 'warn')
       return
     }
     if (result.dropped) {
-      record(id, `dropped:${errorTag(result, undefined).slice(8, 60)}`, 'warn')
+      record(id, 'dropped', 'warn')
       return
     }
     if (isRefused(result)) {
@@ -124,4 +136,5 @@ export async function deliver(deps: DeliverDeps, op: string, text: string): Prom
   }
 
   await attempt(op, text, false)
+  return reached
 }

@@ -18,7 +18,7 @@ export function apply(ctx: any) {
   rec({ patched: typeof orig.send })
   ctx.effect(() => () => { im.chat = orig.chat; im.send = orig.send; rec({ restored: true }) })
   setTimeout(() => {
-    ctx.emit('im/stored', { key: 'stub|user:owner|m1', chat: 'stub|user:owner', sender: { id: 'owner', self: false }, content: 'hi', time: Date.now() })
+    ctx.emit('im/stored', { key: `stub|user:owner|m${randomUUID()}`, seq: 1, chat: { key: 'stub|user:owner', platform: 'qq', id: 'user:owner' }, sender: { id: 'owner', self: false, platform: 'qq' }, content: [{ type: 'text', text: 'hi' }], text: 'hi', addressed: true, time: Date.now(), via: 'platform' })
     rec({ emittedInbound: true })
   }, 1000)
   setTimeout(() => {

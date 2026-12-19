@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { deliver, errorTag, redact } from '../src/deliver.ts'
+import { bodyHash, deliver, errorTag, redact } from '../src/deliver.ts'
 import { emptyDay, emptyState } from '../src/state.ts'
 import type { EventRecord, PushState, SendResultLike } from '../src/types.ts'
 
@@ -36,7 +36,8 @@ test('confirmed records cooldown anchor, dedupe list capped at 10, and resolves 
   await deliver(r.deps, 'push:s:1', 'hello')
   assert.equal(r.state.day.count, 1)
   assert.equal(r.state.day.lastConfirmedAt, 1_000_000)
-  assert.deepEqual(r.state.day.recent, [{ text: 'hello', ts: 1_000_000 }])
+  assert.deepEqual(r.state.day.recent, [{ hash: bodyHash('hello'), ts: 1_000_000 }])
+  assert.equal(JSON.stringify(r.state).includes('hello'), false, 'the body is not persisted')
   assert.equal(r.log.at(-1)?.outcome, 'confirmed')
 })
 
@@ -89,7 +90,7 @@ test('dropped by the host is recorded and never retried', async () => {
   assert.equal(r.fired.length, 1)
   assert.equal(r.sleeps.length, 0)
   assert.equal(r.state.day.refusedStreak, 0)
-  assert.match(String(r.log.at(-1)?.outcome), /^dropped:/)
+  assert.equal(r.log.at(-1)?.outcome, 'dropped')
 })
 
 test('a retry scheduled before dispose is not sent after it', async () => {
@@ -113,7 +114,8 @@ test('thrown send is reject:<code>, counts, and conflict is an error', async () 
 
 test('errorTag and redact hide ids', () => {
   assert.equal(errorTag({ status: 'confirmed' }, undefined), 'confirmed')
-  assert.equal(errorTag({ status: 'failed', error: 'boom' }, undefined), 'failed:boom')
+  assert.equal(errorTag({ status: 'failed', error: 'boom sk-live-abc' }, undefined), 'failed:failed', 'no host sentence reaches the log')
+  assert.equal(errorTag({ status: 'failed', error: 'this chat does not allow active messages' }, undefined), 'failed:refused')
   assert.equal(errorTag(undefined, { code: 'access' }), 'reject:access')
   assert.equal(errorTag(undefined, new Error('x')), 'reject:error')
   assert.equal(redact('user 1234567890123456789 token abcdefabcdefabcdefabcdefabcdef X'), 'user <n> token <id> X')

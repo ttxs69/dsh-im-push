@@ -1,3 +1,4 @@
+import { parseQuietHours } from './quiet.ts'
 import type { PushConfig } from './types.ts'
 
 export interface RawConfig {
@@ -32,6 +33,11 @@ export function resolveConfig(raw: RawConfig | undefined): PushConfig {
       throw new Error(`im-push: config "${key}" is required (refusing to load without it)`)
     }
   }
+  // dsh-im's bot id is <platform>:<appId>; the connector storage id (bot-…) never matches a chat key.
+  if (!/^[a-z][a-z0-9_-]*:[A-Za-z0-9_-]+$/.test((r.bot as string).trim())) {
+    throw new Error('im-push: config "bot" must be the dsh-im bot id "<platform>:<appId>" (e.g. qq:123456), not the connector storage id')
+  }
+  parseQuietHours(r.quietHours)
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: r.timeZone ?? DEFAULTS.timeZone })
   } catch {

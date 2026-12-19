@@ -14,7 +14,7 @@
       name: /Users/sarace/dev/dsh-im-push/src/index.ts
       inject: [im]
       config:
-        bot: stub
+        bot: stub:1
         ownerOpenId: owner
         preset: im-push
         timeZone: Asia/Hong_Kong
