@@ -21,7 +21,7 @@ test('missing file gives a fresh state', (t) => {
 
 test('round trip, 0600, and unreadable file fails loud', (t) => {
   const f = tmp(t)
-  const st: PushState = { ...emptyState('2026-12-20'), day: { ...emptyDay('2026-12-20'), count: 3 }, probeSeq: 1, bound: true }
+  const st: PushState = { ...emptyState('2026-12-20'), day: { ...emptyDay('2026-12-20'), count: 3 }, probeSeq: 1, boundTo: 'stub|user:owner' }
   saveState(f, st)
   assert.deepEqual(loadState(f), st)
   assert.equal(statSync(f).mode & 0o777, 0o600)
@@ -35,7 +35,7 @@ test('a file written by the v0 shape (held inside day, no bound) still loads', (
   const st = normalize({ version: 1, probeSeq: 0, day: { date: '2026-12-19', count: '1', lastConfirmedAt: 5, held: [{ text: 'x', ts: 1, reason: 'quiet' }], inputTokens: 10, turns: 2, refusedStreak: 0 } } as any)
   assert.deepEqual(st.held, [])
   assert.equal(st.day.count, 0, 'a non-numeric counter is reset, not NaN')
-  assert.equal(st.bound, undefined)
+  assert.equal(st.boundTo, undefined)
 })
 
 test('rollover resets the day but keeps the circuit and held items', () => {

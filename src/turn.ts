@@ -3,7 +3,8 @@ import type { TurnOutcome } from './types.ts'
 export interface TrackedTurn {
   turn: number
   lastText: string
-  inputTokens: number
+  /** step -> largest uncached input seen for that step (attempt and message events both report it). */
+  steps: Map<number, number>
   scheduleId?: string
 }
 
@@ -24,6 +25,24 @@ export function textOf(content: unknown): string {
     .filter((c: any) => c?.type === 'text')
     .map((c: any) => String(c?.text ?? ''))
     .join('')
+}
+
+/** Host caliber: the last stream chunk that carries a usage block (dsh-token-meter turn-usage.ts:77-79). */
+export function streamUsage(stream: unknown): any {
+  if (!Array.isArray(stream)) return undefined
+  for (let i = stream.length - 1; i >= 0; i--) {
+    const u = (stream[i] as any)?.usage
+    if (u && typeof u.inputTokens === 'number') return u
+  }
+  return undefined
+}
+
+function charge(t: TrackedTurn, step: number | undefined, usage: any): void {
+  const n = Number(usage?.inputTokens)
+  if (!Number.isFinite(n)) return
+  // Events without a step (hand-built or older hosts) share one bucket: never double-counted, at worst under-counted.
+  const key = Number(step ?? 0)
+  t.steps.set(key, Math.max(t.steps.get(key) ?? 0, n))
 }
 
 /** schedule-reminder user messages carry the task id in their text. */
@@ -49,6 +68,10 @@ export class TurnTracker {
     return !!h && h.agentPreset === this.preset && h.origin === undefined
   }
 
+  isTracked(sessionId: string): boolean {
+    return this.turns.has(sessionId)
+  }
+
   forget(sessionId: string): void {
     this.turns.delete(sessionId)
   }
@@ -57,7 +80,7 @@ export class TurnTracker {
     if (!this.manages(session)) return undefined
     const d = event.data ?? {}
     if (event.type === 'turn/start') {
-      this.turns.set(session.id, { turn: d.turn, lastText: '', inputTokens: 0 })
+      this.turns.set(session.id, { turn: d.turn, lastText: '', steps: new Map() })
       return undefined
     }
     const t = this.turns.get(session.id)
@@ -66,11 +89,15 @@ export class TurnTracker {
       if (d?.source?.kind === 'schedule') t.scheduleId = scheduleIdOf(textOf(d?.content))
       return undefined
     }
+    if (event.type === 'assistant/attempt') {
+      charge(t, d.step, streamUsage(d.stream))
+      return undefined
+    }
     if (event.type === 'assistant/message') {
       if (d.interrupted === true) return undefined
       const text = textOf(d?.message?.content)
       if (text.trim() !== '') t.lastText = text
-      t.inputTokens += Number(d?.usage?.inputTokens ?? 0)
+      charge(t, d.step, d?.usage)
       return undefined
     }
     if (event.type === 'turn/end') {
@@ -81,9 +108,8 @@ export class TurnTracker {
         turn: t.turn,
         completed,
         text: completed ? t.lastText : '',
-        inputTokens: t.inputTokens,
+        inputTokens: [...t.steps.values()].reduce((a, b) => a + b, 0),
         scheduleId: t.scheduleId,
-        endedAt: Date.now(),
       }
     }
     return undefined

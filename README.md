@@ -1,0 +1,74 @@
+# dsh-im-push
+
+把 DSH 里一个专用预设（agent preset）会话的最终文本，在代码级门控之后推到 owner 的 QQ。
+
+为什么不是别的做法：无模型定时推送与 launchd + curl 等价，还多一个「宿主活着」的依赖，所以放弃；这里只做「有判断的推送」，判断由会话里的模型做，门控全部在代码里，不花 token。
+
+## 怎么跑
+
+1. 声明一个预设，只挂需要的插件（例子：只挂 time-context，模型只回一句话）：
+
+```yaml
+- id: preset-im-push
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: im-push
+    plugins:
+      - id: time-context
+        name: '@deepseek-ai/dsh-time-context'
+```
+
+2. 装插件，配置三項必填：
+
+```yaml
+- id: im-push
+  name: dsh-im-push
+  inject: [im]
+  config:
+    bot: bot-xxxxxxxxxxxx      # 侧边栏「机器人」里的 bot id
+    ownerOpenId: XXXX          # 该 bot 的 owner openid（~/.dsh/storages/im_connector.json → bots.<id>.owner）
+    preset: im-push            # 只推这个预设的会话
+```
+
+3. 用 Web 的「任务」建一个定时任务，目标选「新建会话」+ 预设 `im-push`。也可以在会话里让 agent 调 `schedule_create`，target 必须是 `new` / `new_once` 且 `create.agentPreset` 等于上面那个预设。
+
+4. 先用这个 bot 给机器人发任意一条消息。收到 owner 的入站消息之前，插件一律不推（`unbound`）。
+
+## 门控与默认值
+
+| 项 | 默认 | 含义 |
+|---|---|---|
+| quietHours | 无 | 形如 `22:00-08:00`，期间不发，攒到结束后合并成一条 |
+| dailyLimit | 6 | 每天最多发 6 条（含重试） |
+| cooldownMinutes | 30 | 两条推送至少间隔 30 分钟，期间的内容进合并 |
+| maxChars | 1500 | 单条上限，超出截断并标「截断 N 字」 |
+| dailyInputTokens | 200000 | 该预设会话一天消耗的输入 token（未命中缓存部分）达到即停 |
+| maxTurnsPerDay | 12 | 该预设会话一天的 turn 数达到即停 |
+
+超预算或连续两次被平台拒收时，插件把所有目标为该预设的 active 定时任务改成暂停（`schedule.edit`），日志里记 `pause`。
+
+决策顺序：disabled → 静默（空或只有一个点）→ 预算 → 熔断 → 静默期 → 冷却 → 60 分钟内重复 → 日上限 → 未绑定 → 聊天记录不存在 → 发送。
+
+## 发送与重试
+
+- 内容是纯文本字符串（satori Fragment 允许 string），不构造 markdown，宿主不会抓 file:/ 内链。
+- `operationId` 是 `push:<session>:<turn>`，宿主按它幂等；同 id 不同内容返回 conflict。
+- 发送结果只看宿主的英文句：拒收（`does not allow active messages` / `rejected messages from this bot` / …）、超长（`exceeds the platform length limit`）、限额（`quota exceeded` / `frequency limit exceeded`）。平台数字码不会出现在结果里。
+- 普通失败或限额：60 秒后重试一次（`…:r1`）；超长：截半重试一次。dropped / partial / uncertain 不重试。
+- 连续两次拒收开熔断，直到 owner 再发一条消息进来。
+
+## 文件
+
+- `$DSH_HOME/logs/im-push.jsonl`：每行一个事件（loaded / turn / send / result / retry / circuit / budget / pause / skip / quiet / cooldown / error）。
+- `$DSH_HOME/im-push/state.json`（0600）：当天计数、最近 10 条、held、bound、circuitOpenAt。损坏时插件拒绝加载并记 error，不猜预算。
+
+## 验证
+
+`npm test`（node --test，无依赖）。隔离宿主 e2e：
+
+```sh
+DSH_HOME=/tmp/im-push-home dsh web --patch spike/e2e.patch.yml --port 3139 --no-open
+# ~15s 后看 /tmp/im-push-home/logs/im-push.jsonl 与 stub-sent.jsonl
+```
+
+spike/im-push-stub.ts 保留真实 ImService，只替换实例上的 chat/send，并发一条 owner 入站消息完成绑定。

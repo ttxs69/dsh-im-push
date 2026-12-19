@@ -20,6 +20,8 @@ export interface DeliverDeps {
   sleep: (ms: number) => Promise<void>
   /** True once the plugin instance was disposed; a disposed instance must not send or write. */
   disposed: () => boolean
+  /** Gate for the 60s retry: daily limit and circuit still apply to it. */
+  canRetry?: () => boolean
   session?: string
   turn?: number
   onCircuitOpen?: (at: number) => void
@@ -105,6 +107,10 @@ export async function deliver(deps: DeliverDeps, op: string, text: string): Prom
       const half = isTooLong(result)
       const nextBody = half ? body.slice(0, Math.max(1, Math.floor(body.length / 2))) : body
       const why = half ? 'too-long' : RATE_LIMIT.test(hay(result)) ? 'rate-limit' : 'failed'
+      if (deps.canRetry?.() === false) {
+        record(id, `no-retry:${why}:gated`, 'warn')
+        return
+      }
       emit({ ...base, ts: deps.now(), event: 'retry', op: id, reason: why, level: 'warn' })
       await deps.sleep(60_000)
       if (deps.disposed()) {

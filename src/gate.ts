@@ -10,6 +10,8 @@ export interface GateInput {
   outcome: TurnOutcome
   hasChat: boolean
   bound: boolean
+  /** The caller already charged this turn and it hit the cap: the content is paid for, let it through. */
+  paid?: boolean
 }
 
 /** "No text", "." and whitespace-only are the one silence token. */
@@ -40,7 +42,7 @@ export function decide(input: GateInput): Decision {
   const { config, state, now, outcome } = input
   if (!config.enabled) return { kind: 'skip', reason: 'disabled' }
   if (isSilent(outcome.text)) return { kind: 'skip', reason: 'quiet' }
-  if (overBudget(state, config)) return { kind: 'skip', reason: 'budget' }
+  if (!input.paid && overBudget(state, config)) return { kind: 'skip', reason: 'budget' }
   const range = parseQuietHours(config.quietHours)
   if (state.circuitOpenAt !== undefined) return { kind: 'hold', reason: 'circuit' }
   if (inQuiet(now, range, config.timeZone)) return { kind: 'hold', reason: 'quiet' }

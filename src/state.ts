@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { dateKey } from './quiet.ts'
 import type { DayState, PushState } from './types.ts'
@@ -11,14 +11,14 @@ export function emptyDay(date: string): DayState {
 }
 
 export function emptyState(date = ''): PushState {
-  return { version: 1, day: emptyDay(date), held: [], probeSeq: 0 }
+  return { version: 1, day: emptyDay(date), held: [], probeSeq: 0, paused: { budget: [], circuit: [] }, sessions: [], scanned: { budget: '', circuit: '' } }
 }
 
 /** Fill fields an older or hand-edited file may lack, so later code never sees undefined arrays. */
 export function normalize(parsed: PushState): PushState {
   const day = parsed.day ?? emptyDay('')
   const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
-  return {
+  const next: PushState = {
     ...parsed,
     day: {
       ...day,
@@ -30,8 +30,43 @@ export function normalize(parsed: PushState): PushState {
     },
     held: Array.isArray(parsed.held) ? parsed.held.filter((h) => typeof h?.text === 'string') : [],
     probeSeq: num(parsed.probeSeq),
+    paused: {
+      budget: ids((parsed as any).paused?.budget),
+      circuit: ids((parsed as any).paused?.circuit),
+    },
+    sessions: ids((parsed as any).sessions),
+    boundTo: typeof (parsed as any).boundTo === 'string' ? (parsed as any).boundTo : undefined,
+    scanned: {
+      budget: typeof (parsed as any).scanned?.budget === 'string' ? (parsed as any).scanned.budget : '',
+      circuit: typeof (parsed as any).scanned?.circuit === 'string' ? (parsed as any).scanned.circuit : '',
+    },
+  }
+  const h = holder((parsed as any).holder)
+  if (h) next.holder = h
+  return next
+}
+
+const holder = (v: unknown): PushState['holder'] => {
+  const pid = (v as any)?.pid
+  const startedAt = (v as any)?.startedAt
+  return Number.isInteger(pid) && typeof startedAt === 'number' ? { pid, startedAt } : undefined
+}
+
+export const hostStartedAt = (): number => Date.now() - process.uptime() * 1000
+
+/** True when the recorded holder is another live process. Same pid means a reused pid or our own earlier write. */
+export function heldByOther(state: PushState): boolean {
+  const h = state.holder
+  if (!h || h.pid === process.pid) return false
+  try {
+    process.kill(h.pid, 0)
+    return true
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM'
   }
 }
+
+const ids = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
 
 export class StateFileError extends Error {}
 
@@ -54,10 +89,15 @@ export function loadState(file: string): PushState {
 }
 
 export function saveState(file: string, state: PushState): void {
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  const dir = dirname(file)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  chmodSync(dir, 0o700)
   const tmp = `${file}.${process.pid}.tmp`
+  // writeFileSync's mode only applies to new files; a stale tmp must not leak its permissions into the renamed file.
+  rmSync(tmp, { force: true })
   writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 })
   renameSync(tmp, file)
+  chmodSync(file, 0o600)
 }
 
 /** Roll the day counter when the calendar date changed. Circuit state and held items survive. */

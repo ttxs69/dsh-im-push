@@ -41,8 +41,16 @@ export interface PushState {
   held: HeldItem[]
   circuitOpenAt?: number
   probeSeq: number
-  /** Set once an inbound message from ownerOpenId was seen. Unset means the recipient is not proven to be the owner. */
-  bound?: boolean
+  /** Schedule ids this plugin paused, by reason; resumed when the reason clears. */
+  paused: { budget: string[]; circuit: string[] }
+  /** Sessions created with the managed preset (ids only), so session-target schedules can be matched. */
+  sessions: string[]
+  /** The chat key (bot|user:<openid>) that an inbound owner message was seen in. Binding is to this exact recipient, not a flag. */
+  boundTo?: string
+  /** Date (tz) on which every active schedule was last scanned for this pause reason; avoids re-listing on every turn. */
+  scanned: { budget: string; circuit: string }
+  /** Process that owns this state file. Another live holder means a second host shares the file; refuse. */
+  holder?: { pid: number; startedAt: number }
 }
 
 /** One ended model turn of a managed session. completed=false still charges tokens and never pushes. */
@@ -53,7 +61,6 @@ export interface TurnOutcome {
   text: string
   inputTokens: number
   scheduleId?: string
-  endedAt: number
 }
 
 export type Decision =

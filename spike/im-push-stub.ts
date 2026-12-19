@@ -1,6 +1,7 @@
 // Isolated-host harness: keeps the real ImService, replaces only its transport (chat/send) at the instance,
 // emits one inbound im/stored from the owner so the plugin binds, schedules one task, records sends.
 import { appendFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 export const name = 'im-push-stub'
 export const inject = ['schedule', 'sessionController', 'im']
 export function apply(ctx: any) {

@@ -57,25 +57,69 @@ test('effect body takes no argument and returns a disposer; nothing sends before
   assert.equal(h.log().at(-1)?.event, 'loaded')
   h.turn('s1', 'first')
   assert.equal(h.sent.length, 0, 'unbound: owner never wrote into the chat')
-  assert.equal(h.log().at(-1)?.reason, 'unbound')
+  assert.equal(h.log().at(-2)?.reason, 'unbound')
+  assert.equal(h.log().at(-1)?.event, 'hint', 'one hint, no openid in it')
+  assert.equal(JSON.stringify(h.log()).includes('user:owner'), false, 'the chat key never reaches the log')
   assert.equal(h.state().day.turns, 1)
 })
 
 test('after an inbound owner message, a completed turn pushes the plain text with an idempotent operationId', (t) => {
   const h = host(t, {})
-  h.emit('im/stored', { chat: 'stub|user:owner', sender: { id: 'someone-else', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub|user:owner' }, sender: { id: 'someone-else', self: false } })
   h.turn('s1', 'a')
   assert.equal(h.sent.length, 0)
-  h.emit('im/stored', { chat: 'stub|user:owner', sender: { id: 'owner', self: false } })
-  assert.equal(h.state().bound, true)
+  h.emit('im/stored', { chat: { key: 'stub|user:owner' }, sender: { id: 'owner', self: false } })
+  assert.equal(h.state().boundTo, 'stub|user:owner')
   h.turn('s1', 'HELLO')
   assert.deepEqual(h.sent, [{ key: chatKey('stub', 'owner'), text: 'HELLO', op: 'push:s1:1' }])
   assert.equal(h.state().day.count, 1)
 })
 
+test('binding is to the configured recipient: a second push inside cooldown is held', async (t) => {
+  const h = host(t, {})
+  h.emit('im/stored', { chat: { key: 'stub|user:owner' }, sender: { id: 'owner', self: false } })
+  h.turn('s1', 'a')
+  assert.equal(h.sent.length, 1)
+  await new Promise((r) => setTimeout(r, 10))
+  h.turn('s2', 'b')
+  assert.equal(h.sent.length, 1, 'cooldown holds the second one')
+  assert.equal(h.log().at(-1)?.event, 'cooldown')
+  assert.equal(h.sent.length, 1)
+})
+
+test('circuit close resumes the tasks the circuit paused', async (t) => {
+  const h = host(t, { cooldownMinutes: 0 }, [{ id: 'sched-1', target: { kind: 'new_once', create: { agentPreset: 'p' } } }, { id: 'sched-2', target: { kind: 'session', sessionId: 'nope' } }])
+  h.emit('im/stored', { chat: { key: 'stub|user:owner' }, sender: { id: 'owner', self: false } })
+  h.sent.length = 0
+  h.dispose()
+  const h2 = host(t, { cooldownMinutes: 0 }, [{ id: 'sched-1', target: { kind: 'new_once', create: { agentPreset: 'p' } } }], (home) => {
+    mkdirSync(join(home, 'im-push'), { recursive: true })
+    writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, probeSeq: 0, day: { date: '2026-12-20', count: 0, recent: [], inputTokens: 0, turns: 0, refusedStreak: 0 }, held: [], circuitOpenAt: Date.now(), paused: { budget: [], circuit: ['sched-1'] }, sessions: [] }))
+  })
+  h2.emit('im/stored', { chat: { key: 'stub|user:owner' }, sender: { id: 'owner', self: false } })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.deepEqual(h2.edits, [{ id: 'sched-1', action: 'update', patch: { active: true } }])
+  assert.ok(h2.log().some((l) => l.event === 'resume' && l.reason === 'resumed:circuit'))
+  assert.equal(h2.state().paused.circuit.length, 0)
+})
+
+test('over budget pauses new_once and known session targets of the preset', async (t) => {
+  const h = host(t, { maxTurnsPerDay: 1 }, [
+    { id: 'a', target: { kind: 'new', create: { agentPreset: 'p' } } },
+    { id: 'b', target: { kind: 'new_once', create: { agentPreset: 'p' } } },
+    { id: 'c', target: { kind: 'session', sessionId: 's1' } },
+    { id: 'd', target: { kind: 'session', sessionId: 'stranger' } },
+  ])
+  h.turn('s1', 'the paid turn goes out even though it hits the cap', 'completed', 'schedule-x')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.deepEqual(h.edits.map((e) => e.id).sort(), ['a', 'b', 'c'])
+  assert.equal(h.sent.length, 0, 'unbound')
+  assert.ok(h.log().some((l) => l.event === 'skip' && l.reason === 'unbound'))
+})
+
 test('a missing chat record skips even when bound; a non-completed turn only charges', (t) => {
   const h = host(t, {})
-  h.emit('im/stored', { chat: 'stub|user:owner', sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub|user:owner' }, sender: { id: 'owner', self: false } })
   h.noChat()
   h.turn('s1', 'a')
   assert.equal(h.log().at(-1)?.reason, 'no-chat')
@@ -90,7 +134,11 @@ test('over budget pauses only schedules that target the preset and logs a miss h
   await new Promise((r) => setTimeout(r, 10))
   assert.deepEqual(h.edits.map((e) => e.id), ['sched-1'])
   assert.ok(h.log().some((l) => l.event === 'pause' && l.reason === 'paused:budget' && l.op === 'sched-1'))
+  assert.equal(h.sent.length, 0, 'unbound: nothing is sent')
   assert.ok(h.log().some((l) => l.event === 'budget' && l.reason === 'over'))
+  h.turn('s2', 'b')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(h.edits.length, 1, 'one sweep per day')
   h.dispose()
   assert.equal(h.handlers.size, 0)
 })
