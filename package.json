@@ -3,17 +3,19 @@
   "version": "0.1.0",
   "description": "Push the final text of dedicated DSH sessions to the owner's IM chat after code-level gates",
   "type": "module",
-  "main": "./src/index.ts",
+  "main": "./lib/index.js",
   "exports": {
-    ".": "./src/index.ts",
+    ".": "./lib/index.js",
     "./package.json": "./package.json"
   },
   "files": [
-    "src"
+    "lib"
   ],
   "scripts": {
-    "test": "npm run check && node --test test/",
-    "check": "tsc --noEmit"
+    "test": "npm run check && npm run build && node --test test/",
+    "check": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build"
   },
   "private": true,
   "devDependencies": {
