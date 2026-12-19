@@ -1,0 +1,71 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { dateKey } from './quiet.ts'
+import type { DayState, PushState } from './types.ts'
+
+export const RECENT_MAX = 10
+export const HELD_MAX = 5
+
+export function emptyDay(date: string): DayState {
+  return { date, count: 0, recent: [], inputTokens: 0, turns: 0, refusedStreak: 0 }
+}
+
+export function emptyState(date = ''): PushState {
+  return { version: 1, day: emptyDay(date), held: [], probeSeq: 0 }
+}
+
+/** Fill fields an older or hand-edited file may lack, so later code never sees undefined arrays. */
+export function normalize(parsed: PushState): PushState {
+  const day = parsed.day ?? emptyDay('')
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+  return {
+    ...parsed,
+    day: {
+      ...day,
+      count: num(day.count),
+      recent: Array.isArray(day.recent) ? day.recent : [],
+      inputTokens: num(day.inputTokens),
+      turns: num(day.turns),
+      refusedStreak: num(day.refusedStreak),
+    },
+    held: Array.isArray(parsed.held) ? parsed.held.filter((h) => typeof h?.text === 'string') : [],
+    probeSeq: num(parsed.probeSeq),
+  }
+}
+
+export class StateFileError extends Error {}
+
+export function loadState(file: string): PushState {
+  let raw: string
+  try {
+    raw = readFileSync(file, 'utf8')
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return emptyState()
+    throw new StateFileError(`im-push: state file "${file}" is unreadable: ${String(e)}`)
+  }
+  try {
+    const parsed = JSON.parse(raw) as PushState
+    if (parsed?.version !== 1) throw new Error('bad shape')
+    return normalize(parsed)
+  } catch (e) {
+    // An unreadable state file must not silently reset counters: fail loud.
+    throw new StateFileError(`im-push: state file "${file}" is unreadable: ${String(e)}`)
+  }
+}
+
+export function saveState(file: string, state: PushState): void {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  const tmp = `${file}.${process.pid}.tmp`
+  writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 })
+  renameSync(tmp, file)
+}
+
+/** Roll the day counter when the calendar date changed. Circuit state and held items survive. */
+export function rollover(state: PushState, now: number, tz: string): boolean {
+  const today = dateKey(now, tz)
+  if (state.day.date === today) return false
+  const yesterday = state.day.date === '' ? '' : ` (${state.day.date})`
+  state.day = emptyDay(today)
+  void yesterday
+  return true
+}

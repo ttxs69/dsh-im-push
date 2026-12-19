@@ -1,0 +1,10 @@
+{
+  "name": "dsh-im-push",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Push the final text of dedicated DSH sessions to the owner's IM chat after code-level gates",
+  "scripts": {
+    "test": "node --test test/"
+  }
+}

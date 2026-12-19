@@ -1,0 +1,14 @@
+- insert:
+    - id: preset-im-push
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: im-push
+        order: 3
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+    - id: im-push-spike
+      name: /Users/sarace/dev/dsh-im-push/spike/im-push-spike.ts
+      inject:
+        - schedule
+        - sessionController
