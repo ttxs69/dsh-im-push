@@ -45,7 +45,9 @@
 | dailyInputTokens | 200000 | 该预设会话一天消耗的输入 token（未命中缓存部分）达到即停 |
 | maxTurnsPerDay | 12 | 该预设会话一天的 turn 数达到即停 |
 
-超预算或连续两次被平台拒收时，插件把所有目标为该预设的 active 定时任务改成暂停（`schedule.edit`），日志里记 `pause`。
+超预算或连续两次被平台拒收时，插件把所有目标为该预设的 active 定时任务改成暂停（`schedule.edit`），日志里记 `pause`；次日零点（预算）或 owner 再发消息（熔断）时恢复。每天每个原因只扫一遍任务列表。
+
+已知限制：热重载期间在途的暂停不会记入 state，这类任务要手动启用（日志里 `pause` 行带任务 id，可对照）；跨重载的在途发送成功后新实例不计数，每次重载最多少计一条；重载落在 turn 中间的那一轮记 `skip:untracked-turn`，不推。多个宿主共用同一个 `DSH_HOME` 时，第二个实例拒绝加载并记 error。
 
 决策顺序：disabled → 静默（空或只有一个点）→ 预算 → 熔断 → 静默期 → 冷却 → 60 分钟内重复 → 日上限 → 未绑定 → 聊天记录不存在 → 发送。
 
@@ -60,7 +62,7 @@
 ## 文件
 
 - `$DSH_HOME/logs/im-push.jsonl`：每行一个事件（loaded / turn / send / result / retry / circuit / budget / pause / skip / quiet / cooldown / error）。
-- `$DSH_HOME/im-push/state.json`（0600）：当天计数、最近 10 条、held、bound、circuitOpenAt。损坏时插件拒绝加载并记 error，不猜预算。
+- `$DSH_HOME/im-push/state.json`（0600，目录 0700）：当天计数、最近 10 条、held、boundTo、circuitOpenAt、paused 任务 id、holder pid。损坏或被另一个活着的进程持有时拒绝加载并记 error，不猜预算。
 
 ## 验证
 

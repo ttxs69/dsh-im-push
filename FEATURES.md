@@ -1,0 +1,16 @@
+# FEATURES
+
+| 功能 | 状态 | 实现 | 验证 |
+|---|---|---|---|
+| 只跟踪专用预设的顶层会话（header.agentPreset 匹配、origin 为空） | 可用 | src/turn.ts manages | test/turn.test.ts |
+| 按 step 取 max 累加未命中缓存的 inputTokens，未完成轮也计费 | 可用 | src/turn.ts charge | test/turn.test.ts、test/index.test.ts |
+| 七道门：disabled/静默/预算/熔断/静默期/冷却/去重/日上限 | 可用 | src/gate.ts decide | test/gate.test.ts |
+| 首次 owner 入站前不推（unbound），绑定到具体收件人 key | 可用 | src/index.ts im/stored、state.boundTo | test/index.test.ts |
+| 发送纯文本 + operationId 幂等，拒收两次熔断，失败 60s 一次重试且过 gate | 可用 | src/deliver.ts | test/deliver.test.ts |
+| 超预算/熔断时暂停目标为该预设的 schedule 任务，解除后恢复 | 可用 | src/index.ts pauseAll/resumeAll | test/index.test.ts |
+| held 跨天保留，静默期结束后合并一条 | 可用 | src/state.ts、src/index.ts releaseHeld | test/state.test.ts、test/index.test.ts |
+| jsonl 事件日志 0600，状态文件 0600 原子写，损坏拒绝加载 | 可用 | src/index.ts、src/state.ts | test/index.test.ts、test/state.test.ts |
+| 多宿主共用 DSH_HOME 时第二个实例拒绝运行 | 可用 | src/state.ts heldByOther | test/index.test.ts |
+| 热重载落在 turn 中间时记 skip:untracked-turn | 可用 | src/index.ts | test/index.test.ts |
+| 隔离宿主 e2e（stub 替换 im.send） | 可用 | spike/ | 手动，见 README |
+| 生产 QQ 真实发送验证 | 未做 | — | — |
