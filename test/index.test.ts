@@ -16,7 +16,9 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
     rmSync(home, { recursive: true, force: true })
   })
   const handlers = new Map<string, (...a: any[]) => void>()
-  const sent: { key: string; text: unknown; op?: string }[] = []
+  const sent: { key: string; text: unknown; op?: string; quote?: string }[] = []
+  let missAll = false
+  let editThrows = false
   const edits: any[] = []
   let dispose: (() => void) | undefined
   let chatExists = true
@@ -25,13 +27,13 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
     im: {
       chat: (key: string) => (chatExists && key === 'stub:1|user:owner' ? { key } : undefined),
       send: async (key: string, content: unknown, options: any) => {
-        sent.push({ key, text: content, op: options?.operationId })
+        sent.push({ key, text: content, op: options?.operationId, quote: options?.quote })
         return sendStatus === 'confirmed' ? { status: 'confirmed' } : { status: sendStatus, error: sendStatus === 'failed' ? 'this chat does not allow active messages' : undefined }
       },
     },
     get: (n: string) => n === 'schedule' ? {
       list: async () => ({ items: tasks }),
-      edit: async (r: any) => { edits.push(r); const ok = tasks.some((x) => x.id === r.id && x.target.create?.agentPreset === 'p'); return ok ? { ...r, status: 'paused' } : { id: r.id, code: 'schedule_not_found' } },
+      edit: async (r: any) => { edits.push(r); if (editThrows) throw new Error('target Session "x" does not exist'); if (missAll) return { id: r.id, code: 'schedule_not_found' }; const ok = tasks.some((x) => x.id === r.id && x.target.create?.agentPreset === 'p'); return ok ? { ...r, status: 'paused' } : { id: r.id, code: 'schedule_not_found' } },
     } : undefined,
     on: (e: string, h: (...a: any[]) => void) => { handlers.set(e, h); return () => handlers.delete(e) },
     effect: (body: () => () => void) => { dispose = body(); return dispose },
@@ -49,7 +51,7 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
     emit('session/event', s, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] }, usage: { inputTokens: 500 } } })
     emit('session/event', s, { type: 'turn/end', data: { turn: 1, reason: { kind } } })
   }
-  return { ctx, emit, sent, edits, log, state, turn, handlers, dispose: () => dispose?.(), noChat: () => (chatExists = false), sendFails: (s = 'failed') => (sendStatus = s) }
+  return { ctx, emit, sent, edits, log, state, turn, handlers, dispose: () => dispose?.(), noChat: () => (chatExists = false), sendFails: (s = 'failed') => (sendStatus = s), missEdits: () => (missAll = true), throwEdits: () => (editThrows = true) }
 }
 
 test('effect body takes no argument and returns a disposer; nothing sends before the owner is bound', (t) => {
@@ -69,16 +71,17 @@ test('after an inbound owner message, a completed turn pushes the plain text wit
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'someone-else', self: false } })
   h.turn('s1', 'a')
   assert.equal(h.sent.length, 0)
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
   assert.equal(h.state().boundTo, 'stub:1|user:owner')
   h.turn('s1', 'HELLO')
-  assert.deepEqual(h.sent, [{ key: chatKey('stub:1', 'owner'), text: 'HELLO', op: 'push:s1:1' }])
+  assert.deepEqual(h.sent.map((s: any) => [s.key, s.text, s.op]), [[chatKey('stub:1', 'owner'), 'HELLO', 'push:s1:1']])
+  assert.equal(typeof h.sent[0]?.quote, 'string', 'sent as a passive reply to the owner message')
   assert.equal(h.state().day.count, 1)
 })
 
 test('binding is to the configured recipient: a second push inside cooldown is held', async (t) => {
   const h = host(t, {})
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
   h.turn('s1', 'a')
   assert.equal(h.sent.length, 1)
   await new Promise((r) => setTimeout(r, 10))
@@ -90,14 +93,14 @@ test('binding is to the configured recipient: a second push inside cooldown is h
 
 test('circuit close resumes the tasks the circuit paused', async (t) => {
   const h = host(t, { cooldownMinutes: 0 }, [{ id: 'sched-1', target: { kind: 'new_once', create: { agentPreset: 'p' } } }, { id: 'sched-2', target: { kind: 'session', sessionId: 'nope' } }])
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
   h.sent.length = 0
   h.dispose()
   const h2 = host(t, { cooldownMinutes: 0 }, [{ id: 'sched-1', target: { kind: 'new_once', create: { agentPreset: 'p' } } }], (home) => {
     mkdirSync(join(home, 'im-push'), { recursive: true })
     writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, day: { date: '2026-12-20', count: 0, recent: [], inputTokens: 0, turns: 0, refusedStreak: 0 }, held: [], circuitOpenAt: Date.now(), paused: { budget: [], circuit: ['sched-1'] }, sessions: [] }))
   })
-  h2.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h2.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
   await new Promise((r) => setTimeout(r, 10))
   assert.deepEqual(h2.edits, [{ id: 'sched-1', action: 'update', patch: { active: true } }])
   assert.ok(h2.log().some((l) => l.event === 'resume' && l.reason === 'resumed:circuit'))
@@ -120,7 +123,7 @@ test('over budget pauses new_once and known session targets of the preset', asyn
 
 test('a missing chat record skips even when bound; a non-completed turn only charges', (t) => {
   const h = host(t, {})
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
   h.noChat()
   h.turn('s1', 'a')
   assert.equal(h.log().at(-1)?.reason, 'no-chat')
@@ -162,13 +165,25 @@ test('disposed instance never writes state again', (t) => {
   assert.equal(readFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), 'utf8'), before)
 })
 
-test('a corrupt state file is refused without echoing its content; a second host is refused too', (t) => {
+test('a state file held by another live process is refused', (t) => {
   const h = host(t, {})
   h.dispose()
-  // Same pid does not count as another holder; fake one.
+  // Same pid does not count as another holder; fake one with the parent process.
   const s = h.state()
   s.holder = { pid: process.ppid, startedAt: 0 }
   writeFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), JSON.stringify(s))
+  const handlers = new Map<string, (...a: any[]) => void>()
+  const ctx: any = { ...h.ctx, on: (e: string, f: (...a: any[]) => void) => { handlers.set(e, f); return () => {} }, effect: (body: () => () => void) => body() }
+  apply(ctx, ctx.config)
+  assert.equal(handlers.size, 0, 'nothing registered')
+  const last = h.log().at(-1)!
+  assert.equal(last.event, 'error')
+  assert.match(String(last.reason), /another im-push instance/)
+})
+
+test('a corrupt state file is refused without echoing its content', (t) => {
+  const h = host(t, {})
+  h.dispose()
   const before = h.log().length
   // A corrupt file whose body looks like a secret must not echo it.
   writeFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), '{"BODYSECRET_7788": 1}')
@@ -205,25 +220,25 @@ test('a stale 0644 tmp file does not leak into the state file mode', (t) => {
 
 test('held content survives a failed digest; an owner message releases it as a passive reply', async (t) => {
   const h = host(t, { quietHours: '00:00-23:59' })
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
   h.turn('s1', 'held one', 'completed', 'sched-1')
   assert.equal(h.sent.length, 0, 'quiet: held')
   assert.equal(h.state().held.length, 1)
   h.sendFails('failed')
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(h.sent.length, 1, 'inbound inside the passive window forces the digest out')
   assert.equal(h.state().held.length, 1, 'a failed digest puts the items back')
   assert.ok(h.log().some((l: any) => l.event === 'digest-dropped'))
   h.sendFails('uncertain')
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(h.state().held.length, 1, 'uncertain is not retried either')
 })
 
 test('when held is full the oldest item is dropped and the newest kept', (t) => {
   const h = host(t, { quietHours: '00:00-23:59' })
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
   for (let i = 1; i <= 6; i++) h.turn('s' + i, 'held ' + i, 'completed', 'sched-' + i)
   const held = h.state().held
   assert.equal(held.length, 5)
@@ -239,7 +254,7 @@ test('a resume the host does not apply keeps the id for the next attempt', async
   const edits: any[] = []
   const ctx: any = { ...h.ctx, on: (e: string, f: (...a: any[]) => void) => { handlers.set(e, f); return () => {} }, effect: (body: () => () => void) => body(), get: () => ({ edit: async (r: any) => { edits.push(r); return { id: r.id, code: 'schedule_not_found' } }, list: async () => ({ items: [] }) }) }
   apply(ctx, ctx.config)
-  handlers.get('im/stored')!({ chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  handlers.get('im/stored')!({ chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(edits[0]?.patch?.active, true)
   const st = JSON.parse(readFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), 'utf8'))
@@ -249,11 +264,72 @@ test('a resume the host does not apply keeps the id for the next attempt', async
 
 test('a digest in flight at dispose is written back to the state file', async (t) => {
   const h = host(t, { quietHours: '00:00-23:59' })
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
   h.turn('s1', 'held one', 'completed', 'sched-1')
   h.ctx.im.send = () => new Promise(() => {})
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
   await new Promise((r) => setTimeout(r, 10))
   h.dispose()
   assert.equal(h.state().held.length, 1, 'the disposer writes the in-flight items back')
+})
+
+test('a send inside the passive window quotes the owner message; later it is an active message', async (t) => {
+  const h = host(t, { cooldownMinutes: 0 })
+  h.emit('im/stored', { key: 'm-1', chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.turn('s1', 'one', 'completed', 'sched-1')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(h.sent[0]?.quote, 'm-1')
+  // Two hours later the window is gone
+  const s = h.state()
+  s.inbound!.at = Date.now() - 2 * 60 * 60_000
+  writeFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), JSON.stringify(s))
+  h.dispose()
+  const ctx: any = { ...h.ctx, on: () => () => {}, effect: (body: () => () => void) => body() }
+  apply(ctx, ctx.config)
+  h.sent.length = 0
+  h.turn('s2', 'two', 'completed', 'sched-2')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(h.sent[0]?.quote, undefined)
+})
+
+test('two refusals open the circuit and pause every schedule of the preset', async (t) => {
+  const h = host(t, { cooldownMinutes: 0 }, [{ id: 'sched-1', target: { kind: 'new', create: { agentPreset: 'p' } } }])
+  h.emit('im/stored', { key: 'm-1', chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.sendFails('failed')
+  h.turn('s1', 'one', 'completed', 'sched-1')
+  await new Promise((r) => setTimeout(r, 50))
+  h.turn('s2', 'two', 'completed', 'sched-2')
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(h.sent.length, 2)
+  assert.notEqual(h.state().circuitOpenAt, undefined)
+  assert.deepEqual(h.edits.map((e) => [e.id, e.patch.active]), [['sched-1', false]])
+  assert.deepEqual(h.state().paused.circuit, ['sched-1'])
+  h.turn('s3', 'three', 'completed', 'sched-3')
+  assert.equal(h.sent.length, 2, 'circuit open: nothing is tried')
+  assert.equal(h.log().at(-1)?.reason, 'circuit')
+})
+
+test('an edit the host rejects or throws on is reported and does not crash; a missed resume keeps the id', async (t) => {
+  const h = host(t, { maxTurnsPerDay: 1 }, [{ id: 'sched-1', target: { kind: 'new', create: { agentPreset: 'p' } } }])
+  h.emit('im/stored', { key: 'm-1', chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  h.missEdits()
+  h.turn('s1', 'a')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.deepEqual(h.edits.map((e) => e.id), ['sched-1'])
+  assert.ok(h.log().some((l: any) => l.event === 'pause' && l.reason === 'edit-miss:schedule_not_found'))
+  assert.deepEqual(h.state().paused.budget, [], 'a task the host did not pause is not ours to resume')
+  // Resume path with a throwing edit (archived session): caught, logged, id kept.
+  const s = h.state()
+  s.paused.circuit = ['sched-9']
+  s.circuitOpenAt = Date.now()
+  h.dispose()
+  writeFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), JSON.stringify(s))
+  const handlers = new Map<string, (...a: any[]) => void>()
+  const ctx: any = { ...h.ctx, on: (e: string, f: (...a: any[]) => void) => { handlers.set(e, f); return () => {} }, effect: (body: () => () => void) => body() }
+  apply(ctx, ctx.config)
+  h.throwEdits()
+  handlers.get('im/stored')!({ key: 'm-2', chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false } })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.ok(h.log().some((l: any) => l.event === 'resume' && String(l.reason).startsWith('edit-failed')))
+  assert.deepEqual(h.state().paused.circuit, ['sched-9'])
 })

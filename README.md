@@ -45,6 +45,7 @@
 | dailyInputTokens | 200000 | 该预设会话一天消耗的输入 token（未命中缓存部分）达到即停 |
 | maxTurnsPerDay | 12 | 该预设会话一天的 turn 数达到即停 |
 
+- 定时任务的 `schedule.edit` 可能抛错（目标会话已归档或不存在）；插件逐条捕获，记 `edit-failed`，不会让宿主退出。
 超预算或连续两次被平台拒收时，插件把所有目标为该预设的 active 定时任务改成暂停（`schedule.edit`），日志里记 `pause`；次日零点（预算）或 owner 再发消息（熔断）时恢复。每天每个原因只扫一遍任务列表。
 
 已知限制：热重载期间在途的暂停不会记入 state，这类任务要手动启用（日志里 `pause` 行带任务 id，可对照）；跨重载的在途发送成功后新实例不计数，每次重载最多少计一条；重载落在 turn 中间的那一轮记 `skip:untracked-turn`，不推。多个宿主共用同一个 `DSH_HOME` 时，第二个实例拒绝加载并记 error。
@@ -55,7 +56,7 @@
 
 - 内容是纯文本字符串（satori Fragment 允许 string），不构造 markdown，宿主不会抓 file:/ 内链。
 - `operationId` 是 `push:<session>:<turn>`，宿主按它幂等；同 id 不同内容返回 conflict。
-- 发送结果只看宿主的英文句：拒收（`does not allow active messages` / `rejected messages from this bot` / …）、超长（`exceeds the platform length limit`）、限额（`quota exceeded` / `frequency limit exceeded`）。平台数字码不会出现在结果里。
+- 发送结果只看宿主的英文句：拒收（`does not allow active messages` / `rejected messages from this bot` / …）、超长（`exceeds the platform length limit`）、限额（`quota exceeded` / `frequency limit exceeded` / `quota or frequency limit` / `rate limiting this bot`）。数字码（40034105 等）只出现在错误句内部，不作匹配依据。
 - 普通失败或限额：60 秒后重试一次（`…:r1`）；超长：截半重试一次。dropped / partial / uncertain 不重试。
 - 合并消息在这几个时刻发出：静默期结束、冷却结束、当天额度在本地零点重置、owner 自己发来消息（此时作为被动回复，不看静默期）。合并发送失败或结果不确定时，内容放回队列等下一次，不会丢；合并队列最多 5 条，满了丢最旧的。
 - 连续两次拒收开熔断，直到 owner 再发一条消息进来；熔断解除后的合并以那条消息为引用（`quote`）发出，走被动回复。

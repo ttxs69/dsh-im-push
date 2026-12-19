@@ -228,10 +228,18 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
     }
     const missed: string[] = []
     for (const id of ids) {
-      const r: any = await schedule.edit({ id, action: 'update', patch })
-      const ok = r?.id === id && r.code === undefined
+      // edit throws ScheduleInputError for an archived or missing session; the host's fail-loud handler would exit on an unhandled rejection.
+      let r: any
+      let thrown: unknown
+      try {
+        r = await schedule.edit({ id, action: 'update', patch })
+      } catch (e) {
+        thrown = e
+      }
+      const ok = thrown === undefined && r?.id === id && r.code === undefined
       if (!ok) missed.push(id)
-      emit({ ts: now(), event: patch.active ? 'resume' : 'pause', reason: ok ? `${why}` : `edit-miss:${r?.code ?? 'unknown'}`, op: id, level: ok ? 'warn' : 'error' })
+      const reason = thrown !== undefined ? `edit-failed:${redact(String((thrown as Error)?.message ?? thrown)).slice(0, 80)}` : ok ? `${why}` : `edit-miss:${r?.code ?? 'unknown'}`
+      emit({ ts: now(), event: patch.active ? 'resume' : 'pause', reason, op: id, level: ok ? 'warn' : 'error' })
     }
     return missed
   }
@@ -253,11 +261,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
           emit({ ts: now(), event: 'pause', reason: 'aborted:disposed', level: 'warn' })
           return
         }
-        state.scanned[why] = state.day.date
         const ids = tasks.filter((task: any) => targetsPreset(task, config.preset, state.sessions)).map((task: any) => String(task.id))
         const missed = await editTasks(ids, { active: false }, `paused:${why}`)
         // Only tasks the host really paused are ours to resume; the misses are reported and left alone.
         state.paused[why] = ids.filter((id) => !missed.includes(id))
+        state.scanned[why] = state.day.date
         if (ids.length === 0) emit({ ts: now(), event: 'pause', reason: 'no-schedule-matches-preset' })
         save()
       })
@@ -272,7 +280,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
       // A failed resume must not orphan a paused task: keep its id for the next attempt.
       state.paused[why] = missed
       save()
-    })
+    }).catch((e: any) => emit({ ts: now(), event: 'resume', reason: `edit-failed:${redact(String(e?.message ?? e))}`, level: 'error' }))
   }
 
   /** New calendar day: counters reset, budget-paused tasks go back on, held content goes out. */
@@ -311,8 +319,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
       save()
       return
     }
+    // Not forced here: the owner's message itself triggers the passive digest (im/stored); a turn only follows the clock.
     releaseHeld()
-    if (state.held.length > 0 && state.circuitOpenAt === undefined && state.inbound && now() - state.inbound.at < PASSIVE_WINDOW_MS) releaseHeld(true)
     const decision = decide({
       config,
       state,

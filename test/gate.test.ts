@@ -46,8 +46,10 @@ test('decision order', () => {
   st.day.lastConfirmedAt = DAY - 10 * 60_000
   assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true }), { kind: 'hold', reason: 'cooldown' })
   delete st.day.lastConfirmedAt
-  st.day.recent.push({ hash: bodyHash('a'), ts: 0 })
+  st.day.recent.push({ hash: bodyHash('a'), ts: DAY })
   assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true }), { kind: 'skip', reason: 'duplicate' })
+  // The same body three hours later is not a duplicate
+  assert.equal(decide({ config, state: st, now: DAY + 3 * 60 * 60_000, outcome: outcome('a'), hasChat: true, bound: true }).kind, 'send')
   st.day.recent = []
   st.day.count = config.dailyLimit
   assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true }), { kind: 'skip', reason: 'daily-limit' })

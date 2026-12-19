@@ -49,7 +49,8 @@ export function decide(input: GateInput): Decision {
   if (inQuiet(now, range, config.timeZone)) return { kind: 'hold', reason: 'quiet' }
   const last = state.day.lastConfirmedAt
   if (last !== undefined && now - last < config.cooldownMinutes * 60_000) return { kind: 'hold', reason: 'cooldown' }
-  if (state.day.recent.some((r) => r.hash === bodyHash(outcome.text))) return { kind: 'skip', reason: 'duplicate' }
+  // Duplicate means the same body confirmed within the last 60 minutes, not any time today.
+  if (state.day.recent.some((r) => now - r.ts < DUPLICATE_WINDOW_MS && r.hash === bodyHash(outcome.text))) return { kind: 'skip', reason: 'duplicate' }
   if (state.day.count >= config.dailyLimit) return { kind: 'skip', reason: 'daily-limit' }
   if (!input.bound) return { kind: 'skip', reason: 'unbound' }
   if (!input.hasChat) return { kind: 'skip', reason: 'no-chat' }
@@ -61,6 +62,9 @@ export function decide(input: GateInput): Decision {
  * Whether a held digest may go out now: outside quiet hours, past cooldown, circuit closed, cap left.
  * Token budget does not apply: the content was already paid for, dropping it would waste it.
  */
+/** Same body confirmed inside this window is not sent again. */
+export const DUPLICATE_WINDOW_MS = 60 * 60_000
+
 export function canRelease(state: PushState, config: PushConfig, now: number): boolean {
   if (state.held.length === 0) return false
   if (state.circuitOpenAt !== undefined) return false
