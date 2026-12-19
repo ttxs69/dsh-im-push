@@ -13,4 +13,5 @@
 | 多宿主共用 DSH_HOME 时第二个实例拒绝运行 | 可用 | src/state.ts heldByOther | test/index.test.ts |
 | 热重载落在 turn 中间时记 skip:untracked-turn | 可用 | src/index.ts | test/index.test.ts |
 | 隔离宿主 e2e（stub 替换 im.send） | 可用 | spike/ | 手动，见 README |
-| 生产 QQ 真实发送验证 | 未做 | — | — |
+| 生产 QQ 真实发送验证（2026-12-20 05:59–06:01，两条 confirmed） | 可用 | — | ~/.dsh/logs/im-push.jsonl |
+| npm 安装形态：tsc 编译到 lib/，main/exports 指向 lib/index.js | 可用 | tsconfig.build.json、scripts.build/prepack | 生产 profile 以别名 dsh-im-push-lib 加载 |

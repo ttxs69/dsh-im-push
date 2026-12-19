@@ -18,7 +18,7 @@
         name: '@deepseek-ai/dsh-time-context'
 ```
 
-2. 装插件，配置三項必填：
+2. 装插件（`npm pack` 会先 `tsc` 编译到 `lib/`；宿主不能加载 `node_modules` 里的 `.ts`），配置三项必填：
 
 ```yaml
 - id: im-push
@@ -30,7 +30,7 @@
     preset: im-push            # 只推这个预设的会话
 ```
 
-3. 用 Web 的「任务」建一个定时任务，目标选「新建会话」+ 预设 `im-push`。也可以在会话里让 agent 调 `schedule_create`，target 必须是 `new` / `new_once` 且 `create.agentPreset` 等于上面那个预设。
+3. 用 Web 的「任务」建一个定时任务，目标选「新建会话」+ 预设 `im-push`。会话里的 `schedule_create` 工具建的新会话固定用当前会话的预设，指定不了 `agentPreset`，所以不要用它建。
 
 4. 先用这个 bot 给机器人发任意一条消息。收到 owner 的入站消息之前，插件一律不推（`unbound`）。
 
