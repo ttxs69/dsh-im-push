@@ -118,3 +118,12 @@ test('errorTag and redact hide ids', () => {
   assert.equal(errorTag(undefined, new Error('x')), 'reject:error')
   assert.equal(redact('user 1234567890123456789 token abcdefabcdefabcdefabcdefabcdef X'), 'user <n> token <id> X')
 })
+
+test('the 60s retry is gated by the daily limit and the circuit', async () => {
+  const state = { day: { count: 6, recent: [], lastConfirmedAt: undefined, refusedStreak: 0 } } as any
+  const events: any[] = []
+  const sends: string[] = []
+  await deliver({ send: async (_id: string, body: string) => { sends.push(body); return { status: 'failed', error: 'boom' } }, state, now: () => 0, emit: (r) => events.push(r), sleep: async () => {}, disposed: () => false, canRetry: () => false }, 'push:a:1', 'x')
+  assert.equal(sends.length, 1)
+  assert.equal(events.at(-1)?.outcome, 'no-retry:failed:gated')
+})

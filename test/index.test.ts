@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -159,4 +159,42 @@ test('disposed instance never writes state again', (t) => {
   const before = readFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), 'utf8')
   h.turn('s1', 'a')
   assert.equal(readFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), 'utf8'), before)
+})
+
+test('a second host on the same DSH_HOME refuses to run and says so', (t) => {
+  const h = host(t, {})
+  h.dispose()
+  // Same pid does not count as another holder; fake one.
+  const s = h.state()
+  s.holder = { pid: process.ppid, startedAt: 0 }
+  writeFileSync(join(process.env.DSH_HOME!, 'im-push', 'state.json'), JSON.stringify(s))
+  const before = h.log().length
+  const handlers = new Map<string, (...a: any[]) => void>()
+  const ctx: any = { ...h.ctx, on: (e: string, f: (...a: any[]) => void) => { handlers.set(e, f); return () => handlers.delete(e) }, effect: (body: () => () => void) => body() }
+  apply(ctx, ctx.config)
+  assert.equal(handlers.size, 0, 'nothing registered')
+  const last = h.log().at(-1)!
+  assert.equal(last.event, 'error')
+  assert.ok(String(last.reason).startsWith('another im-push instance'))
+  assert.ok(h.log().length > before)
+})
+
+test('a turn that started before a reload is reported, not dropped silently', (t) => {
+  const h = host(t, {})
+  h.emit('session/event', { id: 's9', header: { agentPreset: 'p' } }, { type: 'assistant/message', data: { step: 1, message: { content: [{ type: 'text', text: 'x' }] }, usage: { inputTokens: 10 } } })
+  h.emit('session/event', { id: 's9', header: { agentPreset: 'p' } }, { type: 'turn/end', data: { turn: 4, reason: { kind: 'completed' } } })
+  const last = h.log().at(-1)!
+  assert.equal(last.event, 'skip')
+  assert.equal(last.reason, 'untracked-turn')
+  assert.equal(last.turn, 4)
+})
+
+test('a stale 0644 tmp file does not leak into the state file mode', (t) => {
+  const h = host(t, {})
+  h.dispose()
+  const file = join(process.env.DSH_HOME!, 'im-push', 'state.json')
+  writeFileSync(file + '.' + process.pid + '.tmp', '{}', { mode: 0o644 })
+  const ctx: any = { ...h.ctx, on: () => () => {}, effect: (body: () => () => void) => body() }
+  apply(ctx, ctx.config)
+  assert.equal(statSync(file).mode & 0o777, 0o600)
 })
