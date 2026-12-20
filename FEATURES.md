@@ -21,5 +21,8 @@
 | 跟踪条件：预设匹配，或 sessionId 属于 Job 表 | 可用 | src/turn.ts manages | test/turn.test.ts、test/follow.test.ts |
 | 到点检查：script 型先跑脚本比摘要，相同只推进 nextCheckAt；有变化建一条 at 当下 的调度唤醒 Job 会话（prompt 带「这是跟进任务 #n」），count.done 加一；已耗尽的 Job 直接关闭不叫模型 | 可用 | src/follow.ts runDueChecks / startCheckTimer，src/index.ts 接入 | test/follow.test.ts |
 | 计时器：每分钟 tick，加载时按最早 nextCheckAt 恢复；唤醒失败保留旧基线和计数，下次重试 | 可用 | src/follow.ts startCheckTimer | test/follow.test.ts |
+| Job 会话的轮次结束：非句号的回复前加「#n 」推送，状态改 reported 并存 result；句号不推；已耗尽则关闭 | 可用 | src/index.ts handle | test/follow.test.ts |
+| 反馈：owner 回「做了 n」/「没用 n」匹配 reported 的 Job，写 feedback 改 closed，quote 原消息回一句确认；无 key 或无匹配不发 | 可用 | src/index.ts im/stored | test/follow.test.ts |
+| inject [im, schedule]：插件只在带 dsh-schedule 的宿主加载 | 可用 | src/index.ts inject，README 跟进任务 | test/follow.test.ts（假 schedule） |
 | 检查脚本必须在 $DSH_HOME/im-push/checks/ 内（realpath，拒绝 ..、越界绝对路径、符号链接逃逸） | 可用 | src/jobs.ts resolveCheckPath/assertInsideChecks | test/jobs.test.ts |
 | 先脚本后模型：脚本无 shell 运行、30 秒超时，sha-256 前 16 位做 baseline，相同不算变化，失败算变化 | 可用（尚无调用方） | src/jobs.ts checkJob/runScript | test/jobs.test.ts |

@@ -1,6 +1,8 @@
 # EVENTS
 
 ## 2026-12-20
++- 跟踪与推送、反馈两步合在一个提交：都改 index.ts 的 handle 和 im/stored，拆开需要部分暂存，收益不大。
+- 「做了 n」目前只记录不改：im/stored 在 im/message 瀑布之前发出，插件在这里回复确认后，消息仍会进分派会话跑一轮。要拦住需要 ctx.on('im/message') 返回 {kind:'handled'}，留给下一步。
 - 跟进任务：Job 多了一个架构稿里没有的字段 everyMinutes，因为推进 nextCheckAt 需要间隔。checkJob 的原因多一个 changed（基线已存在且摘要不同）；之前只有 baseline，日志分不清首次和变化。
 - 跟进检查用插件自己的计时器（每分钟 tick + 按最早 nextCheckAt 的一次性定时），不走 schedule：每次检查都要先跑脚本再决定是否叫模型，schedule 只负责唤醒会话。唤醒失败时保留旧基线，下一次检查会再看到变化并重试。
 - 预算暂停扫描把 active Job 的会话 id 一起算进去：唤醒调度指向这些会话，不暂停会在预算耗尽后继续跑。

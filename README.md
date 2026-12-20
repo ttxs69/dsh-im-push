@@ -23,7 +23,7 @@
 ```yaml
 - id: im-push
   name: dsh-im-push
-  inject: [im]
+  inject: [im, schedule]
   config:
     bot: qq:<appId>             # dsh-im 的 bot id：<platform>:<appId>，不是 im_connector.json 里的 bot-… 存储 id
     ownerOpenId: XXXX          # 该 bot 的 owner openid（~/.dsh/storages/im_connector.json → bots.<id>.owner）
@@ -33,6 +33,14 @@
 3. 用 Web 的「任务」建一个定时任务，目标选「新建会话」+ 预设 `im-push`。会话里的 `schedule_create` 工具建的新会话固定用当前会话的预设，指定不了 `agentPreset`，所以不要用它建。
 
 4. 先用这个 bot 给机器人发任意一条消息。收到 owner 的入站消息之前，插件一律不推（`unbound`）。
+
+## 跟进任务
+
+插件 `inject` 了 `schedule`，所以只在带 dsh-schedule 的宿主里加载；headless 或没装 schedule 的 profile 不会加载它。
+
+owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `follow_create` 建任务：`check` 是 `{ kind: 'script', path, args? }`（脚本必须放在 `$DSH_HOME/im-push/checks/` 里，不接受符号链接逃逸）或 `{ kind: 'model', question }`；`everyMinutes` 1–1440；`end` 是 `{ kind: 'result' }`（默认）、`{ kind: 'count', max }` 或 `{ kind: 'until', at }`。任务存在 `$DSH_HOME/im-push/jobs.json`，编号从 1 递增不复用。
+
+到点先跑脚本：输出（stdout+stderr 的 sha-256 前 16 位）没变只推进下一次检查时间，不打扰；变了或脚本失败才唤醒任务的会话叫模型判断，值得说才推，推送以「#n 」开头；model 型每次到点都叫模型。owner 回「做了 n」或「没用 n」关闭任务并记下反馈。`follow_list` 看任务，`follow_cancel` 关任务。
 
 ## 门控与默认值
 

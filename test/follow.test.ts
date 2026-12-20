@@ -20,8 +20,15 @@ function host(t: { after(f: () => void): void }, extra: Record<string, unknown> 
   const creates: any[] = []
   const tools = new Map<string, any>()
   let createFails = false
+  const sent: { text: unknown; quote?: string }[] = []
   const ctx: any = {
-    im: { chat: (key: string) => (key === 'stub:1|user:owner' ? { key } : undefined), send: async () => ({ status: 'confirmed' }) },
+    im: {
+      chat: (key: string) => (key === 'stub:1|user:owner' ? { key } : undefined),
+      send: async (_key: string, content: unknown, options: any) => {
+        sent.push({ text: content, quote: options?.quote })
+        return { status: 'confirmed' }
+      },
+    },
     get: (n: string) => n === 'schedule' ? {
       list: async () => ({ items: [], total: 0 }),
       create: async (r: any) => {
@@ -41,7 +48,14 @@ function host(t: { after(f: () => void): void }, extra: Record<string, unknown> 
   const owner = (text: string) => emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random(), text })
   const jobs = () => JSON.parse(readFileSync(jobsFile(), 'utf8'))
   const call = (name: string, args: any, exec: any = { agent: { session: { id: 'dispatch', header: { cwd: '/tmp/wd' } } } }) => tools.get(name)!.execute(args, exec)
-  return { home, tools, creates, jobs, owner, call, emit, failCreate: () => (createFails = true) }
+  // A turn on a session whose header carries no preset: only the job table can make it tracked.
+  const turn = (id: string, text: string) => {
+    const s = { id, header: {} }
+    emit('session/event', s, { type: 'turn/start', data: { turn: 1 } })
+    emit('session/event', s, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] }, usage: { inputTokens: 100 } } })
+    emit('session/event', s, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  }
+  return { home, tools, creates, jobs, owner, call, emit, sent, turn, failCreate: () => (createFails = true) }
 }
 
 test('follow_create allocates number 1, reserves a preset session through schedule.create and records it', async (t) => {
@@ -225,4 +239,65 @@ test('the timer fires at the earliest nextCheckAt and stops cleanly', async (t) 
   stop()
   assert.equal(h.creates.length, 1)
   assert.ok(j.nextCheckAt! - start >= 5 * 60_000 && j.nextCheckAt! - start < 5 * 60_000 + 1_000, `next check one interval after the tick: ${j.nextCheckAt! - start}`)
+})
+// ---- push ----
+
+test('a job turn ends with "#n " in front of the text, marks the job reported and stores the result', async (t) => {
+  const h = host(t)
+  h.owner('盯着构建')
+  await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: '构建失败了吗' }, everyMinutes: 5 })
+  await new Promise((r) => setTimeout(r, 10))
+  h.turn('session-1', '.')
+  assert.equal(h.sent.length, 0, 'the holder turn stays silent')
+  assert.equal(h.jobs().jobs[0].status, 'active')
+  h.turn('session-1', '构建失败了，错误在 src/a.ts:12')
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(h.sent.length, 1)
+  assert.ok(String(h.sent[0].text).startsWith('#1 构建失败了'), String(h.sent[0].text))
+  const [job] = h.jobs().jobs
+  assert.deepEqual([job.status, job.result?.text.slice(0, 3)], ['reported', '#1 '])
+})
+
+test('a turn on a session nobody tracks is not pushed', async (t) => {
+  const h = host(t)
+  h.owner('hi')
+  h.turn('stranger', 'hello')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(h.sent.length, 0)
+})
+// ---- feedback ----
+
+test('"做了 1" closes the reported job, records the feedback and confirms with a quote', async (t) => {
+  const h = host(t)
+  h.owner('盯着构建')
+  await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'fb-too-early', text: '做了 1' })
+  assert.equal(h.sent.length, 0, 'not reported yet: nothing to confirm')
+  h.turn('session-1', '构建失败了')
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(h.jobs().jobs[0].status, 'reported')
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'fb-1', text: '做了 1' })
+  await new Promise((r) => setTimeout(r, 30))
+  const ack = h.sent.at(-1)!
+  assert.equal(ack.quote, 'fb-1')
+  assert.equal(ack.text, '已记下：跟进任务 #1 做完了')
+  const [job] = h.jobs().jobs
+  assert.deepEqual([job.status, job.feedback?.kind, job.feedback?.messageKey], ['closed', 'done', 'fb-1'])
+})
+
+test('"没用 1" records useless; an unknown number or no message key sends nothing', async (t) => {
+  const h = host(t)
+  h.owner('盯着')
+  await h.call('follow_create', { watch: 'a', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  await h.call('follow_create', { watch: 'b', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  h.turn('session-2', '结果')
+  await new Promise((r) => setTimeout(r, 30))
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'x', text: '做了 9' })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, text: '没用 2' })
+  assert.equal(h.jobs().jobs[1].status, 'reported', 'no message key: no feedback')
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'fb-2', text: '没用 2' })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(h.sent.at(-1)!.text, '已记下：跟进任务 #2 的结果没用')
+  assert.deepEqual([h.jobs().jobs[1].status, h.jobs().jobs[1].feedback?.kind], ['closed', 'useless'])
+  assert.equal(h.jobs().jobs[0].status, 'active')
 })

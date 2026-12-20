@@ -3,16 +3,18 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { resolveConfig, type RawConfig } from './config.ts'
 import { registerFollowTools, startCheckTimer } from './follow.ts'
+import { QUIET_TOKEN } from './gate.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
 import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
 import { inQuiet, nextLocalMidnight, parseQuietHours } from './quiet.ts'
-import { checksDirOf, ensureChecksDir, jobForSession, loadJobs, saveJobs, type Job, type JobsFile } from './jobs.ts'
+import { checksDirOf, ensureChecksDir, exhausted, jobForSession, loadJobs, parseFeedback, saveJobs, type Job, type JobsFile } from './jobs.ts'
 import { HELD_MAX, heldByOther, hostStartedAt, loadState, rollover, saveState } from './state.ts'
 import { TurnTracker } from './turn.ts'
 import type { EventRecord, PushState, TurnOutcome } from './types.ts'
 
 export const name = 'im-push'
-export const inject = ['im']
+// schedule is required: follow_create reserves a session through it and the check timer wakes sessions through it.
+export const inject = ['im', 'schedule']
 
 export interface ContextLike {
   im?: {
@@ -337,7 +339,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
   }
 
   let hinted = false
-  const handle = (outcome: TurnOutcome): void => {
+  const handle = (letOutcome: TurnOutcome): void => {
+    let outcome = letOutcome
     onRollover()
     if (!state.sessions.includes(outcome.sessionId)) {
       state.sessions.push(outcome.sessionId)
@@ -362,6 +365,23 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
     if (!outcome.completed) {
       save()
       return
+    }
+    // A follow job's turn: a real answer is reported as "#n …" and the job waits for the owner's feedback;
+    // a bare QUIET_TOKEN means "not worth telling" and leaves the job active.
+    const job = jobForSession(jobs, outcome.sessionId)
+    if (job) {
+      wakePending.delete(job.n)
+      if (outcome.text.trim() !== '' && outcome.text.trim() !== QUIET_TOKEN) {
+        outcome = { ...outcome, text: `#${job.n} ${outcome.text.trim()}` }
+        job.status = 'reported'
+        job.result = { at: now(), text: outcome.text.slice(0, 500) }
+        emit({ ts: now(), event: 'follow-report', job: job.n, session: outcome.sessionId, chars: outcome.text.length })
+      } else if (exhausted(job, now())) {
+        job.status = 'closed'
+        job.nextCheckAt = undefined
+        emit({ ts: now(), event: 'follow-close', job: job.n, reason: 'exhausted:silent' })
+      }
+      saveJobsNow()
     }
     // Not forced here: the owner's message itself triggers the passive digest (im/stored); a turn only follows the clock.
     releaseHeld()
@@ -415,6 +435,20 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
         state.boundTo = key
         if (typeof message.key === 'string') state.inbound = { key: message.key, at: now() }
         if (typeof message.text === 'string') inboundText = message.text.slice(0, 500)
+        // "做了 n" / "没用 n": close the reported job and confirm, quoting the owner's message.
+        const feedback = typeof message.text === 'string' ? parseFeedback(message.text) : undefined
+        const job = feedback && jobs.jobs.find((j) => j.n === feedback.n && j.status === 'reported')
+        if (feedback && job && typeof message.key === 'string' && message.key !== '') {
+          job.feedback = { kind: feedback.kind, at: now(), messageKey: message.key }
+          job.status = 'closed'
+          job.nextCheckAt = undefined
+          saveJobsNow()
+          emit({ ts: now(), event: 'follow-feedback', job: job.n, outcome: feedback.kind })
+          void ctx.im!
+            .send(key, feedback.kind === 'done' ? `已记下：跟进任务 #${job.n} 做完了` : `已记下：跟进任务 #${job.n} 的结果没用`, { quote: message.key })
+            .then((r: any) => emit({ ts: now(), event: 'follow-feedback-ack', job: job.n, outcome: r?.status ?? 'unknown', level: r?.status === 'confirmed' ? 'info' : 'error' }))
+            .catch((e: any) => emit({ ts: now(), event: 'follow-feedback-ack', job: job.n, outcome: 'failed', reason: redact(String(e?.message ?? e)), level: 'error' }))
+        }
         onRollover()
         if (state.circuitOpenAt === undefined) {
           save()
@@ -430,7 +464,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
         releaseHeld()
         scheduleRelease()
         // The digest after a circuit closes is a passive reply to the owner's message: it must go out even if the active-message switch is still off.
-          } catch (e) {
+      } catch (e) {
         emit({ ts: now(), event: 'error', reason: redact(String((e as Error)?.message ?? e)), level: 'error' })
       }
     })
