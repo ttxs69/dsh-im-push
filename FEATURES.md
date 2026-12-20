@@ -37,3 +37,10 @@
 | follow_report 成功后调 exec.concludeTurn() 替模型结束本轮，模型不必再回「。」；提醒正文删掉与工具描述重复的句子 | 可用 | src/follow.ts follow_report/wakePrompt | test/follow.test.ts |
 | 生成脚本的沙箱：解释器白名单、realpath+sha256、杀进程组、git 传输与 ssh 钉死、输出脱敏 | 可用 | src/script.ts、src/scrub.ts | test/script.test.ts、test/scrub.test.ts |
 | 隔离验证六步（建任务、首报、两次无变化、变化唤醒并推送、别盯了） | 已验证 2026-12-20 | spike/x2-e2e-stub.ts | 笔记 research/personal-agent/notes/x2-e2e.md |
+| task-preset 撤回 10 个提示段；dsh-cua / dsh-file-reference-local 在 agent/created 上注册到 agent scope 的两段，由 task-preset 晚一拍在 agent.ctx 上再注册空段盖掉（依赖加载顺序，README 写明） | 可用 | src/task-preset.ts apply（agent/created + setImmediate） | test/task-preset.test.ts，scripts/e2e-v3.mjs |
+| taskPreset 存在性：加载时问 agentPresets.resolve，unknown 记 task-preset-missing 并改用 preset；create 报 agent-preset/not-found 时同样回退一次；会话从没跑过一轮而唤醒送不到时清掉 sessionId/scheduleId | 可用 | src/index.ts presetMissing，src/follow.ts createSession / tickJob | test/index.test.ts、test/follow.test.ts |
+| pendingWake 置位后先保存再建调度；pendingWake.sessionId 预留的会话也认作该 Job 的会话 | 可用 | src/follow.ts tickJob，src/jobs.ts jobForSession | test/follow.test.ts、test/jobs.test.ts |
+| 预算耗尽（超预算或日轮次上限）且还有 active 任务时推一条「今天额度用完了，#2 #3 零点接着盯」，每种原因每天一条，走 requested 路径（静默期则 hold） | 可用 | src/index.ts exhaustedNotice，timer blockedNotice | test/index.test.ts |
+| 反馈正则：「别盯3了」「不盯3」「不要盯3了」「停3」都关闭；停一下/别停/不停/先停不匹配 | 可用 | src/jobs.ts FEEDBACK_RE | test/jobs.test.ts、test/index.test.ts |
+| follow_report 未送达也结束本轮；not-job-session 不置 reportCalled；首轮失败原因中文（ENOENT→找不到脚本或解释器） | 可用 | src/follow.ts report / failureText | test/follow.test.ts |
+| 回读文案：末句「有动静会以「#n」开头发你。回「停」结束。」，写明间隔（每 N 分钟 / 小时），300 字截断时末尾加「…」 | 可用 | src/follow.ts readbackText / head / everyText | test/follow.test.ts、test/index.test.ts |

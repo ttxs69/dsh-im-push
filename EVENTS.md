@@ -1,5 +1,11 @@
 # EVENTS
 
+## 2026-12-21
+- task-preset 只有 8 段生效（v3-e2e 隔离宿主实测）：dsh-cua（dsh-cua/lib/index.js:3273 起）和 dsh-file-reference-local（lib/index.js:338-366）在 agent/created 里用 agent.ctx.inject(['systemPrompt']) 把 computer-use:dsh-cua（16,679 字）和 context:file-reference（407 字）注册到 agent scope，预设 scope 的空段被更近的 scope 盖住。dsh-system-prompt 的规则是「nearest scope wins, then latest registration」。改法：task-preset 监听 agent/created，setImmediate 后在 agent.ctx 上注册同样的空段（我们的预设子插件挂得晚，同 scope 后注册者胜；晚一拍是为了不依赖 serial 监听里的先后）。没选「比较 inspectCompositions 的预设 id」：agent/created 沿 scope 链向上冒泡，只有本预设的 agent 会送到这个插件。
+- taskPreset 不存在时的死循环：dsh-schedule 的 new_once 不校验预设，运行时 agent-preset-registry retain 抛 agent-preset/not-found 只记 warn，job.sessionId 已存下；之后每次唤醒都走 session 目标并报 target Session does not exist，wakeFailed 无限退避。改法：加载时 ctx.get('agentPresets').resolve（服务存在才问），not-found 记 task-preset-missing 改用 preset；create 返回 not-found 时回退一次；会话 turnsRan 为 0 且唤醒送不到时清掉 sessionId/scheduleId。turnsRan 由 wakeTurn 记，否则分不清「死预留」和「跑过的会话」。
+- 预算耗尽通知要 poke 计时器：blocked 状态下计时器按 BLOCKED_POLL_MS（1s）轮询，但进入 blocked 前它可能已按下一个 nextCheckAt（一小时后）睡下，handle 里的 budget:over 不叫醒它。加 pokeTimer?.()；日推送额度用完那一条同理。这条通知是真实推送，计入 day.count，只是免过 gate。
+- follow_report 未送达（held/dropped/failed）之前不结束本轮，模型会再试一次再花一步；现在一律 concludeTurn，not-job-session 除外（它不是该任务的会话，模型改对会话还有戏，也不置 reportCalled）。
+
 ## 2026-12-20
 - 19:15 生产验证命中规则后的推送（Job 4）。当天预算只剩 1 轮，从 QQ 建任务走不完三步，所以停用插件后直接写 jobs.json 和 checks/job-4.run，任务会话用 session_bridge_create(agentPreset im-push) 建，firstReport 记 delivered 跳过首报。检出变化 → 唤醒 → 模型只调一次 follow_report(rule=1) → 19:16:02 QQ confirmed。三个子代理交叉核对（notes/z1-evidence.md、z2-session.md、z3-limits.md）逐项一致。带出：一轮 25k token 里 94% 是工具定义和系统提示；推送后的尾步被记成 skip follow-closed（标签错，已改 follow-tool-reported）；follow_report 不查调用者。
 - 2026-12-20 18:17 生产首测 0.2.0：QQ 一句话建任务 39 秒，回读与首报各一条；首报因 text-too-long 被拒两次（整轮 25,519 token）。18:36 「别盯3了」21 秒关闭任务。
