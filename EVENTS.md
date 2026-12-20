@@ -1,6 +1,7 @@
 # EVENTS
 
 ## 2026-12-20
+- 15:10:46 用户在 QQ 回「做了 2」：im/stored 关闭任务 2，回执 15 字 confirmed（feedback:2:<ts>），1.3 秒后 im/message 瀑布记 intercepted，消息没有进分派会话。至此整条链路在生产走通：手机一句话建任务 → 定时跑脚本、变了才叫模型 → 推「#n」→「做了 n」关闭。
 - 0.1.10：审查 n1-review 发现 blocked 时早触发计时器以 0ms 自旋（blocked 的 tick 不推进 nextCheckAt，armEarly 再按「已过期」重挂），实测每秒 848 次；0.1.7 起就有，加了 limit 后每天额度用完都会出现。改为 blocked 时每秒轮询，poke 立即 tick。补 index 层接线测试（额度用完 → 不跑脚本、一行 skipped:limit）。
 - 0.1.9：每日推送额度用完后仍会唤醒任务会话，模型跑完一轮才在推送时被 daily-limit 拦下（14:37，turn 2 白花 734 token）。改 tick 的 blocked 判定加 limit：额度用完时不检查也不唤醒，记一行 skipped:limit；额度恢复后的第一次检查仍能检出这期间的变化。当天 6 条额度是被测试和探针用掉的，生产配置先把 dailyLimit 提到 12。
 - QQ 入站从 13:34 起收不到消息，用户发了两次都没进宿主；期间出站（14:05 推送）正常，到网关 101.91.19.174:443 的 TCP 一直是 ESTABLISHED。14:23:50 把 include:im-connector-qq 关再开（热生效，无重启），socket 新建，用户下一条消息 14:25:51 即入站。原因未查明：适配器自带心跳与僵尸检测（cordis-plugin-im-adapter-qq/src/ws.ts:126,219-229，未收到 HEARTBEAT_ACK 判僵尸），所以不是静默半开连接，更像是网关侧会话有效但不投递；宿主 stdout 日志自 12-19 15:14 起无新行，没法看 RESUME/重连记录。可用的处置手段：重连该插件。
