@@ -172,8 +172,10 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     }
   }
   // Active rows that never got a session come from a crash or reload mid-create: nothing can wake them.
+  // Exception: a model check created inside quiet hours waits for its first report without a session (DESIGN-v2 §3).
   for (const job of jobs.jobs) {
     if (job.status !== 'active' || job.sessionId !== undefined) continue
+    if (job.check.kind === 'model' && job.firstReport?.status === 'pending' && (job.firstReport.attempts ?? 0) === 0) continue
     job.status = 'closed'
     job.nextCheckAt = undefined
     delete job.pendingWake
@@ -523,12 +525,12 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
    const wake = job.pendingWake
     const reject = lastReject.get(outcome.sessionId)
     lastReject.delete(outcome.sessionId)
-    reported.delete(outcome.sessionId)
+    const toolReported = reported.delete(outcome.sessionId)
     if (job.status !== 'active' || wake === undefined) {
       emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: job.status === 'active' ? 'follow-not-wake' : 'follow-closed', job: job.n })
       return
     }
-    if (reported.has(outcome.sessionId)) {
+    if (toolReported) {
       delete job.pendingWake
       saveJobsNow()
       emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: 'follow-tool-reported', job: job.n })
