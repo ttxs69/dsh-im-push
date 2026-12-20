@@ -8,6 +8,8 @@ export interface PushConfig {
   ownerOpenId: string
   /** Agent preset of the sessions this plugin manages. */
   preset: string
+  /** Agent preset of the job sessions that follow_report runs in (DESIGN-v3 §1.1): few tools, a small system prompt. */
+  taskPreset: string
   quietHours?: string
   timeZone: string
   dailyLimit: number
@@ -36,7 +38,7 @@ export interface DayState {
 }
 
 export interface PushState {
-  version: 1
+  version: 2
   day: DayState
   /** Held across rollover: content already paid for must not vanish at midnight. */
   held: HeldItem[]

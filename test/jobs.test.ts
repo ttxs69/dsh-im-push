@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { allocateJob, assertInsideChecks, checkJob, exhausted, fmtLocal, jobForSession, loadJobs, nextCheckAt, parseFeedback, resolveCheckPath, saveJobs, type Check, type Job, type JobsFile } from '../src/jobs.ts'
-import { describeJob, owesFirstReport, wakePrompt } from '../src/follow.ts'
+import { describeJob, wakePrompt } from '../src/follow.ts'
 import { describeSource, GIT_PINNED, runScript, sha256Of, writeScript } from '../src/script.ts'
 
 function home(t: { after(f: () => void): void }) {
@@ -26,7 +26,7 @@ function home(t: { after(f: () => void): void }) {
 
 const job = (extra: Partial<Job> = {}): Job => ({
   n: 1, status: 'active', origin: { chat: 'c', messageKey: 'm', at: 0, text: '盯着' }, watch: 'X', goal: '盯 X', everyMinutes: 30,
-  check: { kind: 'model', question: '?' }, end: { kind: 'result' }, notify: { rules: [{ text: 'CI 红了' }] }, firstReport: { status: 'delivered', attempts: 0 }, pushes: { date: '2026-12-20', count: 0 }, ...extra,
+  check: { kind: 'model', question: '?' }, end: { kind: 'result' }, notify: { rules: [{ text: 'CI 红了' }] }, pushes: { date: '2026-12-20', count: 0 }, ...extra,
 })
 
 /** A script check row whose identity fields are whatever the named file currently holds. */
@@ -35,7 +35,7 @@ const sh = (extra: Record<string, unknown> = {}): Check => ({ kind: 'script', pa
 test('a missing jobs file is an empty list; numbers count from 1 and are never reused', (t) => {
   const h = home(t)
   const jobs = loadJobs(h.file)
-  assert.deepEqual(jobs, { version: 1, nextN: 1, jobs: [] })
+  assert.deepEqual(jobs, { version: 2, nextN: 1, jobs: [] })
   const a = allocateJob(jobs, job())
   const firstRow = jobs.jobs[0] as Job
   firstRow.status = 'closed'
@@ -51,9 +51,9 @@ test('an unreadable or malformed jobs file is an error, not an empty list', (t) 
   const h = home(t)
   writeFileSync(h.file, '{not json')
   assert.throws(() => loadJobs(h.file))
-  writeFileSync(h.file, JSON.stringify({ version: 2, nextN: 1, jobs: [] }))
+  writeFileSync(h.file, JSON.stringify({ version: 3, nextN: 1, jobs: [] }))
   assert.throws(() => loadJobs(h.file))
-  writeFileSync(h.file, JSON.stringify({ version: 1, nextN: 1, jobs: [job()] }))
+  writeFileSync(h.file, JSON.stringify({ version: 2, nextN: 1, jobs: [job()] }))
   // One bad row goes and is reported; the other rows still load.
   const dropped: string[] = []
   assert.deepEqual(loadJobs(h.file, { onDrop: (_j, why) => dropped.push(why) }).jobs, [])
@@ -73,8 +73,6 @@ test('job rows that break the field rules are dropped one by one and reported', 
     [{ notify: { rules: [] } }, 'bad notify'],
     [{ notify: { rules: Array(6).fill({ text: 'CI 红了' }) } }, 'bad notify'],
     [{ notify: { rules: [{ text: 'x'.repeat(121) }] } }, 'bad notify rule'],
-    [{ firstReport: { status: 'maybe', attempts: 0 } } as any, 'bad firstReport'],
-    [{ firstReport: { status: 'pending', attempts: -1 } }, 'bad firstReport'],
     [{ pushes: { date: 1, count: 0 } } as any, 'bad pushes'],
     [{ pushes: { date: 'd', count: -1 } }, 'bad pushes'],
     [{ pendingWake: { at: Date.now(), reason: 'whenever' } } as any, 'bad pendingWake'],
@@ -88,7 +86,7 @@ test('job rows that break the field rules are dropped one by one and reported', 
   ]
   const rows = bad.map(([over], i) => job({ n: i + 1, ...over }))
   rows.push(job({ n: bad.length + 1, status: 'reported', check: sh() }))
-  writeFileSync(h.file, JSON.stringify({ version: 1, nextN: rows.length + 1, jobs: rows }))
+  writeFileSync(h.file, JSON.stringify({ version: 2, nextN: rows.length + 1, jobs: rows }))
   const dropped: [number, string][] = []
   const loaded = loadJobs(h.file, { checksDir: h.checks, onDrop: (j, reason) => dropped.push([(j as Job).n, reason]) })
   assert.deepEqual(loaded.jobs.map((j) => j.n), [rows.length])
@@ -155,23 +153,23 @@ test('a model check is always a change; end conditions are derived, never stored
 })
 
 
-test('prompts name the job and tell the model to stay quiet when nothing is worth saying', () => {
+test('prompts name the job, carry the output and the rules, and leave every instruction to the follow_report definition', () => {
   const m = wakePrompt(job(), { changed: true, reason: 'model' })
   assert.ok(m.includes('这是跟进任务 #1：X'))
   assert.ok(m.includes('?'))
   const s = wakePrompt(job({ check: sh({ path: 'c.sh', args: ['a b'] }) }), { changed: true, reason: 'same' })
-  assert.ok(s.includes('脚本输出没有变化') && s.includes('一条都不命中，只回复一个句号'), s)
+  assert.ok(s.includes('脚本输出没有变化') && !s.includes('只回复一个句号'), s)
   assert.ok(!s.includes('<check-output>\n'), 'a same output hands over nothing')
   const c = wakePrompt(job({ check: sh({ path: 'c.sh' }) }), { changed: true, reason: 'changed', output: 'r1 未提交 2\n' })
   assert.ok(c.includes('<check-output>r1 未提交 2</check-output>'))
-  assert.ok(c.includes('不要自己再运行脚本'), 'the job session may be sandboxed away from what the script reads')
+  assert.ok(c.includes('判断：这次的内容命中哪条规则？') && !c.includes('不要自己再运行脚本'), 'how to decide is said once, in the definition')
   const big = wakePrompt(job({ check: sh({ path: 'c.sh' }) }), { changed: true, reason: 'changed', output: 'x'.repeat(1_600) })
   assert.ok(big.includes('…（已截断）') && !big.includes('x'.repeat(1_600)))
   const f = wakePrompt(job({ check: sh({ path: 'c.sh' }) }), { changed: true, reason: 'script-failed', error: 'exit 1' })
   assert.ok(f.includes('检查脚本失败：退出码非零'), f)
   const head = (j: ReturnType<typeof job>, deps?: Parameters<typeof describeJob>[1]) => describeJob(j, deps).split('\n')
   assert.equal(head(job({ end: { kind: 'count', max: 3, done: 1 } }))[0], '#1 盯着：X')
-  assert.equal(head(job({ end: { kind: 'count', max: 3, done: 1 } }))[1], '每 30 分钟看一次（最多推 3 次），下次 等首报发出后排。会推：CI 红了')
+  assert.equal(head(job({ end: { kind: 'count', max: 3, done: 1 } }))[1], '每 30 分钟看一次（最多推 3 次）。会推：CI 红了')
   const until = job({ end: { kind: 'until', at: Date.UTC(2026, 11, 21, 16, 5) }, nextCheckAt: Date.UTC(2026, 11, 21, 8, 0), failures: 2 })
   const u = head(until, { timeZone: 'Asia/Shanghai' })
   assert.equal(u[0], '#1 盯着：X')
@@ -188,7 +186,7 @@ test('feedback is only the exact 「做了 n」 or 「没用 n」', () => {
 })
 
 test('next lookup covers only active jobs; the session lookup knows every job', () => {
-  const jobs: JobsFile = { version: 1, nextN: 4, jobs: [
+  const jobs: JobsFile = { version: 2, nextN: 4, jobs: [
     job({ n: 1, nextCheckAt: 20 }),
     job({ n: 2, nextCheckAt: 10, sessionId: 's2' }),
     job({ n: 3, status: 'reported', nextCheckAt: 0 }),
@@ -246,7 +244,7 @@ test('checkJob scrubs script output and error text before truncating and names t
 test('a v1 row is upgraded in memory on every load, never rewritten; a disallowed interpreter drops it', (t) => {
   const h = home(t)
   h.script('check.sh', 'echo hi')
-  const v1 = { n: 1, status: 'active', origin: { chat: 'c', messageKey: 'm', at: 0, text: '盯着' }, watch: 'W', check: { kind: 'script', path: 'check.sh' }, everyMinutes: 5, end: { kind: 'result' }, sessionId: 's' }
+  const v1 = { n: 1, status: 'active', origin: { chat: 'c', messageKey: 'm', at: 0, text: '盯着' }, watch: 'W', check: { kind: 'script', path: 'check.sh' }, everyMinutes: 5, end: { kind: 'result' }, sessionId: 's', firstReport: { status: 'pending', attempts: 2, lastSkip: 'budget' }, pendingWake: { at: 5, reason: 'first' } }
   const venv = join(h.dir, 'venv', 'bin')
   mkdirSync(venv, { recursive: true })
   writeFileSync(join(venv, 'python'), '')
@@ -261,30 +259,35 @@ test('a v1 row is upgraded in memory on every load, never rewritten; a disallowe
   const j = loaded.jobs[0] as Job
   assert.equal(j.goal, 'W')
   assert.deepEqual(j.notify, { rules: [{ text: '脚本输出变了就报告' }] })
-  assert.deepEqual(j.firstReport, { status: 'delivered', attempts: 0 })
+  assert.equal('firstReport' in j, false, 'the v1 firstReport field is dropped by the migration')
+  assert.equal(j.pendingWake, undefined, 'a v1 first-report wake is no wake')
   assert.deepEqual(j.pushes, { date: new Date().toISOString().slice(0, 10), count: 0 })
   assert.equal(j.pendingWake, undefined)
   const c = j.check as Extract<Check, { kind: 'script' }>
   assert.equal(c.sha256, sha256Of(readFileSync(join(h.checks, 'check.sh'), 'utf8')))
   assert.equal(c.interpreter, realpathSync('/bin/sh'))
   // Bad v2 fields are still dropped like any other bad row.
-  writeFileSync(h.file, JSON.stringify({ version: 1, nextN: 2, jobs: [{ ...v1, notify: { rules: [] } }] }))
+  writeFileSync(h.file, JSON.stringify({ version: 2, nextN: 2, jobs: [{ ...v1, notify: { rules: [] } }] }))
   const again: string[] = []
   assert.equal(loadJobs(h.file, { checksDir: h.checks, onDrop: (_j, r) => again.push(r) }).jobs.length, 0)
   assert.deepEqual(again, ['bad notify'])
 })
 
-test('feedback: the three stop words are a cancel; done and useless unchanged', () => {
-  for (const w of ['别盯了', '不盯了', '取消']) {
-    assert.deepEqual(parseFeedback(w + ' 3'), { kind: 'cancel', n: 3 })
-    assert.deepEqual(parseFeedback(' ' + w + '12 '), { kind: 'cancel', n: 12 })
+test('feedback: nine phrasings close or grade a job; a stop without a number is a cancel with no number', () => {
+  for (const w of ['停', '别盯了', '不盯了', '不要盯了']) {
+    assert.deepEqual(parseFeedback(w + ' 3'), { kind: 'cancel', n: 3 }, w)
+    assert.deepEqual(parseFeedback(' ' + w + '12 '), { kind: 'cancel', n: 12 }, w)
+    assert.deepEqual(parseFeedback(w), { kind: 'cancel' }, w + ' without a number')
   }
-  for (const bad of ['别看了 3', '取消', '别盯了 -1', '别盯了 3 吧']) assert.equal(parseFeedback(bad), undefined, bad)
+  assert.deepEqual(parseFeedback('停。'), { kind: 'cancel' }, 'trailing punctuation is allowed')
+  for (const bad of ['停 -1', '停 3 吧', '别看了 3', '取消', '停一下', '不盯']) assert.equal(parseFeedback(bad), undefined, bad)
 })
 
-test('a first report still owed is a job whose report is pending with attempts left; a spent or delivered one owes nothing', () => {
-  const pending = job({ n: 2, firstReport: { status: 'pending', attempts: 0 } })
-  assert.equal(owesFirstReport(pending), true)
-  assert.equal(owesFirstReport(job({ n: 4, firstReport: { status: 'pending', attempts: 3 } })), false)
-  assert.equal(owesFirstReport(job({ n: 5, firstReport: { status: 'delivered', attempts: 1 } })), false)
+test('a v1 file with a pending first-report wake loads as version 2 and the wake is gone', (t) => {
+  const h = home(t)
+  writeFileSync(h.file, JSON.stringify({ version: 1, nextN: 2, jobs: [{ ...job(), pendingWake: { at: 1, reason: 'first' } }] }))
+  const loaded = loadJobs(h.file)
+  assert.deepEqual([loaded.version, loaded.jobs.length, loaded.jobs[0].status, loaded.jobs[0].pendingWake], [2, 1, 'active', undefined])
+  saveJobs(h.file, loaded)
+  assert.equal(JSON.parse(readFileSync(h.file, 'utf8')).version, 2, 'the next save writes the current version')
 })

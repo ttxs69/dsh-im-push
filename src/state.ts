@@ -15,7 +15,7 @@ export function emptyDay(date: string): DayState {
 }
 
 export function emptyState(date = ''): PushState {
-  return { version: 1, day: emptyDay(date), held: [], paused: { budget: [], circuit: [] }, sessions: [], scanned: { budget: '', circuit: '' } }
+  return { version: 2, day: emptyDay(date), held: [], paused: { budget: [], circuit: [] }, sessions: [], scanned: { budget: '', circuit: '' } }
 }
 
 /** Fill fields an older or hand-edited file may lack, so later code never sees undefined arrays. */
@@ -85,8 +85,9 @@ export function loadState(file: string): PushState {
   }
   try {
     const parsed = JSON.parse(raw) as PushState
-    if (parsed?.version !== 1) throw new Error('bad shape')
-    return normalize(parsed)
+    if ((parsed?.version as number) !== 1 && parsed?.version !== 2) throw new Error('bad shape')
+    // Version 1 differs in nothing the plugin reads: the number only says the file predates the v3 job shape.
+    return normalize({ ...parsed, version: 2 })
   } catch (e) {
     // An unreadable state file must not silently reset counters: fail loud.
     throw new StateFileError(`im-push: state file "${file}" is unreadable: ${String(e)}`)

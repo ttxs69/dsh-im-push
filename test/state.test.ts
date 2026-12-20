@@ -14,7 +14,7 @@ const tmp = (t: { after(f: () => void): void }) => {
 
 test('missing file gives a fresh state', (t) => {
   const st = loadState(tmp(t))
-  assert.equal(st.version, 1)
+  assert.equal(st.version, 2)
   assert.equal(st.day.count, 0)
   assert.deepEqual(st.held, [])
 })
@@ -27,8 +27,10 @@ test('round trip, 0600, and unreadable file fails loud', (t) => {
   assert.equal(statSync(f).mode & 0o777, 0o600)
   writeFileSync(f, '{broken')
   assert.throws(() => loadState(f), /unreadable/)
-  writeFileSync(f, JSON.stringify({ version: 2 }))
+  writeFileSync(f, JSON.stringify({ version: 3 }))
   assert.throws(() => loadState(f), /unreadable/)
+  writeFileSync(f, JSON.stringify({ version: 1, day: { date: '2026-12-19', count: 1 } }))
+  assert.equal(loadState(f).version, 2, 'a v1 file is read as v2')
 })
 
 test('a file written by the v0 shape (held inside day, no bound) still loads', () => {

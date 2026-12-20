@@ -19,7 +19,7 @@ export type Check =
       args?: string[]
       /** Absolute path; the host's cwd when absent. */
       cwd?: string
-      /** The `# empty:` comments of the source, shown in the first-report prompt. */
+      /** The `# empty:` comments of the source, shown in the read-back when the script prints nothing. */
       emptyNote?: string
     }
   | { kind: 'model'; question: string }
@@ -34,11 +34,9 @@ export interface Notify {
   rules: NotifyRule[]
 }
 
-export type FirstReport = { status: 'pending' | 'delivered' | 'dropped'; attempts: number; at?: number; lastSkip?: string }
-
 export interface PendingWake {
   at: number
-  reason: CheckReason | 'first'
+  reason: CheckReason
   prevBaseline?: string
   /** follow_report already pushed for this wake; a second call in the same turn is refused. Deleted with the wake at turn end. */
   done?: boolean
@@ -55,11 +53,9 @@ export interface Job {
   /** The result to watch for, one sentence; for the job session. Not the user's words (that is watch). */
   goal: string
   check: Check
-  /** Always present after the load boundary; loadJobs fills it for v1 rows. */
+  /** Always present after the load boundary; loadJobs fills it for rows written before rules existed. */
   notify: Notify
-  /** attempts goes up by one per first-report wake; still pending at 3 is dropped. */
-  firstReport: FirstReport
-  /** Pushes of this job today (first report excluded, rule 0 counted). Read on a date that is not today as 0. */
+  /** Pushes of this job today (rule 0 counted). Read on a date that is not today as 0. */
   pushes: { date: string; count: number }
   /** The wake this job still owes a turn; persisted, so a reload does not lose it. */
   pendingWake?: PendingWake
@@ -78,7 +74,7 @@ export interface Job {
   /** sha-256 prefix of the script's last output; absent until the first run. */
   baseline?: string
   nextCheckAt?: number
-  /** Session reserved by the creating schedule; every wake-up is delivered here. */
+  /** Session of the job's wake-ups; created (new_once, the task preset) by the first wake that needs a model. */
   sessionId?: string
   /** Id of the schedule that created the session. */
   scheduleId?: string
@@ -89,7 +85,8 @@ export interface Job {
 }
 
 export interface JobsFile {
-  version: 1
+  /** 2: no firstReport on rows (a first report is a plain read-back sent by follow_create). */
+  version: 2
   nextN: number
   jobs: Job[]
 }
@@ -99,21 +96,19 @@ export const RULE_TEXT_MIN = 6
 export const RULE_TEXT_MAX = 120
 /** Longest follow_report.text. */
 export const REPORT_TEXT_MAX = 200
-/** Pushes per job per day (first report excluded). The plugin-level dailyLimit applies on top. */
+/** Pushes per job per day. The plugin-level dailyLimit applies on top. */
 export const JOB_PUSH_PER_DAY = 2
 export const SCRIPT_SOURCE_MAX = 16 * 1024
 /** The synchronous first run while follow_create executes. */
 export const CREATE_CHECK_TIMEOUT_MS = 10_000
 /** A due check. */
 export const CHECK_TIMEOUT_MS = 30_000
-/** Wake-ups spent on a first report before it is dropped. */
-export const FIRST_REPORT_MAX_ATTEMPTS = 3
 /** After this many rejections in one turn follow_report answers 「不要再调」. */
 export const REJECT_PER_TURN_MAX = 3
 /** Budget precheck before creating a job: one cold turn of input must stay. */
 export const COLD_TURN_TOKENS = 30_000
-/** Turns that must be left today to create a job: the first report, and one wake at least. A first report that spends the last turn pauses the whole plugin until midnight. */
-export const CREATE_MIN_TURNS = 2
+/** Turns that must be left today to create a job: creating one spends no turn, so one wake must still fit. */
+export const CREATE_MIN_TURNS = 1
 export const CHECK_INTERVAL_MS = 60_000
 /** Longest wait a run of failures can impose before the next check. */
 export const MAX_BACKOFF_MS = 6 * 60 * 60_000
@@ -140,7 +135,7 @@ export function ensureChecksDir(dir: string): string {
   return realpathSync(dir)
 }
 
-const empty = (): JobsFile => ({ version: 1, nextN: 1, jobs: [] })
+const empty = (): JobsFile => ({ version: 2, nextN: 1, jobs: [] })
 
 export class JobsFileError extends Error {}
 
@@ -166,8 +161,6 @@ export function validateJob(raw: unknown, checksDir?: string): string | undefine
   const rules = (j.notify as Notify | undefined)?.rules
   if (!Array.isArray(rules) || rules.length === 0 || rules.length > NOTIFY_RULES_MAX) return 'bad notify'
   if (rules.some((r) => typeof r?.text !== 'string' || r.text.trim() === '' || r.text.length > RULE_TEXT_MAX)) return 'bad notify rule'
-  const fr = j.firstReport as FirstReport | undefined
-  if (!fr || (fr.status !== 'pending' && fr.status !== 'delivered' && fr.status !== 'dropped') || !Number.isInteger(fr.attempts) || fr.attempts < 0) return 'bad firstReport'
   const pushes = j.pushes as Job['pushes'] | undefined
   if (!pushes || typeof pushes.date !== 'string' || !Number.isInteger(pushes.count) || pushes.count < 0) return 'bad pushes'
   const pw = j.pendingWake as PendingWake | undefined
@@ -212,17 +205,19 @@ export function validateJob(raw: unknown, checksDir?: string): string | undefine
 }
 
 const CHECK_REASONS: CheckReason[] = ['changed', 'same', 'baseline', 'script-failed', 'model', 'quiet']
-const WAKE_REASONS: PendingWake['reason'][] = [...CHECK_REASONS, 'first']
+const WAKE_REASONS: PendingWake['reason'][] = CHECK_REASONS
 
 /**
- * Bring a row up to the v2 shape; false when its interpreter is not allowed. The file is not rewritten, so this
+ * Bring a row up to the current shape; false when its interpreter is not allowed. The file is not rewritten, so this
  * runs on every load. A script that cannot be read keeps empty identity fields and fails loudly on its next run.
  */
 export function upgradeJob(raw: Record<string, unknown>, opts: { checksDir?: string; home?: string; today: string }): boolean {
   raw.goal ??= raw.watch
   raw.notify ??= structuredClone(DEFAULT_NOTIFY)
   raw.pushes ??= { date: opts.today, count: 0 }
-  raw.firstReport ??= { status: 'delivered', attempts: 0 }
+  // The first report is gone (DESIGN-v3 §2.1): the field is dropped, and a wake that only owed it is not owed.
+  delete raw.firstReport
+  if ((raw.pendingWake as { reason?: string } | undefined)?.reason === 'first') delete raw.pendingWake
   const c = raw.check as Record<string, unknown> | undefined
   if (c?.kind === 'script' && (typeof c.sha256 !== 'string' || typeof c.interpreter !== 'string')) {
     try {
@@ -256,7 +251,8 @@ export function loadJobs(file: string, opts: { checksDir?: string; home?: string
   }
   try {
     const parsed = JSON.parse(raw) as JobsFile
-    if (parsed?.version !== 1 || !Number.isInteger(parsed.nextN) || !Array.isArray(parsed.jobs)) throw new Error('bad shape')
+    if ((parsed?.version as number) !== 1 && parsed?.version !== 2 || !Number.isInteger(parsed.nextN) || !Array.isArray(parsed.jobs)) throw new Error('bad shape')
+    parsed.version = 2
     const today = dateKey(Date.now(), opts.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
     parsed.jobs = parsed.jobs.filter((j) => {
       // A job whose number is at or past nextN would collide with a future one: that row goes, the file stays.
@@ -392,13 +388,17 @@ export function fmtLocal(ms: number, timeZone?: string): string {
 
 export type FeedbackKind = 'done' | 'useless' | 'cancel'
 
-/** Feedback by the owner: 「做了 3」 / 「没用 2」 / 「别盯了 3」 / 「不盯了 3」 / 「取消 3」. */
-export const FEEDBACK_RE = /^(做了|没用|别盯了|不盯了|取消)\s*(\d+)$/
+/** Feedback by the owner: 「做了 3」 / 「没用 2」 / 「别盯了 3」 / 「不盯了 3」 / 「取消 3」 / 「停 3」. */
+export const FEEDBACK_RE = /^(做了|没用|别盯了|不盯了|取消|停|不要盯了)\s*(\d+)$/
+/** Stop without a number: 「停」 / 「别盯了」 / 「不盯了」 / 「不要盯了」, possibly with punctuation. */
+const STOP_RE = /^(?:停|别盯了|不盯了|不要盯了)[。.!！\s]*$/
 
-export function parseFeedback(text: unknown): { kind: FeedbackKind; n: number } | undefined {
+/** `n` is absent for a stop that names no job: the caller picks it (the only job watched, or asks which). */
+export function parseFeedback(text: unknown): { kind: FeedbackKind; n: number } | { kind: 'cancel'; n?: undefined } | undefined {
   if (typeof text !== 'string') return undefined
-  const m = FEEDBACK_RE.exec(text.trim())
-  if (!m) return undefined
+  const trimmed = text.trim()
+  const m = FEEDBACK_RE.exec(trimmed)
+  if (!m) return STOP_RE.test(trimmed) ? { kind: 'cancel' } : undefined
   return { kind: m[1] === '做了' ? 'done' : m[1] === '没用' ? 'useless' : 'cancel', n: Number(m[2]) }
 }
 
