@@ -256,7 +256,9 @@ export async function runDueChecks(deps: TimerDeps): Promise<number> {
     } catch (e) {
       outcome = { changed: true, reason: 'script-failed' as const, error: String((e as Error)?.message ?? e).slice(0, 200) }
     }
-    if (!outcome.changed) {
+    // The first run only records the baseline: there is nothing earlier to compare, so nobody is told.
+    if (!outcome.changed || outcome.reason === 'baseline') {
+      if (outcome.digest !== undefined) job.baseline = outcome.digest
       job.nextCheckAt = at + interval
       deps.save()
       continue

@@ -1,0 +1,20 @@
+- insert:
+    - id: preset-im-push
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: im-push
+        order: 3
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+    - id: follow-stub
+      name: /Users/sarace/dev/dsh-im-push/spike/follow-stub.ts
+      inject: [schedule, sessionController, im]
+    - id: im-push
+      name: /Users/sarace/dev/dsh-im-push/src/index.ts
+      inject: [im, schedule]
+      config:
+        bot: stub:1
+        ownerOpenId: owner
+        preset: im-push
+        timeZone: Asia/Hong_Kong

@@ -169,35 +169,32 @@ function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1
 
 test('an unchanged script only moves nextCheckAt: no wake, no count, nothing told', async (t) => {
   const h = timerHost(t)
-  const j = h.job({ baseline: 'unset' })
+  const j = h.job()
   h.deps.jobs.jobs.push(j)
-  await runDueChecks(h.deps) // first run: baseline
-  assert.equal(h.creates.length, 1, 'first observation counts as a change')
-  assert.equal(j.end.kind === 'count' && j.end.done, 1)
+  await runDueChecks(h.deps) // first run: baseline only
+  assert.equal(h.creates.length, 0, 'first observation wakes nobody')
+  assert.equal(j.end.kind === 'count' && j.end.done, 0)
   assert.equal(j.baseline !== undefined && j.baseline.length, 16)
   await runDueChecks(h.deps)
-  assert.equal(h.creates.length, 1, 'same digest: nothing new')
+  assert.equal(h.creates.length, 0, 'same digest: nothing new')
   assert.equal(j.nextCheckAt, h.deps.now() + 5 * 60_000)
-  assert.equal(j.end.kind === 'count' && j.end.done, 1)
+  assert.equal(j.end.kind === 'count' && j.end.done, 0)
 })
 
 test('a changed script wakes the job session with the follow prompt and counts one report', async (t) => {
   const h = timerHost(t, ['v1', 'v2'])
-  const j = h.job({ end: { kind: 'result' } })
+  const j = h.job({ end: { kind: 'result' }, baseline: 'aaaaaaaaaaaaaaaa' })
   h.deps.jobs.jobs.push(j)
-  await runDueChecks(h.deps)
   h.write()
-  h.deps.jobs.jobs[0] = { ...j, nextCheckAt: h.deps.now() }
   await runDueChecks(h.deps)
-  assert.equal(h.creates.length, 2)
-  const [c] = h.creates.slice(1)
+  assert.equal(h.creates.length, 1)
+  const [c] = h.creates
   assert.deepEqual(c.target, { kind: 'session', sessionId: 'session-1' })
   assert.equal(c.timing.kind, 'at')
   assert.ok(c.prompt.includes('这是跟进任务 #1：X'))
   assert.ok(c.prompt.includes('只输出一个句号'))
   assert.equal(h.deps.wakePending.has(1), true)
   assert.deepEqual(h.events.filter((e) => e.event === 'follow-wake').map((e) => [e.outcome, e.reason]), [
-    ['result', 'baseline'],
     ['result', 'changed'],
   ])
 })
@@ -206,6 +203,7 @@ test('a failed wake keeps the old baseline and counters so the next check tries 
   const h = timerHost(t)
   const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
   h.deps.jobs.jobs.push(j)
+  h.deps.jobs.jobs[0] = { ...j, nextCheckAt: h.deps.now() }
   h.fail()
   await runDueChecks(h.deps)
   assert.equal(j.baseline, 'aaaaaaaaaaaaaaaa')
