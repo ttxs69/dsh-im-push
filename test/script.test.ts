@@ -76,17 +76,19 @@ test('the script env is PATH, HOME, LANG and git hardening; nothing else from th
   process.env.DSH_PUSH_TEST_SECRET = 's3cret'
   t.after(() => delete process.env.DSH_PUSH_TEST_SECRET)
   const env = scriptEnv()
-  assert.deepEqual(Object.keys(env).sort(), [...Array.from({ length: GIT_PINNED.length }, (_, i) => 'GIT_CONFIG_KEY_' + i), ...Array.from({ length: GIT_PINNED.length }, (_, i) => 'GIT_CONFIG_VALUE_' + i), 'GIT_ASKPASS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'GIT_TERMINAL_PROMPT', 'HOME', 'LANG', 'PATH', 'PYTHONNOUSERSITE', 'PYTHONSAFEPATH'].sort())
+  assert.deepEqual(Object.keys(env).sort(), [...Array.from({ length: GIT_PINNED.length }, (_, i) => 'GIT_CONFIG_KEY_' + i), ...Array.from({ length: GIT_PINNED.length }, (_, i) => 'GIT_CONFIG_VALUE_' + i), 'GIT_ALLOW_PROTOCOL', 'GIT_ASKPASS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'GIT_SSH_COMMAND', 'GIT_TERMINAL_PROMPT', 'HOME', 'LANG', 'PATH', 'PYTHONNOUSERSITE', 'PYTHONSAFEPATH'].sort())
   assert.equal(env.GIT_CONFIG_NOSYSTEM, '1')
   assert.equal(env.GIT_CONFIG_GLOBAL, '/dev/null')
   assert.equal(env.GIT_CONFIG_SYSTEM, '/dev/null')
   assert.equal(env.GIT_TERMINAL_PROMPT, '0')
+  assert.equal(env.GIT_ALLOW_PROTOCOL, 'file:http:https:ssh', "git:// is refused: it is the transport that runs core.gitProxy")
+  assert.equal(env.GIT_SSH_COMMAND, '/usr/bin/ssh')
   assert.equal(env.GIT_CONFIG_COUNT, String(GIT_PINNED.length))
   assert.deepEqual(GIT_PINNED.map(([k], i) => [env['GIT_CONFIG_KEY_' + i], env['GIT_CONFIG_VALUE_' + i]]), [...GIT_PINNED])
   assert.equal(SCRIPT_PATH, env.PATH, 'PATH is fixed, not the host\'s')
   // Every place a repo config can name a program: pinned to nothing, /usr/bin/ssh or a no-op.
   assert.deepEqual(Object.fromEntries(GIT_PINNED), {
-    'core.fsmonitor': 'false', 'core.hooksPath': '/dev/null', 'core.sshCommand': '/usr/bin/ssh', 'core.gitProxy': '', 'core.editor': '/usr/bin/true', 'sequence.editor': '/usr/bin/true', 'core.askPass': '',
+    'core.fsmonitor': 'false', 'core.hooksPath': '/dev/null', 'core.sshCommand': '/usr/bin/ssh', 'core.gitProxy': '/usr/bin/false', 'core.editor': '/usr/bin/true', 'sequence.editor': '/usr/bin/true', 'core.askPass': '',
     'credential.helper': '', 'gpg.program': '/usr/bin/true', 'commit.gpgsign': 'false', 'tag.gpgsign': 'false',
   })
 })
@@ -135,9 +137,18 @@ test('the git pins hold over the repo config: no credential helper, no custom ss
   for (const args of [['config', '--get', 'core.sshCommand'], ['config', '--get', 'core.gitProxy'], ['config', '--get', 'core.editor'], ['config', '--get', 'credential.helper'], ['config', '--get', 'commit.gpgsign']]) {
     const r = await git(args, repo)
     assert.equal(r.ok, true, args.join(' ') + ': ' + r.error)
-    assert.equal(r.output.trim(), args[2] === 'core.sshCommand' || args[2] === 'core.editor' ? '/usr/bin/' + (args[2] === 'core.editor' ? 'true' : 'ssh') : args[2] === 'commit.gpgsign' ? 'false' : '', args.join(' '))
+    assert.equal(r.output.trim(), args[2] === 'core.gitProxy' ? '/usr/bin/false' : args[2] === 'core.sshCommand' || args[2] === 'core.editor' ? '/usr/bin/' + (args[2] === 'core.editor' ? 'true' : 'ssh') : args[2] === 'commit.gpgsign' ? 'false' : '', args.join(' '))
   }
   assert.throws(() => statSync(join(h.dir, 'ran')), 'nothing from the repo config ran')
+  // `git config --get` shows the pin, but git reads core.gitProxy first-wins, so the repo's value reaches the transport. A git:// URL is
+  // refused by GIT_ALLOW_PROTOCOL before the proxy is consulted; the allowed transports are untouched.
+  const viaGit = await git(['ls-remote', 'git://127.0.0.1:1/x'], repo)
+  assert.equal(viaGit.ok, false)
+  assert.match(viaGit.output + viaGit.error, /transport 'git' not allowed/)
+  const origin = join(h.dir, 'origin.git')
+  assert.equal((await git(['init', '-q', '--bare', origin], h.dir)).ok, true)
+  assert.equal((await git(['ls-remote', 'file://' + origin], repo)).ok, true, 'file:// still works')
+  assert.throws(() => statSync(join(h.dir, 'ran')), 'the repo gitProxy never ran either')
 })
 
 test('a timed-out run is a timeout whatever its exit code: the process group dies, partial output is not success', async (t) => {

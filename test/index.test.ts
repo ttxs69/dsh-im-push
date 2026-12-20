@@ -583,3 +583,50 @@ test('closing a job by feedback removes its check script; a script that will not
   assert.ok(h.log().some((l: any) => l.event === 'error' && l.job === 2 && String(l.reason).startsWith('feedback-remove-script:')), 'the refusal is logged')
   assert.ok(h.log().some((l: any) => l.event === 'follow-feedback' && l.job === 2 && l.outcome === 'cancel'), 'the close itself is not disturbed')
 })
+
+test('follow_create tells the owner itself: job number, what is watched, how to change or stop; the model only gets 「不要再复述」', async (t) => {
+  const h = host(t, {})
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-1', text: '盯一下 CI' })
+  const readEvents = async () => [{ type: 'user/message', data: { source: { kind: 'im' }, content: [{ type: 'text', text: '<im-chat key="stub:1|user:owner" source="stub" type="direct" />\n<im-message>盯一下 CI</im-message>' }] } }]
+  const out = await h.tools.get('follow_create')!.execute({ watch: 'CI', goal: 'CI 绿', check: { kind: 'model', question: 'CI 红了吗' }, everyMinutes: 30, notify: { rules: [{ text: 'CI 连续红了 3 次' }] }, end: { kind: 'result' } }, { agent: { session: { id: 's1', header: { cwd: '/tmp/wd' }, readEvents } } })
+  assert.equal(out.text, '已告知用户，不要再复述')
+  const c = h.sent.at(-1)!
+  assert.ok(String(c.op).startsWith('follow-create:1:'), 'its own operation id, not a push of the first report')
+  assert.deepEqual([c.key, c.quote], ['stub:1|user:owner', 'm-1'], 'a passive reply to the request')
+  assert.deepEqual(String(c.text).split('\n'), ['#1 已建，盯着：CI。每 30 分钟看一次，有结果即止。', '会推给你的：', '1. CI 连续红了 3 次', '其他情况不打扰，现状马上发你。', '想改频率或规则直接告诉我；不想盯了回「别盯了 1」。'])
+  assert.equal(jobRow(h, 1).firstReport.status, 'pending', 'the confirmation is not the first report')
+})
+
+const endsByItself = async (t: Parameters<typeof host>[0], extra: Record<string, unknown>, waitMs = 0) => {
+  const h = host(t, {}, [], (home) => writeJobs(home, [row(1, { pendingWake: { at: Date.now(), reason: 'changed' }, ...extra })]))
+  ownerSays(h)
+  if (waitMs > 0) {
+    await new Promise((r) => setTimeout(r, waitMs))
+  } else {
+    h.turn('job-1', '。')
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  assert.equal(jobRow(h, 1).status, 'closed', JSON.stringify(h.log().slice(-2)))
+  return [h.sent.at(-1)?.text, h.log().filter((l: any) => l.event === 'follow-close').map((l: any) => l.reason)] as const
+}
+test('a job that ends by itself names the reason: pushed N times, reached the date, or never produced a result', { timeout: 5_000 }, async (t) => {
+  assert.deepEqual(await endsByItself(t, { end: { kind: 'count', max: 3, done: 3 } }), ['#1 已推满 3 次，停止盯：w', ['exhausted:silent']])
+})
+test('reaching the until time ends the job at the next tick; the message carries the time', { timeout: 5_000 }, async (t) => {
+  const untilAt = new Date(Date.now() + 800)
+  const stamp = `${Number(untilAt.toISOString().slice(5, 7))}/${Number(untilAt.toISOString().slice(8, 10))} ${untilAt.toISOString().slice(11, 16)}`
+  const h = host(t, {}, [], (home) => writeJobs(home, [row(1, { end: { kind: 'until', at: untilAt.getTime() }, nextCheckAt: Date.now() + 1_200 })]))
+  ownerSays(h)
+  await new Promise((r) => setTimeout(r, 2_500))
+  assert.equal(jobRow(h, 1).status, 'closed', JSON.stringify(h.log().slice(-3)))
+  assert.deepEqual([h.sent.at(-1)?.text, [...new Set(h.log().filter((l: any) => l.event === 'follow-close').map((l: any) => l.reason))]], [`#1 到了 ${stamp}，停止盯：w`, ['until']], JSON.stringify(h.log().slice(-6)))
+})
+test('a result job ends with the report itself, and the report names the rule it hit', async (t) => {
+  const h = host(t, {}, [], (home) => writeJobs(home, [row(1, { pendingWake: { at: Date.now(), reason: 'changed' } })]))
+  ownerSays(h)
+  const out = await h.tools.get('follow_report')!.execute({ n: 1, rule: 1, text: 'CI 连续红了 3 次' }, { agent: { session: { id: 'job-1' } } })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(jobRow(h, 1).status, 'reported')
+  assert.equal(h.sent.at(-1)?.text, '#1 CI 连续红了 3 次 → 命中：CI 红了')
+})

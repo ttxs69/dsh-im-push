@@ -7,7 +7,7 @@ import { isQuietText } from './gate.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
 import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
 import { inQuiet, nextLocalMidnight, nextQuietEnd, parseQuietHours } from './quiet.ts'
-import { ANSWER_MAX, backoffMs, checksDirOf, failWake, ensureChecksDir, exhausted, jobForSession, loadJobs, MAX_BACKOFF_MS, parseFeedback, saveJobs, type Job, type JobsFile } from './jobs.ts'
+import { ANSWER_MAX, backoffMs, checksDirOf, failWake, ensureChecksDir, exhausted, jobForSession, loadJobs, fmtLocal, MAX_BACKOFF_MS, parseFeedback, saveJobs, type Job, type JobsFile } from './jobs.ts'
 import { removeScript } from './script.ts'
 import { HELD_MAX, heldByOther, hostStartedAt, loadState, rollover, saveState } from './state.ts'
 import { TurnTracker } from './turn.ts'
@@ -204,6 +204,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       // What this turn has spent so far, from the steps the tracker has already seen (0 before the first usage block).
       turnInput: (sessionId: string) => tracker.inputSoFar(sessionId),
       pushReport: (job: Job, text: string) => pushReport(job, text),
+      // The owner just wrote, so the passive window is open and the confirmation is a reply to that message: no gate, one send, op unique per job.
+      tellUser: (text, n) => send(`follow-create:${n}:${now()}`, text, undefined, undefined, quoteFor(), n),
       reportRejected: (sessionId: string, _job: Job, code: string) => {
         lastReject.set(sessionId, code)
       },
@@ -458,18 +460,32 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     })
   }
 
+  /** `12/25`, or `12/25 18:05` when the until is not midnight, in the configured zone. */
+  const untilDate = (at: number, timeZone: string | undefined): string => {
+    const local = fmtLocal(at, timeZone)
+    return local.endsWith(' 00:00') ? local.slice(0, 5).replace('-', '/') : local.replace('-', '/')
+  }
+  /** Why a job ended by itself, in the owner's words: the count is used up, the date has come, or the checks kept coming back empty. */
+  const selfEndText = (job: Job): string => {
+    if (job.end.kind === 'count' && job.end.done >= job.end.max) return `#${job.n} 已推满 ${job.end.max} 次，停止盯：${job.watch}`
+    if (job.end.kind === 'until' && job.end.at <= now()) return `#${job.n} 到了 ${untilDate(job.end.at, config.timeZone)}，停止盯：${job.watch}`
+    return `#${job.n} 检查一直没结果，停止盯：${job.watch}`
+  }
   /**
-   * A job that ended by itself (count used up or until passed): close it and tell the owner through the normal
-   * gate and send chain, as "#n 已停止盯：<watch>".
+   * A job that ended by itself (count used up, until passed, checks exhausted): close it and tell the owner why,
+   * through the normal gate and send chain. The timer's closeEnded has already marked the row closed, so the
+   * once-only guard is a per-process set, not the row status (it used to be, and the timer path never told the owner).
    */
+  const notified = new WeakSet<Job>()
   const closeNotify = (job: Job, reason: string): void => {
-    if (job.status === 'closed') return
+    if (notified.has(job)) return
+    notified.add(job)
     job.status = 'closed'
     job.nextCheckAt = undefined
     delete job.pendingWake
     saveJobsNow()
     emit({ ts: now(), event: 'follow-close', job: job.n, reason })
-    const text = `#${job.n} 已停止盯：${job.watch}`
+    const text = selfEndText(job)
     dispatch(decide(gateInput(text, `follow-${job.n}`, 0, false)), { sessionId: `follow-${job.n}`, turn: 0, completed: true, text, inputTokens: 0 }, undefined, job.n)
   }
 

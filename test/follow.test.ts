@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { ACTIVE_MAX, type FollowDeps, type ReportPush, type ReportReject, registerFollowTools, runDueChecks, startCheckTimer, type TimerDeps, describeJob, firstReportPrompt, wakePrompt, NOT_INSTRUCTION } from '../src/follow.ts'
+import { ACTIVE_MAX, type FollowDeps, type ReportPush, type ReportReject, registerFollowTools, runDueChecks, startCheckTimer, type TimerDeps, describeJob, firstReportPrompt, wakePrompt, NOT_INSTRUCTION, readbackText, TOLD } from '../src/follow.ts'
 import { type Check, JOB_PUSH_PER_DAY, type Job, type JobsFile , WAKE_TTL_MS } from '../src/jobs.ts'
 import { scriptFile } from '../src/script.ts'
 import { emptyState } from '../src/state.ts'
@@ -33,6 +33,9 @@ function host(t: { after(f: () => void): void }, over: Partial<PushConfig> = {})
   let createReturn: unknown
   let quiet = false
   const pushResults: ReportPush[] = []
+  /** What the plugin told the owner itself (deps.tellUser). */
+  const told: { text: string; n: number }[] = []
+  let tellOk = true
   const deps: FollowDeps = {
     jobs, preset: 'p', checksDir, now: () => clock, config, state, timeZone: 'UTC',
     schedule: {
@@ -54,6 +57,10 @@ function host(t: { after(f: () => void): void }, over: Partial<PushConfig> = {})
     quiet: () => quiet,
     quietEnd: () => (quiet ? clock + 3_600_000 : undefined),
     turnInput: () => 0,
+    tellUser: async (text, n) => {
+      told.push({ text, n })
+      return tellOk
+    },
   }
   registerFollowTools({ tools: { register: (d: any) => tools.set(d.name, d) } }, deps)
   /** follow_report is called from the job's session (woken() gives #1 'session-1'); everything else from the owner's. */
@@ -71,7 +78,7 @@ function host(t: { after(f: () => void): void }, over: Partial<PushConfig> = {})
     jobs.jobs.push(job)
     return job
   }
-  return { tools, creates, events, pushes, rejected, jobs, config, state, call, create, render, woken, deps, checksDir, now: () => clock, advance: (ms: number) => (clock += ms), failCreate: (code = 'E') => (failCreate = code), clearFail: () => (failCreate = undefined), setCreateReturn: (v: unknown) => (createReturn = v), setQuiet: (q: boolean) => (quiet = q), pushNext: (r: ReportPush) => pushResults.push(r) }
+  return { tools, creates, events, pushes, rejected, told, jobs, config, state, call, create, render, woken, deps, checksDir, now: () => clock, advance: (ms: number) => (clock += ms), failCreate: (code = 'E') => (failCreate = code), clearFail: () => (failCreate = undefined), setCreateReturn: (v: unknown) => (createReturn = v), setQuiet: (q: boolean) => (quiet = q), setTell: (ok: boolean) => (tellOk = ok), pushNext: (r: ReportPush) => pushResults.push(r) }
 }
 
 const createArgs = { watch: '构建有没有失败', goal: '构建通过且测试全绿', check: MODEL_CHECK, everyMinutes: 30, notify: RULES }
@@ -79,7 +86,7 @@ const createArgs = { watch: '构建有没有失败', goal: '构建通过且测�
 test('follow_create reserves a new_once session whose prompt asks for the first report, and records the session', async (t) => {
   const h = host(t)
   const out = await h.create()
-  assert.deepEqual([out.ok, out.n, out.text], [true, 1, '已建'])
+  assert.deepEqual([out.ok, out.n, out.text], [true, 1, TOLD], 'the model is told to stay silent; the plugin sent the read-back itself')
   assert.equal(h.creates.length, 1)
   const [c] = h.creates
   assert.deepEqual([c.target.kind, c.target.create, c.timing.kind], ['new_once', { agentPreset: 'p', cwd: '/tmp/wd' }, 'at'])
@@ -97,7 +104,9 @@ test('follow_create reserves a new_once session whose prompt asks for the first 
   assert.deepEqual(h.events.filter((e) => e.event === 'follow-wake').map((e) => [e.reason, e.outcome]), [['first', 'first 1/3']])
   assert.equal(h.pushes.length, 0, 'nothing reaches the user without follow_report')
   const text = h.render('follow_create', createArgs, out)
-  assert.equal(text, ['#1 已建，盯着：构建有没有失败。', '每 30 分钟看一次，有结果即止。', '会推给你的：', '1. 构建失败或测试挂了', '其他情况不打扰，现状马上发你。', '不想盯了回「做了 1」。'].join('\n'))
+  assert.equal(text, TOLD, 'the read-back is not the model\'s to relay any more')
+  assert.equal(h.told.length, 1)
+  assert.deepEqual([h.told[0].n, h.told[0].text], [1, ['#1 已建，盯着：构建有没有失败。每 30 分钟看一次，有结果即止。', '会推给你的：', '1. 构建失败或测试挂了', '其他情况不打扰，现状马上发你。', '想改频率或规则直接告诉我；不想盯了回「别盯了 1」。'].join('\n')])
 })
 
 test('a script check is landed in the checks dir and run once; the first-report prompt takes the branch of that run', async (t) => {
@@ -110,7 +119,8 @@ test('a script check is landed in the checks dir and run once; the first-report 
   assert.deepEqual([sc.kind, sc.args, sc.cwd, sc.emptyNote, job.failures, job.baseline?.length], ['script', ['-a'], '/tmp', '没有新提交', 0, 16])
   assert.ok(h.creates[0].prompt.includes('<check-output>v1</check-output>'), 'output branch')
   assert.ok(h.creates[0].prompt.includes('/checks'), 'the prompt names the script so the model does not rerun it')
-  assert.equal(h.render('follow_create', { ...createArgs, check: { kind: 'script' }, everyMinutes: 60 }, out).split('\n')[1], '每 1 小时查一次，有结果即止。')
+  assert.equal(readbackText(1, { ...createArgs, end: { kind: 'result' }, check: { kind: 'script' }, everyMinutes: 60 }, false, 'UTC').split('\n')[0], '#1 已建，盯着：构建有没有失败。每 1 小时查一次，有结果即止。')
+  assert.equal(readbackText(4, { ...createArgs, everyMinutes: 60, end: { kind: 'until', at: new Date(Date.UTC(2026, 11, 24, 16, 5)).toISOString() } }, true, 'UTC').split('\n').slice(-2).join('\n'), '其他情况不打扰，现在是静默期，现状明早一起发。\n想改频率或规则直接告诉我；不想盯了回「别盯了 4」。')
   await h.create({ check: { kind: 'script', source: '#!/bin/sh\n# empty: 还没发布\n' }, everyMinutes: 5 })
   assert.ok(h.creates[1].prompt.includes('输出为空表示脚本认为现在没有值得说的事'), 'empty branch')
   assert.ok(h.creates[1].prompt.includes('还没发布。'), 'the empty note from the script')
@@ -211,35 +221,41 @@ test('a model job created in quiet hours gets no session now and the read-back s
   assert.equal(out.ok, true)
   assert.equal(h.creates.length, 0)
   assert.deepEqual([h.jobs.jobs[0].sessionId, h.jobs.jobs[0].pendingWake, h.jobs.jobs[0].firstReport.status], [undefined, undefined, 'pending'])
-  assert.ok(h.render('follow_create', createArgs, out).includes('现在是静默期，现状明早一起发'))
+  assert.equal(h.render('follow_create', createArgs, out), TOLD)
+  assert.ok(h.told[0].text.includes('现在是静默期，现状明早一起发'), h.told[0].text)
   h.setQuiet(false)
-  const second = await h.create({ replaces: 1, end: { kind: 'count', max: 3 } })
-  assert.equal(second.n, 2)
+  const second = await h.create({ watch: 'b', replaces: 1 })
+  assert.ok(h.told[1].text.includes('#2 已建，接替 #1'), h.told[1].text)
   assert.equal(h.jobs.jobs[0].status, 'closed')
-  assert.equal(h.events.find((e) => e.event === 'follow-cancel')?.reason, 'replaced')
-  assert.ok(h.render('follow_create', { ...createArgs, replaces: 1, end: { kind: 'count', max: 3 } }, second).includes('#2 已建，接替 #1'))
+  assert.equal(second.n, 2)
 })
 
-test('follow_list renders four lines per job in local time; follow_cancel closes by number and is idempotent', async (t) => {
+test('follow_list reads as owner-facing Chinese: three lines per job, the timer only when stopped, at most three ended; follow_cancel closes by number and is idempotent', async (t) => {
   const h = host(t)
   await h.create({ watch: 'a', end: { kind: 'count', max: 3 } })
   await h.create({ watch: 'b' })
-  const list = await h.call('follow_list', {})
-  const lines = list.text.split('\n')
-  assert.equal(lines[0], '检查计时器：在跑')
-  assert.deepEqual(lines.slice(1, 5), ['#1 进行中 盯着 a（最多 3 次，已报 0）；下次检查 11-14 22:43', '检查：每 30 分钟模型，还没查过；连续失败 0', '规则：1. 构建失败或测试挂了', '首报未发（待补交）；今日已推 0/' + JOB_PUSH_PER_DAY])
-  assert.ok(lines[5].startsWith('#2 进行中 盯着 b（有结果即止）；下次检查 '), lines[5])
-  assert.equal(lines.length, 9)
+  assert.equal((await h.call('follow_list', {})).text, ['#1 盯着：a', '每 30 分钟看一次（最多推 3 次），下次 11-14 22:43。会推：构建失败或测试挂了', '首报还没发，今天推了 0 条', '#2 盯着：b', '每 30 分钟看一次，下次 11-14 22:43。会推：构建失败或测试挂了', '首报还没发，今天推了 0 条'].join('\n'))
   assert.equal((await h.call('follow_cancel', { n: 9 })).ok, false)
   assert.equal((await h.call('follow_cancel', { n: 1 })).text, '跟进任务 #1 已关闭')
   assert.equal(h.jobs.jobs[0].status, 'closed')
   assert.equal((await h.call('follow_cancel', { n: 1 })).text, '#1 已经关闭')
-  assert.equal((await h.call('follow_list', {})).text.endsWith('（已关闭 1 个）'), true)
+  assert.equal((await h.call('follow_list', {})).text, ['#2 盯着：b', '每 30 分钟看一次，下次 11-14 22:43。会推：构建失败或测试挂了', '首报还没发，今天推了 0 条'].join('\n'), 'a closed job is gone from the list')
   const empty = host(t)
-  assert.equal((await empty.call('follow_list', {})).text, '检查计时器：在跑\n没有未关闭的跟进任务')
+  assert.equal((await empty.call('follow_list', {})).text, '没有在盯的任务')
+  empty.deps.timerRunning = () => false
+  assert.equal((await empty.call('follow_list', {})).text, '注意：检查没在跑，重启 dsh 后恢复\n没有在盯的任务', 'the timer is named only when it is stopped')
+  empty.deps.timerRunning = () => true
+  empty.woken()
+  empty.jobs.jobs = [{ ...empty.jobs.jobs[0], status: 'reported', nextCheckAt: undefined }]
+  for (let n = 2; n <= 5; n++) empty.jobs.jobs.push({ ...empty.jobs.jobs[0], n, status: 'reported', nextCheckAt: undefined })
+  const list = (await empty.call('follow_list', {})).text.split('\n')
+  assert.deepEqual([list.length, list[0], list.at(-1)], [10, '#5 已出结果，已结束。盯着：X', '另有 2 个已结束'], list.join(' / '))
   const j = h.woken({ check: { ...scriptCheck(1) }, lastCheckAt: h.now(), lastCheckReason: 'script-failed', failures: 2, everyMinutes: 120, firstReport: { status: 'dropped', attempts: 3 }, pushes: { date: '2023-11-14', count: 2 }, result: { at: h.now(), text: '#9 x' } })
-  assert.equal(describeJob(j, { timeZone: 'UTC', today: '2023-11-14' }), ['#3 进行中 盯着 X（有结果即止）；下次检查 11-14 22:43', '检查：每 2 小时脚本，上次 11-14 22:13 脚本失败；连续失败 2', '规则：1. 构建失败了 2. 测试挂了', '首报已放弃（3 次未送达）；今日已推 2/2；上次推 11-14 22:13'].join('\n'))
-  assert.equal(describeJob({ ...j, pushes: { date: '2023-11-13', count: 2 } }, { today: '2023-11-14' }).includes('今日已推 0/2'), true)
+  assert.equal(describeJob(j, { timeZone: 'UTC', today: '2023-11-14' }), ['#3 盯着：X', '每 2 小时查一次，下次 11-14 22:43，已连续失败 2 次。会推：构建失败了；测试挂了', '首报发不出去，已放弃，今天推了 2 条，上次推 11-14 22:13'].join('\n'))
+  assert.equal(describeJob({ ...j, pushes: { date: '2023-11-13', count: 2 } }, { today: '2023-11-14' }).includes('今天推了 0 条'), true)
+  assert.equal(describeJob({ ...j, nextCheckAt: undefined, firstReport: { status: 'pending', attempts: 0, lastSkip: 'quiet' } }).split('\n')[1], '每 2 小时查一次，下次 等首报发出后排，已连续失败 2 次。会推：构建失败了；测试挂了')
+  assert.equal(describeJob({ ...j, firstReport: { status: 'pending', attempts: 0, lastSkip: 'budget' } }, { timeZone: 'UTC' }).split('\n')[2], '首报还没发，今天的额度用完了，零点再发，今天推了 2 条，上次推 11-14 22:13')
+  assert.equal(describeJob({ ...j, end: { kind: 'until', at: Date.UTC(2023, 11, 24, 16, 5) } }, { timeZone: 'UTC' }).split('\n')[1], '每 2 小时查一次（盯到 12-24 16:05），下次 11-14 22:43，已连续失败 2 次。会推：构建失败了；测试挂了')
 })
 
 // ---- follow_report ----
@@ -313,7 +329,7 @@ test('an accepted report is scrubbed, prefixed with #n, suffixed with the rule, 
   const pushed = h.pushes[0].text
   assert.ok(pushed.startsWith('#1 构建失败了'), pushed)
   assert.equal(pushed.includes('ghp_abcdefghij'), false, 'the token is scrubbed before the host sees it')
-  assert.ok(pushed.endsWith('（规则 1）'), pushed)
+  assert.ok(pushed.endsWith(' → 命中：构建失败了'), pushed)
   assert.equal(h.render('follow_report', {}, out), '已交给发送')
   assert.equal(j.pushes.count, 1, 'a push from another date reads as 0')
   // The wake stays until the host's turn-end handler clears it after a reported turn.
@@ -673,9 +689,9 @@ test('a job created after the timer started is checked at its own nextCheckAt, n
   assert.equal(h.creates.length, 1, 'the early timer fired for the late job')
   assert.ok(Date.now() - start < 2_000)
 })
-test('a wake older than WAKE_TTL is closed as a failed wake: failures grow, the baseline comes back, nothing is stacked', async (t) => {
+test(`a wake older than WAKE_TTL is ended wherever the job's own next check lies: no failure, no backoff, the baseline comes back, the check runs again at once`, async (t) => {
   const h = timerHost(t, ['a', 'b'])
-  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa', everyMinutes: 240 })
   h.deps.jobs.jobs.push(j)
   h.write()
   await runDueChecks(h.deps)
@@ -683,17 +699,20 @@ test('a wake older than WAKE_TTL is closed as a failed wake: failures grow, the 
   const fresh = j.baseline
   assert.notEqual(fresh, 'aaaaaaaaaaaaaaaa', 'the new output is the baseline while the wake is owed')
   assert.ok(j.pendingWake)
-  h.advance(1000)
-  j.nextCheckAt = h.now()
+  assert.equal(j.nextCheckAt, h.now() + 240 * 60_000, 'the next check is one interval out')
+  // The host reloaded between turn/start and turn/end: the wake's turn never runs. Ticks inside the TTL leave the job alone.
+  h.advance(10 * 60_000)
   await runDueChecks(h.deps)
-  assert.equal(h.creates.length, 1, 'still held inside the TTL')
-  h.advance(WAKE_TTL_MS + 1)
+  assert.ok(j.pendingWake, 'inside the TTL the wake is still owed')
+  assert.equal(h.creates.length, 1)
+  // Past the TTL the wake is finished on the very next tick, hours before nextCheckAt, without touching nextCheckAt by hand.
+  h.advance(WAKE_TTL_MS - 10 * 60_000 + 1)
   await runDueChecks(h.deps)
   assert.equal(h.creates.length, 1)
-  assert.deepEqual([j.failures, j.pendingWake, j.baseline, j.nextCheckAt, j.end.kind === 'count' && j.end.done], [1, undefined, 'aaaaaaaaaaaaaaaa', h.now() + 5 * 60_000, 0])
-  assert.equal(h.events.at(-1).outcome, 'failed')
-  assert.equal(h.events.at(-1).outcome, 'failed')
-  assert.equal((h.events.at(-1) as { reason?: string }).reason, 'wake-timeout')
+  assert.deepEqual([j.failures, j.pendingWake, j.baseline, j.nextCheckAt! <= h.now()], [0, undefined, 'aaaaaaaaaaaaaaaa', true], 'no failure count, no backoff: the host never looked, the script is not to blame')
+  assert.deepEqual([h.events.at(-1)!.event, h.events.at(-1)!.outcome, (h.events.at(-1) as { reason?: string }).reason], ['follow-wake', 'failed', 'wake-timeout'])
+  await runDueChecks(h.deps)
+  assert.equal(h.creates.length, 2, 'the change is looked at again on the next tick instead of waiting a backoff')
 })
 
 test('a wake whose schedule fails leaves the job as it was: no pending wake, the old baseline, the backoff wait', async (t) => {

@@ -15,10 +15,12 @@ const RULES: [string, RegExp][] = [
   ['url-credentials', /[a-z][a-z0-9+.-]*:\/\/[^/\s@]*:[^/\s@]+@/g],
   // HTTP headers anywhere in a line (curl -v output): the whole value goes.
   ['header', /\b(?:proxy-)?(?:authorization|cookie|set-cookie)["']?\s*[:=]\s*[^\n]*/gi],
-  // `API_KEY=abc`, `"token": "abc"`, `password: hunter2`: an identifier made of a key name, a separator, one value (a word or a quoted string).
-  ['assignment', new RegExp('(\\b[A-Za-z0-9_-]*(?:' + KEY + ')\\s*[=:]\\s*)(?:"[^"\\n]*"|\'[^\'\\n]*\'|[^\\s\\n]+)', 'gi')],
-  // `password hunter2`, `set password to hunter2`: a key, optional `to`/`is`, then a value word to the end of the line.
-  ['bare-assignment', new RegExp('(\\b(?:' + KEY + ')\\s+(?:(?:to|is)\\s+)?)(?![=:])(?:"[^"\\n]*"|\'[^\'\\n]*\'|[^\\s\\n]+)', 'gi')],
+  // `API_KEY=abc`, `"token": "abc"`, `{'password': 'x'}`, `password: hunter2`: an identifier made of a key name, an optional closing
+  // quote (JSON and Python keys), a separator, one value (a word or a quoted string).
+  ['assignment', new RegExp('(\\b[A-Za-z0-9_-]*(?:' + KEY + ')["\']?\\s*[=:]\\s*)("[^"\\n]*"|\'[^\'\\n]*\'|[^\\s\\n]+)', 'gi')],
+  // `password hunter2`, `set password to hunter2`: a key, optional `to`/`is`, then a value word. The value must carry a digit or a
+  // base64 character: `token is expired`, `secret not found`, `password authentication failed` are sentences, not credentials.
+  ['bare-assignment', new RegExp('(\\b(?:' + KEY + ')\\s+(?:(?:to|is)\\s+)?)(?![=:])(?=\\S*[\\d+/=_-])(?:"[^"\\n]*"|\'[^\'\\n]*\'|[^\\s\\n]+)', 'gi')],
   ['long-string', /(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/_-])/g],
   ['check-output', /<\/check-output/gi],
 ]
@@ -34,6 +36,8 @@ const replaceWith = (name: string) => (m: string, ...groups: string[]) => {
     case 'url-credentials':
       return ''
     case 'assignment':
+      { const v = groups[1]!; const q = v.length >= 2 && (v.startsWith('"') && v.endsWith('"') || v.startsWith("'") && v.endsWith("'")) ? v[0] : ''
+        return groups[0]! + q + HIDDEN + q }
     case 'bare-assignment':
       return groups[0]! + HIDDEN
     case 'check-output':

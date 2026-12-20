@@ -49,3 +49,12 @@ test('headers, empty-user database URLs, key words and live keys are hidden; ord
   assert.deepEqual(scrubReport('password hunter2').hits, ['bare-assignment'])
   assert.equal(scrub('email: a@b.com, tokens: 3, authorization: none needed to read'), 'email: a@b.com, tokens: 3, <已隐去>', 'authorization is a header word whatever follows')
 })
+
+test('quoted keys lose their value; a key word followed by prose is not an assignment', () => {
+  assert.deepEqual(scrubReport('{"token": "abc"}').hits, ['assignment'])
+  assert.equal(scrub('{"token": "abc", \'password\': \'hunter2\', api_key="k9x"}'), '{"token": "<已隐去>", \'password\': \'<已隐去>\', api_key="<已隐去>"}')
+  for (const prose of ['token is expired', 'The token expired at noon', 'secret not found', 'password authentication failed', 'auth failed for user bob']) {
+    assert.equal(scrub(prose), prose, prose)
+  }
+  assert.equal(scrub('the password hunter2 leaked'), 'the password <已隐去> leaked', 'a value with a digit is still a credential')
+})

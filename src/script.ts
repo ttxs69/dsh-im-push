@@ -118,13 +118,18 @@ export const SCRIPT_PATH = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/
 
 /**
  * Every git config key a check script pins over an untrusted repo's .git/config: one command-scope pair each, good for that key only.
- * An empty value clears a list (helpers, proxy) or turns the program off. Residual: include / includeIf still pull in other files.
+ * An empty value clears a list (helpers) or turns the program off. Residual: include / includeIf still pull in other files.
+ *
+ * core.gitProxy is the exception: git reads it through a config callback, and a callback takes the FIRST value it meets, so a repo's
+ * own value wins over this command-scope pair whatever we pin here (`git config --get` shows the pin, the transport does not use it).
+ * The real pin is GIT_ALLOW_PROTOCOL below: without `git` in the list a git:// URL is refused before the proxy is consulted.
+ * The pin stays because it is harmless and makes the intent visible to `git config`.
  */
 export const GIT_PINNED: readonly (readonly [string, string])[] = [
   ['core.fsmonitor', 'false'],
   ['core.hooksPath', '/dev/null'],
   ['core.sshCommand', '/usr/bin/ssh'],
-  ['core.gitProxy', ''],
+  ['core.gitProxy', '/usr/bin/false'],
   ['core.editor', '/usr/bin/true'],
   ['sequence.editor', '/usr/bin/true'],
   ['core.askPass', ''],
@@ -145,6 +150,11 @@ export function scriptEnv(): Record<string, string> {
   env.GIT_CONFIG_SYSTEM = '/dev/null'
   env.GIT_TERMINAL_PROMPT = '0'
   env.GIT_ASKPASS = '/usr/bin/true'
+  // Only transports a check script has a reason to use. `git://` is out: it is the one transport that runs core.gitProxy, which a
+  // repo config can set (see GIT_PINNED). `ext::` is refused by git itself.
+  env.GIT_ALLOW_PROTOCOL = 'file:http:https:ssh'
+  // The environment beats every config scope, so ssh is pinned twice: here and in GIT_PINNED.
+  env.GIT_SSH_COMMAND = '/usr/bin/ssh'
   env.GIT_CONFIG_COUNT = String(GIT_PINNED.length)
   GIT_PINNED.forEach(([key, value], i) => {
     env[`GIT_CONFIG_KEY_${i}`] = key
