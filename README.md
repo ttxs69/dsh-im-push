@@ -23,14 +23,14 @@
 ```yaml
 - id: im-push
   name: dsh-im-push
-  inject: [im, schedule]
+  inject: [im, schedule, tools]
   config:
     bot: qq:<appId>             # dsh-im 的 bot id：<platform>:<appId>，不是 im_connector.json 里的 bot-… 存储 id
     ownerOpenId: XXXX          # 该 bot 的 owner openid（~/.dsh/storages/im_connector.json → bots.<id>.owner）
     preset: im-push            # 只推这个预设的会话
 ```
 
-3. 用 Web 的「任务」建一个定时任务，目标选「新建会话」+ 预设 `im-push`。会话里的 `schedule_create` 工具建的新会话固定用当前会话的预设，指定不了 `agentPreset`，所以不要用它建。
+3. 用 Web 的「任务」建一个定时任务，目标选「新建会话」+ 预设 `im-push`。会话里的 `schedule_create` 工具建的新会话固定用当前会话的预设，指定不了 `agentPreset`，所以不要用它建。盯一件事用下面的 `follow_create`，不要用 `schedule_create`：它建的任务也会出现在同一个 Web 任务列表里，每次唤醒留一条已结束的一次性（at）任务。
 
 4. 先用这个 bot 给机器人发任意一条消息。收到 owner 的入站消息之前，插件一律不推（`unbound`）。
 
@@ -38,9 +38,13 @@
 
 插件 `inject` 了 `schedule` 和 `tools`，所以只在带 dsh-schedule 的宿主里加载；headless 或没装 schedule 的 profile 不会加载它。cordis 规定访问 ctx.tools 必须先 inject，隔离验证时没 inject 的写法在真实宿主上报 `cannot get property "tools" without inject`，单测的假 ctx 测不出这一点。
 
-owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `follow_create` 建任务：`check` 是 `{ kind: 'script', path, args? }`（脚本必须放在 `$DSH_HOME/im-push/checks/` 里，不接受符号链接逃逸）或 `{ kind: 'model', question }`；`everyMinutes` 1–1440；`end` 是 `{ kind: 'result' }`（默认）、`{ kind: 'count', max }` 或 `{ kind: 'until', at }`。任务存在 `$DSH_HOME/im-push/jobs.json`，编号从 1 递增不复用。
+owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `follow_create` 建任务。只有 owner 私聊的 IM 分派会话能建：插件读调用会话最近一条用户消息，来源必须是 IM、聊天必须是 owner 私聊、正文必须是 owner 最近发的那条，其它会话（Web 页面、子代理、别的群）一律拒绝并在工具结果里说明。同时进行（active）的任务最多 20 个。
 
-到点先跑脚本：输出（stdout+stderr 的 sha-256 前 16 位）没变只推进下一次检查时间，不打扰；变了或脚本失败才唤醒任务的会话叫模型判断，值得说才推，推送以「#n 」开头；model 型每次到点都叫模型。owner 回「做了 n」或「没用 n」关闭任务并记下反馈。`follow_list` 看任务，`follow_cancel` 关任务。
+`check` 是 `{ kind: 'script', path, args? }`（脚本必须是 `$DSH_HOME/im-push/checks/` 里的普通可执行文件，不接受符号链接逃逸；`args` 最多 16 个、每个 200 字符）或 `{ kind: 'model', question }`（每次检查都是一次模型调用，能用脚本就用脚本）。`everyMinutes`：script 型 5–1440，model 型 30–1440。`end` 是 `{ kind: 'result' }`（默认）、`{ kind: 'count', max }` 或 `{ kind: 'until', at }`。任务存在 `$DSH_HOME/im-push/jobs.json`，编号从 1 递增不复用。
+
+脚本无 shell 运行，环境变量只有 `PATH`、`HOME`、`LANG`，其余一概不继承（没有 API key、没有 DSH 的变量）。注意反向的一条：有写文件工具的会话可以往 `checks/` 里写脚本，脚本以宿主用户身份执行，所以这个目录只给自己信任的会话用，不要把它开放给不信任的会话或群。
+
+到点先跑脚本：输出（stdout+stderr 的 sha-256 前 16 位）没变只推进下一次检查时间，不打扰；变了或脚本失败才唤醒任务的会话叫模型判断，值得说才推（过门控，带 operationId，记事件），推送以「#n 」开头；model 型每次到点都叫模型。脚本连续失败只唤醒一次，之后按 2 倍指数退避（上限 6 小时）且不唤醒，成功一次清零。任务用完次数或到了 `until` 会推一条「#n 已停止盯：<watch>」。owner 回「做了 n」或「没用 n」在任务进行中和已汇报时都能关闭它并记下反馈，编号不存在会回一句「没有 #n」。`follow_list` 看任务（中文、本地时区、下次检查时间、连续失败次数、计时器是否在跑），`follow_cancel` 关任务。
 
 ## 门控与默认值
 
@@ -54,7 +58,7 @@ owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `foll
 | maxTurnsPerDay | 12 | 该预设会话一天的 turn 数达到即停 |
 
 - 定时任务的 `schedule.edit` 可能抛错（目标会话已归档或不存在）；插件逐条捕获，记 `edit-failed`，不会让宿主退出。
-超预算或连续两次被平台拒收时，插件把所有目标为该预设的 active 定时任务改成暂停（`schedule.edit`），日志里记 `pause`；次日零点（预算）或 owner 再发消息（熔断）时恢复。每天每个原因只扫一遍任务列表。
+超预算或连续两次被平台拒收时，插件把所有目标为该预设的 active 定时任务改成暂停（`schedule.edit`），日志里记 `pause`；次日零点（预算）或 owner 再发消息（熔断）时恢复。超预算期间每一轮都重新扫描任务列表（同一时刻只扫一遍，id 去重）。
 
 已知限制：热重载期间在途的暂停不会记入 state，这类任务要手动启用（日志里 `pause` 行带任务 id，可对照）；跨重载的在途发送成功后新实例不计数，每次重载最多少计一条；重载落在 turn 中间的那一轮记 `skip:untracked-turn`，不推。多个宿主共用同一个 `DSH_HOME` 时，第二个实例拒绝加载并记 error。
 
@@ -72,14 +76,14 @@ owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `foll
 
 ## 文件
 
-- `$DSH_HOME/logs/im-push.jsonl`：每行一个事件，`ts` 是 epoch 毫秒。loaded / turn / send / result / retry / circuit / hold（reason=quiet|cooldown|circuit）/ digest / digest-dropped / truncated / budget / pause / resume / rollover / skip / hint / error。不含正文、openid、chat key。
+- `$DSH_HOME/logs/im-push.jsonl`：每行一个事件，`ts` 是 epoch 毫秒。loaded / turn / send / result / retry / circuit / hold（reason=quiet|cooldown|circuit）/ digest / digest-dropped / truncated / budget / pause / resume / rollover / skip / hint / error；跟进任务：follow-create（ok|failed）/ follow-drop（加载时丢弃的非法行）/ follow-check（baseline|changed|same|script-failed|model|skipped:budget|skipped:circuit|failed）/ follow-wake（ok|failed|held）/ follow-report / follow-close / follow-cancel / follow-feedback / follow-feedback-ack。不含正文、openid、chat key。
 - `$DSH_HOME/im-push/state.json`（0600，目录 0700）：当天计数、最近 10 条、held、boundTo、circuitOpenAt、paused 任务 id、holder pid。损坏或被另一个活着的进程持有时拒绝加载并记 error，不猜预算。
+- `$DSH_HOME/im-push/jobs.json`（0600）：跟进任务表。每个任务带：编号、状态（active / reported / closed）、origin（聊天 key、owner 那条消息的 key、时间、正文前 500 字）、watch、check（脚本路径和 args，或 model 型的问题）、everyMinutes、end、脚本输出基线、下次检查时间、任务会话 id、schedule id、连续失败次数、结果和反馈的时间与消息 key。不含 openid。
+- `$DSH_HOME/im-push/checks/`（0700）：检查脚本。
 
 ## 宿主侧留存
 
 dsh-im 会把 bot 收发的每条消息明文写进 `~/.dsh/storages/im_messages.json`（保留 30 天），会话里的 agent 可用 `im_history` 读到。推送正文因此不只在本插件的 state 里，也在宿主的存储里；不想留下的内容不要让这个预设输出。
-
-## 验证
 
 ## 排障
 

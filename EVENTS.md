@@ -1,6 +1,7 @@
 # EVENTS
 
 ## 2026-12-20
+- 审查修订 4（脚本环境）：execFile 改传最小 env（PATH、HOME、LANG），其余不继承。没有把 checks 白名单做进 config：先把「目录只给信任的会话用」写进 README，等真有第二个不可信会话再做（见 TODO）。
 - 审查修订 3（调用者）：宿主里 user/message 的 data.id 不是 IM 消息 key（dsh-im 用 deliveryMessageId 另算），所以 origin.messageKey 只能从 im/stored 记下的 owner 最近一条消息取；据此把「正文等于 owner 最近一条」也作为发送者证明，对不上就拒绝。everyMinutes 下限定 script 5 / model 30，因为 model 型每次检查都是一次模型调用。
 - 审查修订 2（k2 预算组）：退避公式定为 间隔 × 2^(failures−1)，因为第一次失败已经正常唤醒了一次，第二次失败再等一个间隔就是「两倍」。until 到期的 active 任务在 tick 开头和 reported 一起关闭，不再多跑一次脚本。计时器测试里 execFile 偶尔要 300ms 以上才退出，等待改成轮询到结果而不是固定 sleep。
 - 审查修订 1（k2 B1/M6/M7、k3 第 3 条）：Job 原来在轮次一结束就置 reported，gate 若 skip 就再也不会重查；改为只在 send 或 hold 时置 reported。Job 会话的所有轮次都会被 tracker 跟踪，之前 holder 轮的非静默文本会被当成结果推出去；改为只有 wakePending 里有编号的轮次才算唤醒轮。jobForSession 改为任何状态都匹配，这样关闭后的迟到轮能被识别并丢弃，而不是当作预设自己的输出推出去。apply() 返回 {wake(n)} 作为测试接缝，因为 wakePending 是闭包内部状态。

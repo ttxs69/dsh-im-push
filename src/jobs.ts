@@ -164,10 +164,19 @@ export interface ScriptResult {
   error?: string
 }
 
-/** Run the check script without a shell. Any failure (exit code, missing file, timeout) is reported, never thrown. */
+/** What a check script may see of the host environment: nothing but where to find executables, the home dir and the locale. */
+export function scriptEnv(): Record<string, string> {
+  const env: Record<string, string> = {}
+  if (process.env.PATH) env.PATH = process.env.PATH
+  if (process.env.HOME) env.HOME = process.env.HOME
+  env.LANG = process.env.LANG ?? 'C.UTF-8'
+  return env
+}
+
+/** Run the check script without a shell and with only PATH, HOME and LANG. Any failure (exit code, missing file, timeout) is reported, never thrown. */
 export function runScript(path: string, args: string[] = [], timeoutMs = CHECK_TIMEOUT_MS): Promise<ScriptResult> {
   return new Promise((resolve) => {
-    execFile(path, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8', windowsHide: true }, (error, stdout, stderr) => {
+    execFile(path, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8', windowsHide: true, env: scriptEnv() }, (error, stdout, stderr) => {
       const output = `${stdout ?? ''}${stderr ?? ''}`
       const digest = createHash('sha256').update(output).digest('hex').slice(0, BASELINE_CHARS)
       if (error) {

@@ -29,5 +29,5 @@
 | 静默回复：空、"."、"。" 都算「不值得说」，不推送不标记 | 可用 | src/gate.ts isQuietText | test/follow.test.ts，隔离宿主 holder 轮回「。」未推送 |
 | 建任务后立刻重挂早到定时器，新 Job 按自己的 nextCheckAt 检查 | 可用 | src/follow.ts startCheckTimer poke，src/index.ts jobAdded | test/follow.test.ts，隔离宿主 follow-wake 落在 nextCheckAt+200ms |
 | 隔离验证四步（建任务、脚本变化唤醒、推送「#1 」、做了 1 关闭） | 已验证 2026-12-20 | spike/follow.patch.yml + spike/follow-stub.ts | 插件日志 /tmp/im-push-follow/logs/im-push.jsonl 与 stub-sent.jsonl（目录已删，证据摘录见 EVENTS） |
-| 检查脚本必须在 $DSH_HOME/im-push/checks/ 内（realpath，拒绝 ..、越界绝对路径、符号链接逃逸） | 可用 | src/jobs.ts resolveCheckPath/assertInsideChecks | test/jobs.test.ts |
-| 先脚本后模型：脚本无 shell 运行、30 秒超时，sha-256 前 16 位做 baseline，相同不算变化，失败算变化 | 可用（尚无调用方） | src/jobs.ts checkJob/runScript | test/jobs.test.ts |
+| 检查脚本必须是 $DSH_HOME/im-push/checks/ 内的普通可执行文件（realpath，拒绝 ..、越界绝对路径、符号链接逃逸、无执行位） | 可用 | src/jobs.ts resolveCheckPath/assertInsideChecks，src/follow.ts parseCheck | test/jobs.test.ts，test/follow.test.ts |
+| 先脚本后模型：脚本无 shell 运行、30 秒超时、只继承 PATH/HOME/LANG，sha-256 前 16 位做 baseline，相同不算变化，失败算变化 | 可用 | src/jobs.ts checkJob/runScript/scriptEnv | test/jobs.test.ts |

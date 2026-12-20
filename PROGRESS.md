@@ -1,5 +1,7 @@
 # PROGRESS
 
+- 2026-12-20：审查修订第 4 组（脚本环境）。检查脚本只拿 PATH/HOME/LANG；README 写明 checks 目录的信任边界。顺手完成第 7 组文档：inject 示例补 tools、jobs.json 与事件清单、删空的「## 验证」、每次唤醒留一条已结束任务。为什么：k1 指出脚本会继承宿主全部环境变量（含 API key）。
+
 - 2026-12-20：审查修订第 3 组（调用者）。follow_create 只认 owner IM 分派会话；active 上限 20；everyMinutes 按类型设下限；脚本可执行性与 args 边界；loadJobs 逐行校验并记 follow-drop。为什么：k3 指出任意 Web 会话或子代理都能借 owner 的 IM 消息建任务并推到 owner。
 
 - 2026-12-20：审查修订第 2 组（预算与退避）。tick 开头看预算/熔断；脚本连续失败指数退避；唤醒失败也退避；until 到期在无变化和 reported 下关闭；不叠加唤醒；disposed 后不再 schedule.create；预算扫描不再每天一次。为什么：这些是 k2 里会让任务卡死或反复烧模型的三条路径。

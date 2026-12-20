@@ -3,7 +3,7 @@ import { chmodSync, linkSync, realpathSync, mkdirSync, mkdtempSync, readFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { allocateJob, assertInsideChecks, checkJob, describeJob, dueJobs, exhausted, jobForSession, loadJobs, nextCheckAt, parseFeedback, resolveCheckPath, saveJobs, wakePrompt, type Job, type JobsFile } from '../src/jobs.ts'
+import { allocateJob, assertInsideChecks, checkJob, describeJob, dueJobs, exhausted, jobForSession, loadJobs, nextCheckAt, parseFeedback, resolveCheckPath, runScript, saveJobs, wakePrompt, type Job, type JobsFile } from '../src/jobs.ts'
 
 function home(t: { after(f: () => void): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'im-push-jobs-'))
@@ -86,6 +86,17 @@ test('the check path must stay inside the checks directory, also once symlinks a
   assert.throws(() => assertInsideChecks(join(h.checks, 'escape.sh'), h.checks), 'symlink leaving the checks dir')
   linkSync(outside, join(h.checks, 'hard.sh'))
   assert.equal(assertInsideChecks(join(h.checks, 'hard.sh'), h.checks), join(realpathSync(h.checks), 'hard.sh'), 'a hard link is a file inside the dir')
+})
+
+test('a check script sees only PATH, HOME and LANG, never the host\'s other variables', async (t) => {
+  const h = home(t)
+  process.env.DSH_PUSH_TEST_SECRET = 's3cret-token'
+  t.after(() => delete process.env.DSH_PUSH_TEST_SECRET)
+  const out = await runScript(h.script('env.sh', 'echo "secret=[$DSH_PUSH_TEST_SECRET]"; env | cut -d= -f1 | sort'), [], 5_000)
+  assert.equal(out.ok, true, out.error)
+  assert.ok(out.output.includes('secret=[]'), out.output)
+  const keys = out.output.split('\n').filter((l) => l !== '' && l !== 'secret=[]' && !['PWD', 'SHLVL', '_'].includes(l))
+  assert.deepEqual(keys, ['HOME', 'LANG', 'PATH'])
 })
 
 test('first run records a baseline; an unchanged output is not a change; a changed or failing one is', async (t) => {
