@@ -6,8 +6,9 @@ import { imChatHeader, registerFollowTools, startCheckTimer } from './follow.ts'
 import { isQuietText } from './gate.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
 import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
-import { inQuiet, nextLocalMidnight, parseQuietHours } from './quiet.ts'
-import { checksDirOf, ensureChecksDir, exhausted, jobForSession, loadJobs, parseFeedback, saveJobs, type Job, type JobsFile } from './jobs.ts'
+import { inQuiet, nextLocalMidnight, nextQuietEnd, parseQuietHours } from './quiet.ts'
+import { backoffMs, checksDirOf, ensureChecksDir, exhausted, jobForSession, loadJobs, MAX_BACKOFF_MS, parseFeedback, saveJobs, type Job, type JobsFile } from './jobs.ts'
+import { removeScript } from './script.ts'
 import { HELD_MAX, heldByOther, hostStartedAt, loadState, rollover, saveState } from './state.ts'
 import { TurnTracker } from './turn.ts'
 import type { Decision, EventRecord, PushState, TurnOutcome } from './types.ts'
@@ -81,7 +82,9 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   } catch {
     /* not created yet */
   }
-  let logBroken = false
+ let logBroken = false
+  /** Last follow_report rejection of a session's current turn (reportRejected), read back for the tool-rejected wake failure. */
+  const lastReject = new Map<string, string>()
   const emit: Emit = (rec: EventRecord) => {
     try {
       const fd = openSync(logPath, 'a', 0o600)
@@ -168,15 +171,40 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       emit({ ts: now(), event: 'error', reason: `jobs-save: ${redact(String((e as Error)?.message ?? e)).slice(0, 120)}`, level: 'error' })
     }
   }
+  // Active rows that never got a session come from a crash or reload mid-create: nothing can wake them.
+  for (const job of jobs.jobs) {
+    if (job.status !== 'active' || job.sessionId !== undefined) continue
+    job.status = 'closed'
+    job.nextCheckAt = undefined
+    delete job.pendingWake
+    if (checks) {
+      try {
+        removeScript(checks, job.n)
+      } catch {
+        /* gone either way */
+      }
+    }
+    emit({ ts: now(), event: 'follow-drop', job: job.n, reason: 'half-created', level: 'warn' })
+  }
+  saveJobsNow()
   const tracker = new TurnTracker(config.preset, (id) => jobForSession(jobs, id) !== undefined)
   // The model's handle on follow jobs. Registered in the plugin's own scope.
   let pokeTimer: (() => void) | undefined
   if (ctx.tools?.register) {
     registerFollowTools(ctx as any, {
-      jobs, preset: config.preset, checksDir: checks, now, schedule: ctx.get('schedule'),
+     jobs, preset: config.preset, checksDir: checks, now, schedule: ctx.get('schedule'),
+      config, state,
       jobAdded: () => pokeTimer?.(),
       timerRunning: () => timerRunning(),
       timeZone: config.timeZone,
+      quiet: () => inQuiet(now(), parseQuietHours(config.quietHours), config.timeZone),
+      quietEnd: () => nextQuietEnd(now(), parseQuietHours(config.quietHours), config.timeZone),
+      // TODO(w3-host): the tracker sums a turn's input only at turn/end; until it exposes the running sum this is 0.
+      turnInput: () => 0,
+      pushReport: (job: Job, text: string) => pushReport(job, text),
+      reportRejected: (sessionId: string, _job: Job, code: string) => {
+        lastReject.set(sessionId, code)
+      },
       caller: async (exec) => {
         const refuse = (reason: string) => ({ ok: false as const, reason: `跟进任务只能由 owner 在 IM 里发起：${reason}` })
         const session = exec.agent?.session
@@ -204,8 +232,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   } else {
     emit({ ts: now(), event: 'error', reason: 'no-tools-service: follow_* tools not registered', level: 'error' })
   }
-  /** Numbers of jobs whose wake-up is out and not yet answered by a turn (the turn's push closes or reports the job). */
-  const wakePending = new Set<number>()
+  /** Sessions whose current turn got a report through follow_report: the turn's own text is dropped. */
+  const reported = new Set<string>()
   const cleanup: (() => void)[] = []
   const quietRange = parseQuietHours(config.quietHours)
   const key = chatKey(config.bot, config.ownerOpenId)
@@ -380,18 +408,20 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   }
 
   /** Push one gated text: send now, hold for a digest, or log why it was skipped. */
-  const dispatch = (decision: Decision, outcome: TurnOutcome, quote?: string, job?: number): void => {
+  const dispatch = (decision: Decision, outcome: TurnOutcome, quote?: string, job?: number, after?: { op?: string; done?(reached: boolean): void }): void => {
     if (decision.kind === 'send') {
-      if (decision.truncated > 0) emit({ ts: now(), event: 'truncated', session: outcome.sessionId, turn: outcome.turn, truncated: decision.truncated })
-      void send(decision.op, decision.text, outcome.sessionId, outcome.turn, quote, job)
+      if (decision.truncated > 0) emit({ ts: now(), event: 'truncated', session: outcome.sessionId, turn: outcome.turn, truncated: decision.truncated, job })
+      const sent = send(after?.op ?? decision.op, decision.text, outcome.sessionId, outcome.turn, quote, job)
+      if (after?.done) void sent.then(after.done, () => after.done?.(false))
     } else if (decision.kind === 'hold') {
       if (state.held.length >= HELD_MAX) {
         const dropped = state.held.shift()
-        emit({ ts: now(), event: 'skip', reason: 'held-dropped', session: outcome.sessionId, turn: outcome.turn, ts_of: dropped?.ts })
+        emit({ ts: now(), event: 'skip', reason: 'held-dropped', session: outcome.sessionId, turn: outcome.turn, ts_of: dropped?.ts, job })
       }
       state.held.push({ text: outcome.text.slice(0, config.maxChars), ts: now(), reason: decision.reason })
       emit({ ts: now(), event: 'hold', session: outcome.sessionId, turn: outcome.turn, reason: decision.reason, job })
       scheduleRelease()
+      after?.done?.(true)
     } else {
       emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: decision.reason, job })
       if (decision.reason === 'unbound' && state.boundTo === undefined && !hinted) {
@@ -402,6 +432,23 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     save()
   }
 
+  /** The sending end of follow_report (gated, quoted, op unique per report). The caller commits job state once this settles. */
+  const pushReport = (job: Job, text: string): Promise<{ kind: 'send'; reached: boolean } | { kind: 'hold'; reached: true } | { kind: 'skip'; reason: string }> => {
+    const sessionId = job.sessionId ?? `follow-${job.n}`
+    if (job.sessionId !== undefined) reported.add(job.sessionId)
+    const outcome: TurnOutcome = { sessionId, turn: 0, completed: true, text, inputTokens: 0 }
+    releaseHeld()
+    const decision = decide({ ...gateInput(text, sessionId, 0, true), outcome, requested: true })
+    if (decision.kind === 'skip') return Promise.resolve({ kind: 'skip', reason: decision.reason })
+    if (decision.kind === 'hold') {
+      dispatch(decision, outcome, undefined, job.n)
+      return Promise.resolve({ kind: 'hold', reached: true })
+    }
+    return new Promise((resolve) => {
+      dispatch(decision, outcome, quoteFor(), job.n, { op: `follow-report:${job.n}:${now()}`, done: (reached) => resolve({ kind: 'send', reached }) })
+    })
+  }
+
   /**
    * A job that ended by itself (count used up or until passed): close it and tell the owner through the normal
    * gate and send chain, as "#n 已停止盯：<watch>".
@@ -410,7 +457,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     if (job.status === 'closed') return
     job.status = 'closed'
     job.nextCheckAt = undefined
-    wakePending.delete(job.n)
+    delete job.pendingWake
     saveJobsNow()
     emit({ ts: now(), event: 'follow-close', job: job.n, reason })
     const text = `#${job.n} 已停止盯：${job.watch}`
@@ -446,7 +493,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       outcome: `${outcome.completed ? 'completed' : 'incomplete'}:${outcome.inputTokens}t`,
       reason: `day ${state.day.inputTokens}/${config.dailyInputTokens}t turns ${state.day.turns}/${config.maxTurnsPerDay}`,
     })
-    const paid = overBudget(state, config)
+   const paid = overBudget(state, config)
     if (paid) {
       emit({ ts: now(), event: 'budget', reason: 'over', session: outcome.sessionId, level: 'warn' })
       pauseAll('budget')
@@ -459,28 +506,50 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     // active. Every other turn of that session (the holder turn, a turn arriving after the job closed) is the model
     // talking to itself: its text never reaches the owner.
     const job = jobForSession(jobs, outcome.sessionId)
-    const woke = job !== undefined && job.status === 'active' && wakePending.delete(job.n)
-    if (job && !woke) {
-      emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: job.status === 'active' ? 'follow-not-wake' : 'follow-closed', job: job.n })
+    if (job) {
+      // A job session's own text never reaches the owner; only follow_report does.
+      wakeTurn(job, outcome)
       save()
       return
     }
-    if (job && !isQuietText(outcome.text.trim())) outcome = { ...outcome, text: `#${job.n} ${outcome.text.trim()}` }
     // Not forced here: the owner's message itself triggers the passive digest (im/stored); a turn only follows the clock.
     releaseHeld()
-    const decision = decide({ ...gateInput(outcome.text, outcome.sessionId, outcome.turn, paid), outcome, requested: Boolean(job && woke) })
-    if (job && woke) {
-      if (!isQuietText(outcome.text.trim()) && (decision.kind === 'send' || decision.kind === 'hold')) {
-        // Reported only once the text is on its way: a skipped push leaves the job active for the next check.
-        job.status = 'reported'
-        job.result = { at: now(), text: outcome.text.slice(0, 500) }
-        emit({ ts: now(), event: 'follow-report', job: job.n, session: outcome.sessionId, chars: outcome.text.length, outcome: decision.kind })
-      } else if (exhausted(job, now())) {
-        closeNotify(job, 'exhausted:silent')
-      }
-      saveJobsNow()
+    const decision = decide({ ...gateInput(outcome.text, outcome.sessionId, outcome.turn, paid), outcome })
+    dispatch(decision, outcome, quoteFor())
+  }
+
+  /** The ended turn of a job session. While a wake is owed only follow_report counts; any other turn fails the wake. */
+  const wakeTurn = (job: Job, outcome: TurnOutcome): void => {
+   const wake = job.pendingWake
+    const reject = lastReject.get(outcome.sessionId)
+    lastReject.delete(outcome.sessionId)
+    reported.delete(outcome.sessionId)
+    if (job.status !== 'active' || wake === undefined) {
+      emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: job.status === 'active' ? 'follow-not-wake' : 'follow-closed', job: job.n })
+      return
     }
-    dispatch(decision, outcome, quoteFor(), job?.n)
+    if (reported.has(outcome.sessionId)) {
+      delete job.pendingWake
+      saveJobsNow()
+      emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: 'follow-tool-reported', job: job.n })
+      return
+    }
+    // A recorded rejection means the tool was called and refused this turn.
+    if (reject === undefined && isQuietText(outcome.text.trim())) {
+      delete job.pendingWake
+      if (exhausted(job, now())) closeNotify(job, 'exhausted:silent')
+      else saveJobsNow()
+      return
+    }
+    // No call and text: the preset does not see the tool (no-tool-call) or ignored it (no-rule-cited).
+    const reason = reject !== undefined ? `tool-rejected:${reject}` : job.reportCalled ? 'no-rule-cited' : 'no-tool-call'
+    job.failures = (job.failures ?? 0) + 1
+    const interval = job.everyMinutes * 60_000
+    job.nextCheckAt = now() + (job.check.kind === 'model' ? Math.min(2 * interval, MAX_BACKOFF_MS) : backoffMs(job))
+    job.baseline = wake.prevBaseline
+    delete job.pendingWake
+    saveJobsNow()
+    emit({ ts: now(), event: 'follow-wake', job: job.n, session: outcome.sessionId, turn: outcome.turn, outcome: 'failed', reason, failures: job.failures, next: job.nextCheckAt, level: 'error' })
   }
 
   ctx.effect(() => {
@@ -541,10 +610,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
           job.feedback = { kind: feedback.kind, at: now(), messageKey: message.key }
           job.status = 'closed'
           job.nextCheckAt = undefined
-          wakePending.delete(job.n)
+          delete job.pendingWake
           saveJobsNow()
           emit({ ts: now(), event: 'follow-feedback', job: job.n, outcome: feedback.kind })
-            feedbackAck = { key: message.key, ack: send(op, feedback.kind === 'done' ? `已记下：跟进任务 #${job.n} 做完了` : `已记下：跟进任务 #${job.n} 的结果没用`, undefined, undefined, quote, job.n) }
+            const receipt = feedback.kind === 'done' ? `已记下：跟进任务 #${job.n} 做完了` : feedback.kind === 'useless' ? `已记下：跟进任务 #${job.n} 的结果没用` : `已停掉：跟进任务 #${job.n}`
+            feedbackAck = { key: message.key, ack: send(op, receipt, undefined, undefined, quote, job.n) }
             feedbackAck.ack.then((ok) =>
               emit({ ts: now(), event: 'follow-feedback-ack', job: job.n, outcome: ok ? 'confirmed' : 'failed', level: ok ? 'info' : 'error' }),
             )
@@ -589,7 +659,9 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     // Checks run on the plugin's own clock: every minute, and once at the earliest nextCheckAt.
     if (checks) {
       const stopTimer = startCheckTimer({
-        jobs, checksDir: checks, now, schedule: ctx.get('schedule'), wakePending, save: saveJobsNow, emit, notify: closeNotify,
+        jobs, checksDir: checks, now, schedule: ctx.get('schedule'), save: saveJobsNow, emit, notify: closeNotify, preset: config.preset,
+        quiet: () => inQuiet(now(), quietRange, config.timeZone),
+        quietEnd: () => nextQuietEnd(now(), quietRange, config.timeZone),
         // Nothing the session says can leave today once the push limit is spent: do not spend a turn finding out.
     blocked: () => (state.circuitOpenAt !== undefined ? 'circuit' : overBudget(state, config) ? 'budget' : state.day.count >= config.dailyLimit ? 'limit' : undefined),
         disposed: () => disposed,
@@ -627,6 +699,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     event: 'loaded',
     reason: `preset=${config.preset} bound=${state.boundTo === key} held=${state.held.length} circuit=${state.circuitOpenAt === undefined ? 'closed' : 'open'} pausedBudget=${state.paused.budget.length} pausedCircuit=${state.paused.circuit.length} day=${state.day.date}`,
   })
-  /** Test seam: marks job n as woken, so its next turn is handled as the wake-up turn. */
-  return { wake: (n: number) => void wakePending.add(n) }
+  /** Test seam: owes job n a wake, so its next turn is handled as the wake-up turn. */
+  return {
+    wake: (n: number) => {
+      const job = jobs.jobs.find((j) => j.n === n)
+      if (job) job.pendingWake = { at: now(), reason: 'changed', prevBaseline: job.baseline }
+    },
+  }
 }
