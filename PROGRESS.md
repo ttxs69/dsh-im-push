@@ -1,5 +1,6 @@
 # PROGRESS
 
+- 2026-12-20：0.1.5（071efe0）「做了 n」不进分派会话。im/message 瀑布头部加监听，回执送达才 handled。为什么：之前每条反馈都让分派会话多跑一轮约 2 万 token，还会再回一句。三路审查 Major 6 全修，90 测试；生产热重载 13:54:32，真实反馈待验证。
 - 2026-12-20：审查修订第 6 组（工具描述与输出）。follow_create 描述补 follow vs schedule_create、checks 路径、model 花费、everyMinutes 建议；follow_list 中文本地时区、下次检查、失败次数、计时器状态。第 7 组文档收尾；TODO 记下四条不做的及理由。
 - 2026-12-20：审查修订第 5 组（反馈）。「做了 n」对 active 任务也生效；编号错误有带引用的回复；回执走 deliver。为什么：k3 指出 active 任务无法用反馈关闭、回执绕过门控。
 

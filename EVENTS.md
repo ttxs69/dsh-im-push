@@ -1,6 +1,7 @@
 # EVENTS
 
 ## 2026-12-20
+- 「做了 n」改为在 im/message 瀑布里结算（8a7dde6、b144171、c63dba2，0.1.5）：prepend 监听对回执已送达的那条消息返回 handled，分派会话不再为它花一轮。审查改掉三处：回执 operationId 原来固定 feedback:n，同一任务第二次反馈会被宿主当重放而不发，消息又被吞，owner 两头没回应，改为 feedback:n:<ts>；原来不等回执就 handled，回执被 gate 拦下时消息白丢，改为送达才 handled；等回执上限 5 秒，因为每个聊天一次只排一条消息，等 deliver 的 60 秒重试会挡住后面的 /stop。重载或重投后内存标记会丢，改为按「这条消息关闭了哪个任务」识别。三路审查 Blocker 0、Major 6，全修。
 - 第一条真实 QQ 请求没建出任务，两个原因，隔离宿主都测不到：(1) 工具 output.render 的签名是 (args, value)，插件写成 (value)，于是模型拿到的「结果」是自己的入参 JSON，拒绝原因被吞掉；(2) 分派会话在 IM 消息之后还会收到 skill-catalog、time-context 两条 user/message，调用者校验取「最后一条 user/message」就取到了时钟。改为取最后一条 source.kind==='im' 的消息，拒绝时写 follow-create failed 事件；真实宿主把 <im-chat /> 和 <im-message> 用空格隔开而不是换行，正则放宽并让夹具与真实形状一致。
 - 生产对照发现调用者校验在真实宿主上必然拒绝：读了分派会话的真实日志（~/.dsh/sessions/--Users-sarace-dev--/im-e7760eb…/session.v4.jsonl.zstd），user/message 的 content 是文本片段数组，正文外面包着 `<im-chat … />` 和 `<im-message seq from time>…</im-message>`；测试夹具用的是单个字符串且没有 im-message 包装，所以隔离宿主和单测都没暴露。imChatHeader 改为接受片段数组并剥掉 im-message，夹具改成真实形状。
 - 审查修订 5（反馈）：「做了 n」原来只匹配 reported，active 的任务要等它先推一条才能关，不合 owner 直觉；改成 active 也匹配。回执原来绕过 deliver 直接 ctx.im.send，不过门控也不记事件，现在统一走 deliver。im/message 瀑布拦截「做了 n」不做：im/stored 已覆盖 owner 私聊，瀑布里拿不到可靠的 chat key（见 TODO）。
