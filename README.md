@@ -28,8 +28,10 @@
     bot: qq:<appId>             # dsh-im 的 bot id：<platform>:<appId>，不是 im_connector.json 里的 bot-… 存储 id
     ownerOpenId: XXXX          # 该 bot 的 owner openid（~/.dsh/storages/im_connector.json → bots.<id>.owner）
     preset: im-push            # 只推这个预设的会话
-    taskPreset: im-push-task   # 跟进任务的判断会话用这个预设，默认 im-push-task
+    taskPreset: im-push-task   # 跟进任务的判断会话用这个预设，默认 im-push-task；宿主不认识它时记 task-preset-missing 并改用 preset
 ```
+
+预设 `im-push-task` 里挂的 `task-preset` 插件把任务会话用不到的 10 个提示段置空撤回：`timeline:planning`、`team:policy`、`context:file-reference`、`tool:pty`、`tool:pty-panel`、`tool:session-query`、`computer-use:dsh-cua`、`ui:deliverable-file-references`、`harness:source`、`app:web-surface`。回滚到 0.2.x 需先删 jobs.json/state.json（version 2 不兼容）。其中 `computer-use:dsh-cua` 和 `context:file-reference` 的宿主插件（dsh-cua、dsh-file-reference-local）会在每个 agent 创建时把同一段再注册到 agent 自己的 scope，比预设 scope 更近；所以 `task-preset` 还监听 `agent/created`，晚一拍在 `agent.ctx` 上注册同样的空段——同一 scope 后注册者胜。这依赖加载顺序：`task-preset` 必须比这两个插件挂得晚（预设的子插件都在根插件之后加载，目前成立）；若将来顺序变了，这两段会回来，`scripts/e2e-v3.mjs` 的段数断言能发现。
 
 3. 用 Web 的「任务」建一个定时任务，目标选「新建会话」+ 预设 `im-push`。会话里的 `schedule_create` 工具建的新会话固定用当前会话的预设，指定不了 `agentPreset`，所以不要用它建。盯一件事用下面的 `follow_create`，不要用 `schedule_create`：它建的任务也会出现在同一个 Web 任务列表里，每次唤醒留一条已结束的一次性（at）任务。
 

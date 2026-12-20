@@ -3,9 +3,9 @@ import { dirname } from 'node:path'
 import { dateKey } from './quiet.ts'
 import type { DayState, PushState } from './types.ts'
 
-/** Active jobs one owner may have (follow.ts ACTIVE_MAX) + 5, so a quiet-hours run of follow_create does not evict
- *  first reports. Not an import: follow.ts → jobs.ts → state.ts, and a const read across that cycle is in its TDZ here. */
+/** Active follow jobs one owner may have (follow.ts ACTIVE_MAX is read there, not here: state.ts is below jobs.ts in the import chain). */
 export const ACTIVE_JOBS_MAX = 20
+/** Held items kept in state; an older list longer than this is cut on load and by the hold path. */
 export const HELD_MAX = ACTIVE_JOBS_MAX + 5
 /** Confirmed bodies kept for the 60-minute duplicate check. */
 export const RECENT_MAX = 10

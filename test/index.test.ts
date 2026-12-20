@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { createHash } from 'node:crypto'
 import { apply, chatKey } from '../src/index.ts'
 import { HELD_MAX } from '../src/state.ts'
 
@@ -43,7 +44,7 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
         return { id: 'sched-' + creates.length, title: r.title, prompt: r.prompt, timing: r.timing, target: { kind: 'new_once', sessionId: 'session-' + creates.length, create: r.target.create }, status: 'active' }
       },
       edit: async (r: any) => { edits.push(r); if (editThrows) throw new Error('target Session "x" does not exist'); if (missAll) return { id: r.id, code: 'schedule_not_found' }; const ok = tasks.some((x) => x.id === r.id && ['p', 'im-push-task'].includes(x.target.create?.agentPreset ?? '')); return ok ? { ...r, status: 'paused' } : { id: r.id, code: 'schedule_not_found' } },
-    } : undefined,
+    } : undefined),
     tools: { register: (d: any) => { tools.set(d.name, d); return () => tools.delete(d.name) } },
     on: (e: string, h: (...a: any[]) => void) => { handlers.set(e, h); return () => handlers.delete(e) },
     effect: (body: () => () => void) => { dispose = body(); return dispose },
