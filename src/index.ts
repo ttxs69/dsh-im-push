@@ -54,6 +54,8 @@ export function targetsPreset(task: any, preset: string, sessions: readonly stri
 }
 
 const SESSIONS_MAX = 50
+/** The chat drains one message at a time: the waterfall never waits longer than this for a receipt. */
+const ACK_WAIT_MS = 5_000
 
 /** Every active task, following the host's page cursor (single page cap is 500). */
 async function listAll(schedule: any): Promise<any[]> {
@@ -503,11 +505,14 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       const own = message?.chat?.key === key && message?.sender?.id === config.ownerOpenId && !message?.sender?.self
       // A pump after a reload or a failed first dispatch does not emit im/stored again: recognise the message by the job it closed.
       if (own && !pending && jobs.jobs.some((j: any) => j.feedback?.messageKey === message.key)) {
-        emit({ ts: now(), event: 'follow-feedback', outcome: 'intercepted' })
+        emit({ ts: now(), event: 'follow-feedback', outcome: 'intercepted', job: jobs.jobs.find((j: any) => j.feedback?.messageKey === message.key)?.n })
         return { kind: 'handled', by: 'im-push' }
       }
-      if (own && pending && message.key === pending.key && (await pending.ack)) {
-        emit({ ts: now(), event: 'follow-feedback', outcome: 'intercepted' })
+      // The chat drains one message at a time: wait at most ACK_WAIT_MS for the receipt, never the 60s retry inside deliver.
+      const acked = own && pending && message.key === pending.key && (await Promise.race([pending.ack, new Promise<false>((r) => setTimeout(() => r(false), ACK_WAIT_MS))]))
+      if (acked) {
+        const job = jobs.jobs.find((j: any) => j.feedback?.messageKey === message.key)
+        emit({ ts: now(), event: 'follow-feedback', outcome: 'intercepted', job: job?.n })
         return { kind: 'handled', by: 'im-push' }
       }
       // No receipt (gate, refusal, failure): the message goes on, so the owner still gets an answer from the session.
