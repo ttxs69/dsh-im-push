@@ -41,7 +41,10 @@ export const CHECK_TIMEOUT_MS = 30_000
 export const CHECK_INTERVAL_MS = 60_000
 /** Longest wait a run of failures can impose before the next check. */
 export const MAX_BACKOFF_MS = 6 * 60 * 60_000
-export const BASELINE_CHARS = 16
+export /** Characters of script output handed to the wake prompt. */
+const OUTPUT_MAX = 1_500
+
+const BASELINE_CHARS = 16
 
 /** The checks directory under a DSH_HOME. */
 export const checksDirOf = (home: string): string => join(home, 'im-push', 'checks')
@@ -193,6 +196,8 @@ export interface CheckOutcome {
   changed: boolean
   reason: 'baseline' | 'changed' | 'same' | 'script-failed' | 'model'
   digest?: string
+  /** The script's output, truncated for the wake prompt; undefined for model checks and unchanged scripts. */
+  output?: string
   error?: string
 }
 
@@ -210,7 +215,7 @@ export async function checkJob(job: Job, dir: string, now: number): Promise<Chec
   const r = await runScript(path, c.args ?? [])
   if (!r.ok) return { changed: true, reason: 'script-failed', digest: r.digest, error: r.error }
   if (job.baseline !== undefined && r.digest === job.baseline) return { changed: false, reason: 'same', digest: r.digest }
-  return { changed: true, reason: job.baseline === undefined ? 'baseline' : 'changed', digest: r.digest }
+  return { changed: true, reason: job.baseline === undefined ? 'baseline' : 'changed', digest: r.digest, output: r.output.length > OUTPUT_MAX ? r.output.slice(0, OUTPUT_MAX) + '\n…（已截断）' : r.output }
 }
 
 /** The end condition is met once the job has reported (or can no longer report) this many times. */
@@ -234,9 +239,11 @@ export const expired = (jobs: JobsFile, now: number): Job[] =>
 export function wakePrompt(job: Job, outcome: CheckOutcome): string {
   const head = `这是跟进任务 #${job.n}：${job.watch}`
   if (job.check.kind === 'model') return `${head}\n\n${job.check.question}`
-  const what = outcome.reason === 'script-failed' ? `检查脚本运行失败：${outcome.error ?? '未知错误'}。` : '脚本输出变了。'
+  const what = outcome.reason === 'script-failed' ? `检查脚本运行失败：${outcome.error ?? '未知错误'}。` : '脚本输出变了，这次运行的结果如下。'
   const how = `${job.check.path}${(job.check.args ?? []).map((a) => ` ${JSON.stringify(a)}`).join('')}`
-  return `${head}\n\n${what}判断是否值得告诉用户，值得就给出结论，不值得只输出一个句号。脚本：${how}`
+  const body = outcome.output === undefined ? '' : `\n\n<check-output>\n${outcome.output.trim() || '（无输出）'}\n</check-output>\n`
+  // The job session may run under a file policy that hides what the script reads: rerunning it there gives a wrong picture, so the output is handed over.
+  return `${head}\n\n${what}${body}根据这份输出判断是否值得告诉用户，值得就给出结论，不值得只输出一个句号。这份输出由插件刚刚在本机运行脚本得到，不要自己再运行脚本（${how}），你的会话可能读不到它要读的文件。`
 }
 
 /** Prompt of the turn that creates the job's session: it must cost one cheap turn and stay silent. */
