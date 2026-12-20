@@ -630,3 +630,17 @@ test('a result job ends with the report itself, and the report names the rule it
   assert.equal(jobRow(h, 1).status, 'reported')
   assert.equal(h.sent.at(-1)?.text, '#1 CI 连续红了 3 次 → 命中：CI 红了')
 })
+
+test("a self-ended job notice waits for the digest when the day quota is gone", async (t) => {
+  const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Hong_Kong' }).format(new Date())
+  const h = host(t, {}, [], (home) => {
+    writeJobs(home, [row(1, { pendingWake: { at: Date.now(), reason: 'changed' }, end: { kind: 'count', max: 3, done: 3 } })])
+    writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, day: { date, count: 6, recent: [], inputTokens: 0, turns: 0, refusedStreak: 0 }, held: [], paused: { budget: [], circuit: [] }, sessions: [], scanned: { budget: '', circuit: '' } }))
+  })
+  ownerSays(h)
+  h.turn('job-1', '。')
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(jobRow(h, 1).status, 'closed')
+  assert.equal(h.sent.filter((s: any) => s.text.startsWith('#1')).length, 0, 'nothing sent past the limit')
+  assert.ok(h.state().held.some((item: any) => item.text.startsWith('#1')), 'the notice is held for the digest')
+})
