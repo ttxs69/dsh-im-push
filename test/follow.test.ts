@@ -47,10 +47,12 @@ function host(t: { after(f: () => void): void }, extra: Record<string, unknown> 
   const emit = (e: string, ...a: any[]) => handlers.get(e)?.(...a)
   // The dispatch session's log as the caller check reads it: one user/message per stored owner message.
   const messages: any[] = []
-  const userMessage = (content: string, source: unknown = { kind: 'im', form: 'relay' }) => ({ type: 'user/message', time: Date.now(), data: { id: 'u' + messages.length, role: 'user', content, source } })
+  // Shape copied from the real host log (~/.dsh/sessions/.../im-*/session.v4.jsonl): a text part list wrapped in im-message.
+  const relay = (header: string, text: string) => [{ type: 'text', text: header + '\n<im-message seq="28" from="Sarace" time="10:05">' + text + '</im-message>' }]
+  const userMessage = (content: unknown, source: unknown = { kind: 'im', form: 'relay' }) => ({ type: 'user/message', time: Date.now(), data: { id: 'u' + messages.length, role: 'user', content, source } })
   const owner = (text: string) => {
     const key = 'm-' + Math.random()
-    messages.push(userMessage(`<im-chat key="stub:1|user:owner" source="qq" type="private" />\n${text}`))
+    messages.push(userMessage(relay('<im-chat key="stub:1|user:owner" source="im-connector:bot-x" type="direct" />', text)))
     emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key, text })
     return key
   }
@@ -64,7 +66,7 @@ function host(t: { after(f: () => void): void }, extra: Record<string, unknown> 
     emit('session/event', s, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] }, usage: { inputTokens: 100 } } })
     emit('session/event', s, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
   }
-  return { home, tools, creates, jobs, owner, call, emit, sent, turn, messages, userMessage, sessionOf, failCreate: () => (createFails = true), wake: (n: number) => seam.wake(n), log: () => readFileSync(join(home, 'logs', 'im-push.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) }
+  return { home, tools, creates, jobs, owner, call, emit, sent, turn, messages, userMessage, relay, sessionOf, failCreate: () => (createFails = true), wake: (n: number) => seam.wake(n), log: () => readFileSync(join(home, 'logs', 'im-push.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) }
 }
 
 test('follow_create allocates number 1, reserves a preset session through schedule.create and records it', async (t) => {
@@ -129,9 +131,9 @@ test('follow_create refuses callers that are not the owner\'s IM dispatch sessio
   h.owner('盯着构建')
   const cases: [string, any[]][] = [
     ['web session', [h.userMessage('盯着构建', { kind: 'user' })]],
-    ['other chat', [h.userMessage('<im-chat key="stub:1|group:1" source="qq" type="group" />\n盯着构建')]],
+    ['other chat', [h.userMessage(h.relay('<im-chat key="stub:1|group:1" source="qq" type="group" />', '盯着构建'))]],
     ['no header', [h.userMessage('盯着构建')]],
-    ['not the latest owner message', [h.userMessage('<im-chat key="stub:1|user:owner" source="qq" type="private" />\n别的')]],
+    ['not the latest owner message', [h.userMessage(h.relay('<im-chat key="stub:1|user:owner" source="qq" type="private" />', '别的'))]],
     ['no user message', []],
   ]
   for (const [label, events] of cases) {

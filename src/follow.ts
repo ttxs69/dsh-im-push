@@ -45,14 +45,24 @@ export type CallerVerdict = { ok: true; origin: Job['origin'] } | { ok: false; r
 
 /** Active jobs one owner may have at once. */
 export const ACTIVE_MAX = 20
-const HEADER_RE = /^<im-chat key="([^"]*)" source="[^"]*" type="([^"]*)" \/>\r?\n?/
+const HEADER_RE = /^<im-chat key="([^"]*)" source="[^"]*" type="([^"]*)" \/>\r?\n?(?:<im-message\b[^>]*>\r?\n?)?/
+
+// The host hands an IM turn to the session as a text part list; older builds passed one string.
+const contentText = (content: unknown): string | undefined => {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return undefined
+  const parts = content.map((p) => (p && typeof p === 'object' && (p as any).type === 'text' && typeof (p as any).text === 'string' ? (p as any).text : ''))
+  return parts.every((p) => typeof p === 'string') ? parts.join('') : undefined
+}
 const unescapeAttr = (v: string) => v.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
 /** The chat a dispatched IM message names in its first line, and the body below it. */
 export function imChatHeader(content: unknown): { key: string; type: string; body: string } | undefined {
-  if (typeof content !== 'string') return undefined
-  const m = HEADER_RE.exec(content)
+  const text = contentText(content)
+  if (text === undefined) return undefined
+  const m = HEADER_RE.exec(text)
   if (!m) return undefined
-  return { key: unescapeAttr(m[1]!), type: unescapeAttr(m[2]!), body: content.slice(m[0].length).trim() }
+  const body = text.slice(m[0].length).replace(/<\/im-message>\s*$/, '').trim()
+  return { key: unescapeAttr(m[1]!), type: unescapeAttr(m[2]!), body }
 }
 
 const text = (value: unknown): unknown[] => [{ type: 'text', text: JSON.stringify(value) }]

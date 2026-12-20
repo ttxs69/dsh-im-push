@@ -1,6 +1,7 @@
 # EVENTS
 
 ## 2026-12-20
+- 生产对照发现调用者校验在真实宿主上必然拒绝：读了分派会话的真实日志（~/.dsh/sessions/--Users-sarace-dev--/im-e7760eb…/session.v4.jsonl.zstd），user/message 的 content 是文本片段数组，正文外面包着 `<im-chat … />` 和 `<im-message seq from time>…</im-message>`；测试夹具用的是单个字符串且没有 im-message 包装，所以隔离宿主和单测都没暴露。imChatHeader 改为接受片段数组并剥掉 im-message，夹具改成真实形状。
 - 审查修订 5（反馈）：「做了 n」原来只匹配 reported，active 的任务要等它先推一条才能关，不合 owner 直觉；改成 active 也匹配。回执原来绕过 deliver 直接 ctx.im.send，不过门控也不记事件，现在统一走 deliver。im/message 瀑布拦截「做了 n」不做：im/stored 已覆盖 owner 私聊，瀑布里拿不到可靠的 chat key（见 TODO）。
 - 审查修订 4（脚本环境）：execFile 改传最小 env（PATH、HOME、LANG），其余不继承。没有把 checks 白名单做进 config：先把「目录只给信任的会话用」写进 README，等真有第二个不可信会话再做（见 TODO）。
 - 审查修订 3（调用者）：宿主里 user/message 的 data.id 不是 IM 消息 key（dsh-im 用 deliveryMessageId 另算），所以 origin.messageKey 只能从 im/stored 记下的 owner 最近一条消息取；据此把「正文等于 owner 最近一条」也作为发送者证明，对不上就拒绝。everyMinutes 下限定 script 5 / model 30，因为 model 型每次检查都是一次模型调用。
