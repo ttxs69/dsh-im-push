@@ -97,6 +97,8 @@ export interface EventRecord {
   ts_of?: number
   /** Characters cut from a pushed text; true when a follow_report.text was cut to its limit. */
   truncated?: number | boolean
+  /** First 60 characters of a silent wake turn's text (why the model did not report), ids redacted. */
+  text?: string
   /** Consecutive failed checks or wake-ups of a follow job. */
   failures?: number
   /** When the next check of a follow job is due (after a backoff). */

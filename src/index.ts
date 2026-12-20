@@ -71,7 +71,7 @@ async function listAll(schedule: any): Promise<any[]> {
 }
 
 /** The host calls this with the plugin's scope. All registration goes through ctx.effect. */
-export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => void } | undefined {
+export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => void; skipWaits: () => void } | undefined {
   const config = resolveConfig(raw)
   if (!config.enabled) return
   const statePath = stateFile()
@@ -579,7 +579,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     dispatch(decision, outcome, quoteFor())
   }
 
-  /** The ended turn of a job session. While a wake is owed only follow_report counts; any other turn fails the wake. */
+  /**
+   * The ended turn of a job session. The task preset sees follow_report and nothing else, so a wake turn that was
+   * neither refused nor empty was the model choosing silence: it consumed the wake (the baseline stays advanced).
+   * Only a refused call and an empty turn (no text, no call) fail the wake.
+   */
   const wakeTurn = (job: Job, outcome: TurnOutcome): void => {
     const wake = job.pendingWake
     job.turnsRan = (job.turnsRan ?? 0) + 1
@@ -598,15 +602,16 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: job.status === 'active' ? 'follow-not-wake' : 'follow-closed', job: job.n })
       return
     }
-    // A recorded rejection means the tool was called and refused this turn.
-    if (reject === undefined && isQuietText(outcome.text.trim())) {
+    const text = outcome.text.trim()
+    if (reject === undefined && text !== '') {
       delete job.pendingWake
       if (exhausted(job, now())) closeNotify(job, 'exhausted:silent')
       else saveJobsNow()
+      emit({ ts: now(), event: 'follow-wake', job: job.n, session: outcome.sessionId, turn: outcome.turn, outcome: 'silent', text: redact(text).slice(0, 60) })
       return
     }
-    // No call and text: the preset does not see the tool (no-tool-call) or ignored it (no-rule-cited).
-    const reason = reject !== undefined ? `tool-rejected:${reject}` : job.reportCalled ? 'no-rule-cited' : 'no-tool-call'
+    // A recorded rejection means the tool was called and refused this turn; empty means the turn said and did nothing.
+    const reason = reject !== undefined ? `tool-rejected:${reject}` : 'no-output'
     failWake(job, now())
     saveJobsNow()
     emit({ ts: now(), event: 'follow-wake', job: job.n, session: outcome.sessionId, turn: outcome.turn, outcome: 'failed', reason, failures: job.failures, next: job.nextCheckAt, level: 'error' })
@@ -779,6 +784,10 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     wake: (n: number) => {
       const job = jobs.jobs.find((j) => j.n === n)
       if (job) job.pendingWake = { at: now(), reason: 'changed', prevBaseline: job.baseline }
+    },
+    /** Test seam: end every pending send-chain wait now (the 60s retry) instead of after its delay. */
+    skipWaits: () => {
+      for (const wake of sleepers) wake()
     },
   }
 }

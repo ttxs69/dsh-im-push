@@ -28,12 +28,13 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
   let dispose: (() => void) | undefined
   let chatExists = true
   let sendStatus = 'confirmed'
+  let sendError: string | undefined
   const ctx: any = {
     im: {
       chat: (key: string) => (chatExists && key === 'stub:1|user:owner' ? { key } : undefined),
       send: async (key: string, content: unknown, options: any) => {
         sent.push({ key, text: content, op: options?.operationId, quote: options?.quote })
-        return sendStatus === 'confirmed' ? { status: 'confirmed' } : { status: sendStatus, error: sendStatus === 'failed' ? 'this chat does not allow active messages' : undefined }
+        return sendStatus === 'confirmed' ? { status: 'confirmed' } : { status: sendStatus, error: sendError ?? (sendStatus === 'failed' ? 'this chat does not allow active messages' : undefined) }
       },
     },
     get: (n: string) => (services)[n] ?? (n === 'schedule' ? {
@@ -62,7 +63,7 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
     emit('session/event', s, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] }, usage: { inputTokens: 500 } } })
     emit('session/event', s, { type: 'turn/end', data: { turn: 1, reason: { kind } } })
   }
-  return { ctx, emit, sent, edits, creates, tools, log, state, turn, handlers, seam, dispose: () => dispose?.(), noChat: () => (chatExists = false), sendFails: (s = 'failed') => (sendStatus = s), missEdits: () => (missAll = true), throwEdits: () => (editThrows = true), failCreate: () => (createFails = true) }
+  return { ctx, emit, sent, edits, creates, tools, log, state, turn, handlers, seam, dispose: () => dispose?.(), noChat: () => (chatExists = false), sendFails: (s = 'failed') => (sendStatus = s), sendFailsWith: (error: string) => (sendError = error), missEdits: () => (missAll = true), throwEdits: () => (editThrows = true), failCreate: () => (createFails = true) }
 }
 
 test('effect body takes no argument and returns a disposer; nothing sends before the owner is bound', (t) => {
@@ -417,13 +418,15 @@ test('a session-less active row is a job that has not been woken yet: it stays, 
   assert.ok(statSync(join(process.env.DSH_HOME!, 'im-push', 'checks', 'job-1.run')))
 })
 
-test('invariant 1: job session text never reaches the owner without follow_report; a failed wake restores the baseline and backs off', async (t) => {
+test('a refused follow_report fails the wake: the baseline comes back and the job backs off', async (t) => {
   const h = host(t, { cooldownMinutes: 0 }, [], (home) => writeJobs(home, [row(1, { baseline: 'aaaa', check: scriptCheck, everyMinutes: 5 })]))
   ownerSays(h)
   h.seam.wake(1)
+  const tool = h.tools.get('follow_report')!
+  const refused = await tool.execute({ n: 1, rule: 0, text: 'x' }, { agent: { session: { id: 'job-1' } } })
+  assert.equal(refused.ok, false, 'rule 0 on a script check is refused before anything is sent')
   h.turn('job-1', 'CI is red, go look', 'completed', 'sched-wake')
-  await new Promise((r) => setTimeout(r, 20))
-  assert.equal(h.sent.length, 0, 'no follow_report: nothing is pushed')
+  assert.equal(h.sent.length, 0, 'a refused report pushes nothing')
   const r1 = jobRow(h, 1)
   assert.equal(r1.pendingWake, undefined)
   assert.equal(r1.baseline, 'aaaa', 'the previous baseline is back so the change is seen again')
@@ -431,20 +434,54 @@ test('invariant 1: job session text never reaches the owner without follow_repor
   assert.equal(r1.status, 'active')
   assert.ok(r1.nextCheckAt > Date.now(), 'backed off')
   const wake = h.log().find((l: any) => l.event === 'follow-wake' && l.outcome === 'failed')
-  assert.deepEqual([wake.reason, wake.job, wake.session], ['no-tool-call', 1, 'job-1'])
+  assert.deepEqual([wake.reason, wake.job, wake.session], ['tool-rejected:rule-zero-not-failed', 1, 'job-1'])
 })
 
-test('a bare full stop is silence; text without a call is no-tool-call while reportCalled stays false', (t) => {
+test('invariant 1: job session text never reaches the owner without follow_report', async (t) => {
+  const h = host(t, { cooldownMinutes: 0 }, [], (home) => writeJobs(home, [row(1, { baseline: 'aaaa', check: scriptCheck, everyMinutes: 5 })]))
+  ownerSays(h)
+  h.seam.wake(1)
+  h.turn('job-1', 'CI is red, go look', 'completed', 'sched-wake')
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(h.sent.length, 0)
+})
+
+test('非句号文本的沉默轮消费唤醒且不重复唤醒', (t) => {
+  const h = host(t, { cooldownMinutes: 0 }, [], (home) => writeJobs(home, [row(1, { baseline: 'aaaa', check: scriptCheck, everyMinutes: 5 })]))
+  ownerSays(h)
+  h.seam.wake(1)
+  h.turn('job-1', '看过了，构建日志里的报错是 flaky，不用报。' + 'x'.repeat(100), 'completed', 'sched-wake')
+  const j = jobRow(h, 1)
+  assert.equal(j.pendingWake, undefined, 'the wake is consumed')
+  assert.equal(j.failures, undefined, 'silence is not a failure')
+  assert.equal(j.baseline, 'aaaa', 'the wake seam leaves the baseline alone; a silent wake does not touch it either (a failed one would restore prevBaseline)')
+  const silent = h.log().find((l: any) => l.event === 'follow-wake' && l.outcome === 'silent')
+  assert.deepEqual([silent.job, silent.text.length, h.sent.length], [1, 60, 0])
+  assert.equal(h.log().filter((l: any) => l.event === 'follow-wake' && l.outcome === 'failed').length, 0)
+})
+
+test('a bare full stop is silence too, and reportCalled stays false', (t) => {
   const h = host(t, { cooldownMinutes: 0 }, [], (home) => writeJobs(home, [row(1, { baseline: 'aaaa', check: scriptCheck, everyMinutes: 5 })]))
   ownerSays(h)
   h.seam.wake(1)
   h.turn('job-1', '.', 'completed', 'sched-wake')
   assert.equal(jobRow(h, 1).failures, undefined, 'silence is not a failure')
-  h.seam.wake(1)
-  h.turn('job-1', 'text but no report', 'completed', 'sched-wake')
-  assert.equal(h.log().filter((l: any) => l.event === 'follow-wake' && l.reason === 'no-rule-cited').length, 0, 'reportCalled is false after the silent wake: no-tool-call')
-  assert.equal(jobRow(h, 1).baseline, 'aaaa')
+  assert.equal(h.log().filter((l: any) => l.event === 'follow-wake' && l.outcome === 'silent').length, 1)
+  assert.notEqual(jobRow(h, 1).reportCalled, true)
 })
+
+test('空轮仍失败退避', (t) => {
+  const h = host(t, { cooldownMinutes: 0 }, [], (home) => writeJobs(home, [row(1, { baseline: 'aaaa', check: scriptCheck, everyMinutes: 5 })]))
+  ownerSays(h)
+  h.seam.wake(1)
+  h.turn('job-1', '', 'completed', 'sched-wake')
+  const j = jobRow(h, 1)
+  assert.deepEqual([j.pendingWake, j.baseline, j.failures, j.status], [undefined, 'aaaa', 1, 'active'])
+  assert.ok(j.nextCheckAt > Date.now(), 'backed off')
+  assert.equal(h.log().find((l: any) => l.event === 'follow-wake' && l.outcome === 'failed')?.reason, 'no-output')
+  assert.equal(h.log().filter((l: any) => l.event === 'follow-wake' && l.outcome === 'silent').length, 0)
+})
+
 
 test('a model check backs off at most 2 × its interval after a failed wake', (t) => {
   const h = host(t, {}, [], (home) => writeJobs(home, [row(1, { failures: 9 })]))
@@ -517,6 +554,39 @@ const needsW2 = (h: ReturnType<typeof host>, t: { skip(reason: string): void }) 
   }
   return h.tools.get('follow_report')
 }
+
+test('follow_report on a failed send retries once under the same op and a report arrives at most once', async (t) => {
+  const h = host(t, { cooldownMinutes: 0 }, [], (home) => writeJobs(home, [row(1, { end: { kind: 'count', max: 5, done: 0 }, pendingWake: { at: Date.now(), reason: 'changed' } })]))
+  const tool = h.tools.get('follow_report')!
+  ownerSays(h)
+  h.sendFails('failed')
+  h.sendFailsWith('network down')
+  const pending = tool.execute({ n: 1, rule: 1, text: 'CI 红了' }, { agent: { session: { id: 'job-1' } } })
+  await sleep(50)
+  assert.equal(h.sent.length, 1, 'one attempt, then the 60s wait')
+  const retry = h.log().find((l: any) => l.event === 'retry')
+  assert.deepEqual([retry.reason, retry.op], ['failed', h.sent[0].op], 'the retry is announced for the same op')
+  assert.equal(jobRow(h, 1).pushes.count, 0, 'nothing is counted while the chain is open')
+  h.sendFails('confirmed')
+  h.seam.skipWaits()
+  assert.equal((await pending).ok, true)
+  assert.deepEqual(h.sent.map((s: any) => s.text), ['#1 CI 红了', '#1 CI 红了'], 'a second attempt only after the first failed, with the same body')
+  assert.equal(h.sent[1].op, h.sent[0].op + ':r1', 'the retry carries its own id, derived from the first')
+  assert.equal(jobRow(h, 1).pushes.count, 1, 'counted once')
+  // Both attempts fail: two sends in all, then the chain gives up and nothing is counted.
+  h.sendFails('failed')
+  h.sendFailsWith('network down')
+  const row1 = jobRow(h, 1)
+  row1.pendingWake = { at: 1, reason: 'changed' }
+  writeJobs(process.env.DSH_HOME!, [row1], 2)
+  h.seam.wake(1)
+  const again = tool.execute({ n: 1, rule: 1, text: 'CI 还是红的' }, { agent: { session: { id: 'job-1' } } })
+  await sleep(50)
+  h.seam.skipWaits()
+  assert.equal((await again).ok, true)
+  assert.equal(h.sent.length, 4, 'one report, at most two attempts')
+  assert.deepEqual([jobRow(h, 1).pushes.count, jobRow(h, 1).status], [1, 'active'])
+})
 
 test('a rule report is committed only once the send settled; nothing is counted or closed before', async (t) => {
   const h = host(t, { cooldownMinutes: 0 }, [], (home) => writeJobs(home, [row(1, { end: { kind: 'count', max: 5, done: 0 }, pendingWake: { at: Date.now(), reason: 'changed' } })]))
