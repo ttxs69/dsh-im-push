@@ -1,7 +1,8 @@
 // follow_create / follow_list / follow_cancel: the model's handle on follow jobs.
 // Tool definitions are hand-built (name, description, raw JSON Schema, output, execute): this plugin has no runtime
 // dependency on @deepseek-ai/dsh-tools, which is not resolvable from a profile's node_modules.
-import { CHECK_INTERVAL_MS, allocateJob, assertInsideChecks, backoffMs, checkJob, describeJob, dueJobs, exhausted, expired, holderPrompt, nextCheckAt, resolveCheckPath, wakePrompt, type Check, type Job, type JobEnd, type JobsFile } from './jobs.ts'
+import { statSync } from 'node:fs'
+import { ARGS_MAX, ARG_LEN_MAX, CHECK_INTERVAL_MS, EVERY_MAX, EVERY_MIN, allocateJob, assertInsideChecks, backoffMs, checkJob, describeJob, dueJobs, exhausted, expired, holderPrompt, nextCheckAt, resolveCheckPath, wakePrompt, type Check, type Job, type JobEnd, type JobsFile } from './jobs.ts'
 import type { EventRecord } from './types.ts'
 
 export interface ScheduleLike {
@@ -14,8 +15,8 @@ export interface FollowDeps {
   checksDir: string
   now(): number
   schedule: ScheduleLike | undefined
-  /** The owner message that led to this call, when the plugin saw one. */
-  origin(): Job['origin'] | undefined
+  /** The owner IM message behind the calling turn, or why the caller is not the owner's IM dispatch session. */
+  caller(exec: ToolRunLike): Promise<CallerVerdict> | CallerVerdict
   save(): void
   emit(rec: EventRecord): void
   /** Called after a job got its session: lets the check timer aim at the new nextCheckAt. */
@@ -23,7 +24,7 @@ export interface FollowDeps {
 }
 
 export interface ToolRunLike {
-  agent?: { session: { id: string; header?: { cwd?: string } } }
+  agent?: { session: { id: string; header?: { cwd?: string }; readEvents?(fromSeq?: number, toSeqExclusive?: number): Promise<readonly any[]> } }
   signal?: AbortSignal
 }
 
@@ -34,6 +35,20 @@ export interface ToolDefinitionLike {
   parameters: Record<string, unknown>
   output: { schema: Record<string, unknown>; render(args: unknown, value: unknown): unknown[] }
   execute(args: any, exec: ToolRunLike): Promise<unknown>
+}
+
+export type CallerVerdict = { ok: true; origin: Job['origin'] } | { ok: false; reason: string }
+
+/** Active jobs one owner may have at once. */
+export const ACTIVE_MAX = 20
+const HEADER_RE = /^<im-chat key="([^"]*)" source="[^"]*" type="([^"]*)" \/>\r?\n?/
+const unescapeAttr = (v: string) => v.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+/** The chat a dispatched IM message names in its first line, and the body below it. */
+export function imChatHeader(content: unknown): { key: string; type: string; body: string } | undefined {
+  if (typeof content !== 'string') return undefined
+  const m = HEADER_RE.exec(content)
+  if (!m) return undefined
+  return { key: unescapeAttr(m[1]!), type: unescapeAttr(m[2]!), body: content.slice(m[0].length).trim() }
 }
 
 const text = (value: unknown): unknown[] => [{ type: 'text', text: JSON.stringify(value) }]
@@ -71,8 +86,6 @@ const OK_SCHEMA = {
   required: ['ok', 'text'],
 } as const
 
-const EVERY_MAX = 24 * 60
-
 /** Argument errors are reported to the model, never thrown. */
 class ArgError extends Error {}
 
@@ -88,15 +101,20 @@ function parseCheck(raw: unknown, dir: string): Check {
   if (c.kind === 'script') {
     if (typeof c.path !== 'string' || c.path.trim() === '') throw new ArgError('check.path is required for kind script')
     if (c.args !== undefined && !(Array.isArray(c.args) && c.args.every((a) => typeof a === 'string'))) throw new ArgError('check.args must be an array of strings')
+    const args = (c.args ?? []) as string[]
+    if (args.length > ARGS_MAX) throw new ArgError(`check.args takes at most ${ARGS_MAX} arguments`)
+    if (args.some((a) => a.length > ARG_LEN_MAX)) throw new ArgError(`each check.args entry is at most ${ARG_LEN_MAX} characters`)
     let path: string
-    // Must exist now and stay inside the checks directory once symlinks are followed.
+    // Must exist now, be a regular executable file, and stay inside the checks directory once symlinks are followed.
     try {
       path = resolveCheckPath(c.path.trim(), dir)
       assertInsideChecks(path, dir)
+      const st = statSync(path)
+      if (!st.isFile() || (st.mode & 0o111) === 0) throw new Error('not an executable regular file')
     } catch (e) {
-      throw new ArgError(`check.path must be an existing file inside the checks directory (${String((e as Error)?.message ?? e).slice(0, 120)})`)
+      throw new ArgError(`check.path must be an existing executable file inside the checks directory (${String((e as Error)?.message ?? e).slice(0, 120)})`)
     }
-    return { kind: 'script', path: c.path.trim(), ...(c.args === undefined ? {} : { args: c.args as string[] }) }
+    return { kind: 'script', path: c.path.trim(), ...(c.args === undefined ? {} : { args }) }
   }
   throw new ArgError('check.kind must be script or model')
 }
@@ -141,7 +159,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       properties: {
         watch: str('What is being watched, in the user\'s words'),
         check: CHECK_SCHEMA,
-        everyMinutes: { type: 'integer', description: 'Minutes between checks (1 to 1440)' },
+        everyMinutes: { type: 'integer', description: `Minutes between checks: script checks ${EVERY_MIN.script} to ${EVERY_MAX}, model checks ${EVERY_MIN.model} to ${EVERY_MAX} (every model check spends a model call)` },
         end: END_SCHEMA,
       },
       required: ['watch', 'check', 'everyMinutes'],
@@ -150,13 +168,16 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
     async execute(args: any, exec: ToolRunLike) {
       try {
         if (typeof args?.watch !== 'string' || args.watch.trim() === '') throw new ArgError('watch is required')
-        if (!isInt(args.everyMinutes) || args.everyMinutes < 1 || args.everyMinutes > EVERY_MAX) throw new ArgError(`everyMinutes must be an integer from 1 to ${EVERY_MAX}`)
         const now = deps.now()
         const check = parseCheck(args.check, deps.checksDir)
         const end = parseEnd(args.end, now)
+        const min = EVERY_MIN[check.kind]
+        if (!isInt(args.everyMinutes) || args.everyMinutes < min || args.everyMinutes > EVERY_MAX) throw new ArgError(`everyMinutes must be an integer from ${min} to ${EVERY_MAX} for a ${check.kind} check`)
+        if (deps.jobs.jobs.filter((j) => j.status === 'active').length >= ACTIVE_MAX) throw new ArgError(`${ACTIVE_MAX} follow jobs are already active; close some with 「做了 n」 or follow_cancel first`)
         if (!deps.schedule) throw new ArgError('the host has no schedule service; follow jobs need dsh-schedule')
-        const origin = deps.origin()
-        if (!origin) throw new ArgError('the owner has not written to the chat yet; a job needs the message that asked for it')
+        const caller = await deps.caller(exec)
+        if (!caller.ok) throw new ArgError(caller.reason)
+        const origin = caller.origin
         const job = allocateJob(deps.jobs, {
           status: 'active', origin, watch: args.watch.trim(), check, everyMinutes: args.everyMinutes, end,
           nextCheckAt: now + args.everyMinutes * 60_000,

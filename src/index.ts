@@ -2,7 +2,7 @@ import { chmodSync, closeSync, mkdirSync, openSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { resolveConfig, type RawConfig } from './config.ts'
-import { registerFollowTools, startCheckTimer } from './follow.ts'
+import { imChatHeader, registerFollowTools, startCheckTimer } from './follow.ts'
 import { isQuietText } from './gate.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
 import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
@@ -143,7 +143,10 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   const jobsPath = jobsFile()
   let jobs: JobsFile
   try {
-    jobs = loadJobs(jobsPath)
+  jobs = loadJobs(jobsPath, {
+    checksDir: checksDir(),
+    onDrop: (job, reason) => emit({ ts: now(), event: 'follow-drop', job: Number((job as { n?: unknown })?.n), reason, level: 'error' }),
+  })
   } catch (e) {
     emit({ ts: now(), event: 'error', reason: redact(String((e as Error)?.message ?? e)).slice(0, 120), level: 'error' })
     return
@@ -169,7 +172,26 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     registerFollowTools(ctx as any, {
       jobs, preset: config.preset, checksDir: checks, now, schedule: ctx.get('schedule'),
       jobAdded: () => pokeTimer?.(),
-      origin: () => (state.boundTo === key && state.inbound ? { chat: key, messageKey: state.inbound.key, at: state.inbound.at, text: inboundText } : undefined),
+      caller: async (exec) => {
+        const refuse = (reason: string) => ({ ok: false as const, reason: `跟进任务只能由 owner 在 IM 里发起：${reason}` })
+        const session = exec.agent?.session
+        if (typeof session?.readEvents !== 'function') return refuse('这个会话没有可读的消息记录')
+        let events: readonly any[]
+        try {
+          events = await session.readEvents()
+        } catch (e) {
+          return refuse(`读不到会话消息：${redact(String((e as Error)?.message ?? e)).slice(0, 120)}`)
+        }
+        const last = [...events].reverse().find((e) => e?.type === 'user/message')
+        const data = last?.data
+        if (!last) return refuse('这个会话还没有用户消息')
+        if (data?.source?.kind !== 'im') return refuse(`这轮输入不是 IM 消息（来源 ${JSON.stringify(data?.source ?? null).slice(0, 60)}）`)
+        const header = imChatHeader(data.content)
+        if (header?.key !== key) return refuse(`消息来自聊天 ${header?.key ?? '未知'}，不是 owner 私聊 ${key}`)
+        // Only the owner's messages are recorded from that chat; a body that is not the latest of them cannot be proven to be the owner's.
+        if (state.boundTo !== key || !state.inbound || inboundText !== header.body) return refuse('对不上 owner 最近发的那条消息，无法确认发送者')
+        return { ok: true as const, origin: { chat: key, messageKey: state.inbound.key, at: state.inbound.at, text: inboundText } }
+      },
       save: saveJobsNow, emit,
     })
   } else {

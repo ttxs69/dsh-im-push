@@ -19,7 +19,7 @@ function home(t: { after(f: () => void): void }) {
 }
 
 const job = (extra: Partial<Job> = {}): Job => ({
-  n: 1, status: 'active', origin: { chat: 'c', messageKey: 'm', at: 0, text: '盯着' }, watch: 'X', everyMinutes: 5,
+  n: 1, status: 'active', origin: { chat: 'c', messageKey: 'm', at: 0, text: '盯着' }, watch: 'X', everyMinutes: 30,
   check: { kind: 'model', question: '?' }, end: { kind: 'result' }, ...extra,
 })
 
@@ -48,6 +48,29 @@ test('an unreadable or malformed jobs file is an error, not an empty list', (t) 
   assert.throws(() => loadJobs(h.file), 'a job number at or past nextN would collide')
   chmodSync(h.file, 0o000)
   assert.throws(() => loadJobs(h.file), 'unreadable')
+})
+
+test('job rows that break the field rules are dropped one by one and reported', (t) => {
+  const h = home(t)
+  const bad: [Partial<Job>, string][] = [
+    [{ everyMinutes: 29 }, 'bad everyMinutes'],
+    [{ check: { kind: 'script', path: '../../escape.sh' } }, 'path outside'],
+    [{ check: { kind: 'script', path: 'check.sh', args: ['x'.repeat(201)] } }, 'args out of bounds'],
+    [{ check: { kind: 'script', path: 'check.sh', args: Array(17).fill('x') } }, 'args out of bounds'],
+    [{ status: 'paused' as any }, 'bad status'],
+    [{ origin: { chat: 'c' } as any }, 'bad origin'],
+    [{ end: { kind: 'count', max: 0, done: 0 } }, 'bad end'],
+    [{ end: { kind: 'until', at: 'soon' } as any }, 'bad end'],
+    [{ failures: -1 }, 'bad failures'],
+  ]
+  const rows = bad.map(([over], i) => job({ n: i + 1, ...over }))
+  rows.push(job({ n: bad.length + 1, status: 'reported', check: { kind: 'script', path: 'check.sh' } }))
+  writeFileSync(h.file, JSON.stringify({ version: 1, nextN: rows.length + 1, jobs: rows }))
+  const dropped: [number, string][] = []
+  const loaded = loadJobs(h.file, { checksDir: h.checks, onDrop: (j, reason) => dropped.push([(j as Job).n, reason]) })
+  assert.deepEqual(loaded.jobs.map((j) => j.n), [rows.length])
+  assert.equal(dropped.length, bad.length)
+  for (const [i, [, why]] of bad.entries()) assert.ok(dropped[i]![1].startsWith(why), JSON.stringify(dropped[i]) + ' expected ' + why)
 })
 
 test('the check path must stay inside the checks directory, also once symlinks are followed', (t) => {

@@ -1,5 +1,7 @@
 # PROGRESS
 
+- 2026-12-20：审查修订第 3 组（调用者）。follow_create 只认 owner IM 分派会话；active 上限 20；everyMinutes 按类型设下限；脚本可执行性与 args 边界；loadJobs 逐行校验并记 follow-drop。为什么：k3 指出任意 Web 会话或子代理都能借 owner 的 IM 消息建任务并推到 owner。
+
 - 2026-12-20：审查修订第 2 组（预算与退避）。tick 开头看预算/熔断；脚本连续失败指数退避；唤醒失败也退避；until 到期在无变化和 reported 下关闭；不叠加唤醒；disposed 后不再 schedule.create；预算扫描不再每天一次。为什么：这些是 k2 里会让任务卡死或反复烧模型的三条路径。
 
 - 2026-12-20：审查修订第 1 组（状态）。Job 只在推送成功时 reported；只有唤醒轮才算 Job 轮次；任务结束推「已停止盯」。为什么：三份审查都指出 skip 后任务卡死和 holder 轮误推，这两条在隔离宿主里就发生过（「#1 。」）。

@@ -56,8 +56,58 @@ const empty = (): JobsFile => ({ version: 1, nextN: 1, jobs: [] })
 
 export class JobsFileError extends Error {}
 
-/** A missing file is an empty list; an unreadable one is an error (jobs would otherwise be silently dropped). */
-export function loadJobs(file: string): JobsFile {
+export const EVERY_MAX = 24 * 60
+/** Lower bound of everyMinutes per check kind (a model check spends a model call every time). */
+export const EVERY_MIN: Record<Check['kind'], number> = { script: 5, model: 30 }
+export const ARGS_MAX = 16
+export const ARG_LEN_MAX = 200
+
+/**
+ * Why a stored job row is not usable, or undefined. The same field rules follow_create applies, minus what needs the
+ * filesystem (the script's existence and exec bit are checked again on every run).
+ */
+export function validateJob(raw: unknown, checksDir?: string): string | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'not an object'
+  const j = raw as Record<string, unknown>
+  if (!Number.isInteger(j.n) || (j.n as number) < 1) return 'bad n'
+  if (j.status !== 'active' && j.status !== 'reported' && j.status !== 'closed') return 'bad status'
+  const o = j.origin as Record<string, unknown> | undefined
+  if (!o || typeof o !== 'object' || typeof o.chat !== 'string' || typeof o.messageKey !== 'string' || typeof o.text !== 'string' || typeof o.at !== 'number') return 'bad origin'
+  if (typeof j.watch !== 'string' || j.watch.trim() === '') return 'bad watch'
+  const c = j.check as Record<string, unknown> | undefined
+  if (!c || typeof c !== 'object') return 'bad check'
+  if (c.kind === 'model') {
+    if (typeof c.question !== 'string' || c.question.trim() === '') return 'bad question'
+  } else if (c.kind === 'script') {
+    if (typeof c.path !== 'string' || c.path.trim() === '') return 'bad path'
+    if (checksDir) {
+      try {
+        resolveCheckPath(c.path, checksDir)
+      } catch {
+        return 'path outside the checks directory'
+      }
+    }
+    const args = c.args ?? []
+    if (!Array.isArray(args) || args.some((a) => typeof a !== 'string')) return 'bad args'
+    if (args.length > ARGS_MAX || args.some((a) => (a as string).length > ARG_LEN_MAX)) return 'args out of bounds'
+  } else return 'bad check kind'
+  if (typeof j.everyMinutes !== 'number' || !Number.isInteger(j.everyMinutes) || j.everyMinutes < EVERY_MIN[c.kind as Check['kind']] || j.everyMinutes > EVERY_MAX) return 'bad everyMinutes'
+  const e = j.end as Record<string, unknown> | undefined
+  if (!e) return 'bad end'
+  if (e.kind === 'count') {
+    if (!Number.isInteger(e.max) || (e.max as number) < 1 || !Number.isInteger(e.done) || (e.done as number) < 0 || (e.done as number) > (e.max as number)) return 'bad end count'
+  } else if (e.kind === 'until') {
+    if (typeof e.at !== 'number' || !Number.isFinite(e.at)) return 'bad end at'
+  } else if (e.kind !== 'result') return 'bad end kind'
+  if (j.failures !== undefined && (!Number.isInteger(j.failures) || (j.failures as number) < 0)) return 'bad failures'
+  return undefined
+}
+
+/**
+ * A missing file is an empty list; an unreadable one is an error (jobs would otherwise be silently dropped).
+ * Rows that break the field rules are dropped one by one; `onDrop` hears about each.
+ */
+export function loadJobs(file: string, opts: { checksDir?: string; onDrop?: (job: unknown, reason: string) => void } = {}): JobsFile {
   let raw: string
   try {
     raw = readFileSync(file, 'utf8')
@@ -70,6 +120,12 @@ export function loadJobs(file: string): JobsFile {
     if (parsed?.version !== 1 || !Number.isInteger(parsed.nextN) || !Array.isArray(parsed.jobs)) throw new Error('bad shape')
     // A job whose number is at or past nextN would collide with a future one.
     if (parsed.jobs.some((j) => !Number.isInteger(j?.n) || j.n >= parsed.nextN)) throw new Error('bad number')
+    parsed.jobs = parsed.jobs.filter((j) => {
+      const reason = validateJob(j, opts.checksDir)
+      if (reason === undefined) return true
+      opts.onDrop?.(j, reason)
+      return false
+    })
     return parsed
   } catch {
     throw new JobsFileError(`im-push: jobs file "${file}" is unreadable`)

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -45,9 +45,18 @@ function host(t: { after(f: () => void): void }, extra: Record<string, unknown> 
   }
   const seam = apply(ctx, ctx.config)!
   const emit = (e: string, ...a: any[]) => handlers.get(e)?.(...a)
-  const owner = (text: string) => emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random(), text })
+  // The dispatch session's log as the caller check reads it: one user/message per stored owner message.
+  const messages: any[] = []
+  const userMessage = (content: string, source: unknown = { kind: 'im', form: 'relay' }) => ({ type: 'user/message', time: Date.now(), data: { id: 'u' + messages.length, role: 'user', content, source } })
+  const owner = (text: string) => {
+    const key = 'm-' + Math.random()
+    messages.push(userMessage(`<im-chat key="stub:1|user:owner" source="qq" type="private" />\n${text}`))
+    emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key, text })
+    return key
+  }
   const jobs = () => JSON.parse(readFileSync(jobsFile(), 'utf8'))
-  const call = (name: string, args: any, exec: any = { agent: { session: { id: 'dispatch', header: { cwd: '/tmp/wd' } } } }) => tools.get(name)!.execute(args, exec)
+  const sessionOf = (events: readonly any[]) => ({ id: 'dispatch', header: { cwd: '/tmp/wd' }, readEvents: async () => [...events] })
+  const call = (name: string, args: any, exec: any = { agent: { session: sessionOf(messages) } }) => tools.get(name)!.execute(args, exec)
   // A turn on a session whose header carries no preset: only the job table can make it tracked.
   const turn = (id: string, text: string) => {
     const s = { id, header: {} }
@@ -55,13 +64,13 @@ function host(t: { after(f: () => void): void }, extra: Record<string, unknown> 
     emit('session/event', s, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] }, usage: { inputTokens: 100 } } })
     emit('session/event', s, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
   }
-  return { home, tools, creates, jobs, owner, call, emit, sent, turn, failCreate: () => (createFails = true), wake: (n: number) => seam.wake(n), log: () => readFileSync(join(home, 'logs', 'im-push.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) }
+  return { home, tools, creates, jobs, owner, call, emit, sent, turn, messages, userMessage, sessionOf, failCreate: () => (createFails = true), wake: (n: number) => seam.wake(n), log: () => readFileSync(join(home, 'logs', 'im-push.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) }
 }
 
 test('follow_create allocates number 1, reserves a preset session through schedule.create and records it', async (t) => {
   const h = host(t)
   h.owner('盯着构建，有结果告诉我')
-  const out = await h.call('follow_create', { watch: '构建有没有失败', check: { kind: 'model', question: '构建失败了吗' }, everyMinutes: 5 })
+  const out = await h.call('follow_create', { watch: '构建有没有失败', check: { kind: 'model', question: '构建失败了吗' }, everyMinutes: 30 })
   assert.equal(out.ok, true)
   assert.equal(out.n, 1)
   assert.equal(h.creates.length, 1)
@@ -90,10 +99,10 @@ test('a check script outside the checks directory, or a missing one, fails the c
     { kind: 'model' },
     { kind: 'bogus' },
   ]
-  for (const check of bad) assert.equal((await h.call('follow_create', { watch: 'w', check, everyMinutes: 5 })).ok, false, JSON.stringify(check))
+  for (const check of bad) assert.equal((await h.call('follow_create', { watch: 'w', check, everyMinutes: 30 })).ok, false, JSON.stringify(check))
   assert.equal((await h.call('follow_create', { watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 0 })).ok, false)
-  assert.equal((await h.call('follow_create', { watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 5, end: { kind: 'until', at: '2000-01-01T00:00:00Z' } })).ok, false)
-  assert.equal((await h.call('follow_create', { watch: ' ', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })).ok, false)
+  assert.equal((await h.call('follow_create', { watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 30, end: { kind: 'until', at: '2000-01-01T00:00:00Z' } })).ok, false)
+  assert.equal((await h.call('follow_create', { watch: ' ', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })).ok, false)
   assert.equal(existsSync(jobsFile()), false, 'nothing was ever stored')
   assert.equal(h.creates.length, 0)
 })
@@ -102,7 +111,7 @@ test('when schedule.create fails the job row is rolled back and the number is re
   const h = host(t)
   h.owner('w')
   h.failCreate()
-  const out = await h.call('follow_create', { watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  const out = await h.call('follow_create', { watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })
   assert.equal(out.ok, false)
   assert.ok(out.text.includes('boom'))
   assert.deepEqual(h.jobs(), { version: 1, nextN: 1, jobs: [] })
@@ -110,16 +119,62 @@ test('when schedule.create fails the job row is rolled back and the number is re
 
 test('no job without the owner message that asked for it', async (t) => {
   const h = host(t)
-  const out = await h.call('follow_create', { watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  const out = await h.call('follow_create', { watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })
   assert.equal(out.ok, false)
   assert.ok(out.text.includes('owner'))
+})
+
+test('follow_create refuses callers that are not the owner\'s IM dispatch session', async (t) => {
+  const h = host(t)
+  h.owner('盯着构建')
+  const cases: [string, any[]][] = [
+    ['web session', [h.userMessage('盯着构建', { kind: 'user' })]],
+    ['other chat', [h.userMessage('<im-chat key="stub:1|group:1" source="qq" type="group" />\n盯着构建')]],
+    ['no header', [h.userMessage('盯着构建')]],
+    ['not the latest owner message', [h.userMessage('<im-chat key="stub:1|user:owner" source="qq" type="private" />\n别的')]],
+    ['no user message', []],
+  ]
+  for (const [label, events] of cases) {
+    const out = await h.call('follow_create', { watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 30 }, { agent: { session: h.sessionOf(events) } })
+    assert.equal(out.ok, false, label)
+    assert.ok(out.text.includes('owner'), label + ': ' + out.text)
+  }
+  const noLog = await h.call('follow_create', { watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 30 }, { agent: { session: { id: 'web', header: {} } } })
+  assert.equal(noLog.ok, false)
+  assert.equal(h.creates.length, 0)
+  assert.equal(existsSync(jobsFile()), false)
+})
+
+test('at most 20 active follow jobs; everyMinutes has a lower bound per check kind; script args are bounded', async (t) => {
+  const h = host(t)
+  h.owner('w')
+  for (let i = 0; i < 20; i++) assert.equal((await h.call('follow_create', { watch: 'w' + i, check: { kind: 'model', question: 'q' }, everyMinutes: 30 })).ok, true)
+  const over = await h.call('follow_create', { watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })
+  assert.equal(over.ok, false)
+  assert.ok(over.text.includes('20'))
+  assert.equal(h.jobs().jobs.length, 20)
+  assert.equal((await h.call('follow_cancel', { n: 1 })).ok, true)
+  assert.equal((await h.call('follow_create', { watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })).ok, true, 'a closed slot frees capacity')
+  assert.equal((await h.call('follow_cancel', { n: 2 })).ok, true, 'room for the script checks below')
+  assert.equal((await h.call('follow_create', { watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })).ok, false, 'model checks need at least 30 minutes')
+  const script = join(h.home, 'im-push', 'checks', 'check.sh')
+  writeFileSync(script, '#!/bin/sh\necho a\n')
+  chmodSync(script, 0o755)
+  assert.equal((await h.call('follow_create', { watch: 'w', check: { kind: 'script', path: 'check.sh' }, everyMinutes: 5 })).ok, true)
+  assert.equal((await h.call('follow_create', { watch: 'w', check: { kind: 'script', path: 'check.sh' }, everyMinutes: 4 })).ok, false)
+  assert.equal((await h.call('follow_create', { watch: 'w', check: { kind: 'script', path: 'check.sh', args: Array(17).fill('a') }, everyMinutes: 5 })).ok, false)
+  assert.equal((await h.call('follow_create', { watch: 'w', check: { kind: 'script', path: 'check.sh', args: ['x'.repeat(201)] }, everyMinutes: 5 })).ok, false)
+  chmodSync(script, 0o644)
+  const noExec = await h.call('follow_create', { watch: 'w', check: { kind: 'script', path: 'check.sh' }, everyMinutes: 5 })
+  assert.equal(noExec.ok, false)
+  assert.ok(noExec.text.includes('executable'))
 })
 
 test('follow_list describes live jobs; follow_cancel closes by number and is idempotent', async (t) => {
   const h = host(t)
   h.owner('w')
-  await h.call('follow_create', { watch: 'a', check: { kind: 'model', question: 'q' }, everyMinutes: 5, end: { kind: 'count', max: 3 } })
-  await h.call('follow_create', { watch: 'b', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  await h.call('follow_create', { watch: 'a', check: { kind: 'model', question: 'q' }, everyMinutes: 30, end: { kind: 'count', max: 3 } })
+  await h.call('follow_create', { watch: 'b', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })
   const list = await h.call('follow_list', {})
   assert.ok(list.text.includes('#1 active a（最多 3 次，已报 0）'))
   assert.ok(list.text.includes('#2 active b（有结果即止）'))
@@ -367,7 +422,7 @@ test('a job created after the timer started is checked at its own nextCheckAt, n
 test('a job turn ends with "#n " in front of the text, marks the job reported and stores the result', async (t) => {
   const h = host(t)
   h.owner('盯着构建')
-  await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: '构建失败了吗' }, everyMinutes: 5 })
+  await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: '构建失败了吗' }, everyMinutes: 30 })
   await new Promise((r) => setTimeout(r, 10))
   h.turn('session-1', '。')
   assert.equal(h.sent.length, 0, 'the holder turn stays silent (full-width stop)')
@@ -390,8 +445,8 @@ test('a job turn ends with "#n " in front of the text, marks the job reported an
 test('a skipped push leaves the job active with its next check intact; a later wake can still report', async (t) => {
   const h = host(t, { dailyLimit: 1, cooldownMinutes: 0 })
   h.owner('盯着构建')
-  await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
-  await h.call('follow_create', { watch: '测试', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })
+  await h.call('follow_create', { watch: '测试', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })
   h.wake(1)
   h.turn('session-1', '构建失败了')
   await new Promise((r) => setTimeout(r, 20))
@@ -411,7 +466,7 @@ test('a skipped push leaves the job active with its next check intact; a later w
 test('a turn that is not the wake-up turn is dropped, also after the job closed', async (t) => {
   const h = host(t)
   h.owner('盯着构建')
-  await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })
   h.turn('session-1', '好的')
   await new Promise((r) => setTimeout(r, 10))
   assert.equal(h.sent.length, 0, 'a holder turn answering something else is not pushed')
@@ -437,7 +492,7 @@ test('a turn on a session nobody tracks is not pushed', async (t) => {
 test('a silent wake-up turn on a job whose until has passed closes it and pushes "#n 已停止盯"', async (t) => {
   const h = host(t)
   h.owner('盯着构建')
-  const out = await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 5, end: { kind: 'until', at: new Date(Date.now() + 80).toISOString() } })
+  const out = await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 30, end: { kind: 'until', at: new Date(Date.now() + 80).toISOString() } })
   assert.equal(out.ok, true, out.text)
   await new Promise((r) => setTimeout(r, 150))
   h.wake(1)
@@ -453,7 +508,7 @@ test('a silent wake-up turn on a job whose until has passed closes it and pushes
 test('"做了 1" closes the reported job, records the feedback and confirms with a quote', async (t) => {
   const h = host(t)
   h.owner('盯着构建')
-  await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'fb-too-early', text: '做了 1' })
   assert.equal(h.sent.length, 0, 'not reported yet: nothing to confirm')
   h.wake(1)
@@ -472,8 +527,8 @@ test('"做了 1" closes the reported job, records the feedback and confirms with
 test('"没用 1" records useless; an unknown number or no message key sends nothing', async (t) => {
   const h = host(t)
   h.owner('盯着')
-  await h.call('follow_create', { watch: 'a', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
-  await h.call('follow_create', { watch: 'b', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  await h.call('follow_create', { watch: 'a', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })
+  await h.call('follow_create', { watch: 'b', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })
   h.wake(2)
   h.turn('session-2', '结果')
   await new Promise((r) => setTimeout(r, 30))
