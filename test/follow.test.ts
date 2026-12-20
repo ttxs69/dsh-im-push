@@ -368,7 +368,7 @@ test('the tool descriptions state the text limit, the cut, and the three script 
   const h = host(t)
   assert.match(h.tools.get('follow_report')!.parameters.properties.text.description, /先说事实，≤200 字；超了会被截断/)
   const create = String(h.tools.get('follow_create')!.description)
-  for (const part of ['local and remote', 'two state values', '/tmp or $TMPDIR', 'named after the job', 'never under ~/.dsh', 'must not print secrets']) assert.ok(create.includes(part), part)
+  for (const part of ['local and remote', 'compared and written back separately', '/tmp or $TMPDIR', 'named after the job', 'never under ~/.dsh', 'must not print secrets']) assert.ok(create.includes(part), part)
 })
 
 test('an accepted report is scrubbed, prefixed with #n, suffixed with the rule, counted, and commits the result', async (t) => {
