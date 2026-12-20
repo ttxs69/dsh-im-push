@@ -31,3 +31,8 @@
 | 隔离验证四步（建任务、脚本变化唤醒、推送「#1 」、做了 1 关闭） | 已验证 2026-12-20 | spike/follow.patch.yml + spike/follow-stub.ts | 插件日志 /tmp/im-push-follow/logs/im-push.jsonl 与 stub-sent.jsonl（目录已删，证据摘录见 EVENTS） |
 | 检查脚本必须是 $DSH_HOME/im-push/checks/ 内的普通可执行文件（realpath，拒绝 ..、越界绝对路径、符号链接逃逸、无执行位） | 可用 | src/jobs.ts resolveCheckPath/assertInsideChecks，src/follow.ts parseCheck | test/jobs.test.ts，test/follow.test.ts |
 | 先脚本后模型：脚本无 shell 运行、30 秒超时、只继承 PATH/HOME/LANG，sha-256 前 16 位做 baseline，相同不算变化，失败算变化 | 可用 | src/jobs.ts checkJob/runScript/scriptEnv | test/jobs.test.ts |
+| 模型写检查：follow_create 一次交上 watch、goal、check（脚本源码或问题）、everyMinutes、notify.rules（≤5 条）、end | 可用 0.2.0 | src/follow.ts follow_create、src/jobs.ts upgradeJob | test/follow.test.ts、test/jobs.test.ts |
+| 默认不推：follow_report 必须引用规则原文，推送带「#n … → 命中：<规则>」，每任务普通 2 条/天 | 可用 | src/follow.ts follow_report、src/index.ts pushReport | test/follow.test.ts |
+| 建任务即首报：立刻跑一次检查，一秒后唤醒任务会话出首报，冷却豁免 | 可用 | src/follow.ts runFirstCheck、firstReportPrompt | test/follow.test.ts，隔离 e2e（EVENTS 17:47） |
+| 生成脚本的沙箱：解释器白名单、realpath+sha256、杀进程组、git 传输与 ssh 钉死、输出脱敏 | 可用 | src/script.ts、src/scrub.ts | test/script.test.ts、test/scrub.test.ts |
+| 隔离验证六步（建任务、首报、两次无变化、变化唤醒并推送、别盯了） | 已验证 2026-12-20 | spike/x2-e2e-stub.ts | 笔记 research/personal-agent/notes/x2-e2e.md |

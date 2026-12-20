@@ -1,6 +1,9 @@
 # EVENTS
 
 ## 2026-12-20
+- 17:47–17:53 隔离宿主跑通 v2 闭环（DSH_HOME=/tmp/im-push-v2-home，端口 3139，stub 驱动）：建任务 3.9 秒内收到首报；两次到点检查输出不变，零轮零推送；脚本输出出现 BUILD FAILED 后唤醒一轮，模型 follow_report 引用规则，推送「#1 … → 命中：<规则原文>」；「别盯了 1」关闭、删 checks/job-1.run、回执、消息被拦截没进会话。未覆盖：model 型检查、「做了 n」分支、命中规则但没推送的句号场景。
+- v2 实现审查抓到的三类问题（已修）：(1) 唤醒失败没有超时，重载后任务可静默卡十小时；(2) git 配置注入——仓库本地 core.sshCommand/gitProxy/credential.helper 会在只读检查里执行命令，先钉 GIT_CONFIG_* 不够，改为 GIT_ALLOW_PROTOCOL=file:http:https:ssh 加 GIT_SSH_COMMAND；(3) 脚本超时只杀直接子进程，带 & 的脚本留下孤儿并被当成成功，改为杀进程组并报 timeout。
+- 回读原来让模型转述工具返回，手机上收到的是模型的复述，紧接着又一秒后一条首报。改成插件直发一条确认（任务号、盯什么、怎么改、怎么停），工具只回「已告知用户，不要再复述」。
 - 15:10:46 用户在 QQ 回「做了 2」：im/stored 关闭任务 2，回执 15 字 confirmed（feedback:2:<ts>），1.3 秒后 im/message 瀑布记 intercepted，消息没有进分派会话。至此整条链路在生产走通：手机一句话建任务 → 定时跑脚本、变了才叫模型 → 推「#n」→「做了 n」关闭。
 - 0.1.10：审查 n1-review 发现 blocked 时早触发计时器以 0ms 自旋（blocked 的 tick 不推进 nextCheckAt，armEarly 再按「已过期」重挂），实测每秒 848 次；0.1.7 起就有，加了 limit 后每天额度用完都会出现。改为 blocked 时每秒轮询，poke 立即 tick。补 index 层接线测试（额度用完 → 不跑脚本、一行 skipped:limit）。
 - 0.1.9：每日推送额度用完后仍会唤醒任务会话，模型跑完一轮才在推送时被 daily-limit 拦下（14:37，turn 2 白花 734 token）。改 tick 的 blocked 判定加 limit：额度用完时不检查也不唤醒，记一行 skipped:limit；额度恢复后的第一次检查仍能检出这期间的变化。当天 6 条额度是被测试和探针用掉的，生产配置先把 dailyLimit 提到 12。
