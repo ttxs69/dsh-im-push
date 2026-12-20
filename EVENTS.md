@@ -1,6 +1,7 @@
 # EVENTS
 
 ## 2026-12-21
+- e2e 成本 bug：不命中的变化唤醒后模型回一段非句号文本、不调 follow_report，wakeTurn 记 no-tool-call 失败并恢复旧基线，于是每 5 分钟再唤醒一次（每 5 分钟一轮模型）。根因是把「没调工具」当失败，而任务预设的 allowlist 里只有 follow_report，模型没别的可调——沉默就是它的结论。改法：有文本且未被拒 = silent 成功；失败只剩 tool-rejected 与空轮 no-output。顺带核实 deliver：failed 只在非 refused/dropped/uncertain/partial 时重试一次（op 加 :r1），测试用新增 seam skipWaits 跳过 60s。
 - task-preset 只有 8 段生效（v3-e2e 隔离宿主实测）：dsh-cua（dsh-cua/lib/index.js:3273 起）和 dsh-file-reference-local（lib/index.js:338-366）在 agent/created 里用 agent.ctx.inject(['systemPrompt']) 把 computer-use:dsh-cua（16,679 字）和 context:file-reference（407 字）注册到 agent scope，预设 scope 的空段被更近的 scope 盖住。dsh-system-prompt 的规则是「nearest scope wins, then latest registration」。改法：task-preset 监听 agent/created，setImmediate 后在 agent.ctx 上注册同样的空段（我们的预设子插件挂得晚，同 scope 后注册者胜；晚一拍是为了不依赖 serial 监听里的先后）。没选「比较 inspectCompositions 的预设 id」：agent/created 沿 scope 链向上冒泡，只有本预设的 agent 会送到这个插件。
 - taskPreset 不存在时的死循环：dsh-schedule 的 new_once 不校验预设，运行时 agent-preset-registry retain 抛 agent-preset/not-found 只记 warn，job.sessionId 已存下；之后每次唤醒都走 session 目标并报 target Session does not exist，wakeFailed 无限退避。改法：加载时 ctx.get('agentPresets').resolve（服务存在才问），not-found 记 task-preset-missing 改用 preset；create 返回 not-found 时回退一次；会话 turnsRan 为 0 且唤醒送不到时清掉 sessionId/scheduleId。turnsRan 由 wakeTurn 记，否则分不清「死预留」和「跑过的会话」。
 - 预算耗尽通知要 poke 计时器：blocked 状态下计时器按 BLOCKED_POLL_MS（1s）轮询，但进入 blocked 前它可能已按下一个 nextCheckAt（一小时后）睡下，handle 里的 budget:over 不叫醒它。加 pokeTimer?.()；日推送额度用完那一条同理。这条通知是真实推送，计入 day.count，只是免过 gate。

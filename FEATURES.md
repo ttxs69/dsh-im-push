@@ -44,3 +44,4 @@
 | 反馈正则：「别盯3了」「不盯3」「不要盯3了」「停3」都关闭；停一下/别停/不停/先停不匹配 | 可用 | src/jobs.ts FEEDBACK_RE | test/jobs.test.ts、test/index.test.ts |
 | follow_report 未送达也结束本轮；not-job-session 不置 reportCalled；首轮失败原因中文（ENOENT→找不到脚本或解释器） | 可用 | src/follow.ts report / failureText | test/follow.test.ts |
 | 回读文案：末句「有动静会以「#n」开头发你。回「停」结束。」，写明间隔（每 N 分钟 / 小时），300 字截断时末尾加「…」 | 可用 | src/follow.ts readbackText / head / everyText | test/follow.test.ts、test/index.test.ts |
+| 唤醒轮次结算：任务预设只看得到 follow_report，所以既没被拒、又有文本的轮次 = 模型选择沉默，消费唤醒（pendingWake 删除、基线不动、failures 不加），记 follow-wake outcome silent 带 text 前 60 字；只有 follow_report 被拒（tool-rejected:<code>）和空轮（无文本无调用，no-output）算失败并退避。follow_report 发送失败时 deliver 同一 op 只重试一次（:r1，隔 60s），送达最多一次 | 可用 | src/index.ts wakeTurn，src/deliver.ts deliver | test/index.test.ts（非句号文本的沉默轮消费唤醒且不重复唤醒、空轮仍失败退避、follow_report on a failed send retries once…），test/deliver.test.ts |
