@@ -308,13 +308,22 @@ const redactShort = (s: string): string => s.replace(/[A-Za-z0-9_-]{24,}/g, '<id
 /** Past this, follow_report.text is refused outright instead of cut: a model this far off is not writing a report. */
 export const REPORT_TEXT_HARD_MAX = REPORT_TEXT_MAX * 3
 const lastMark = (s: string, re: RegExp): number => [...s.matchAll(re)].at(-1)?.index ?? -1
+const SENTENCE_END = /[。！？!?；;\n]/g
+const PAUSE_MARK = /[，,、]/g
+/** Fewer kept chars than this and the cut has thrown the fact away. */
+const CLIP_MIN_KEEP = 100
 /** Cut an over-long report text at its last sentence end inside the limit, else at its last pause mark, else anywhere. The ellipsis counts toward the limit. */
 export function clipReport(text: string, max: number): { text: string; truncated: boolean } {
   if (text.length <= max) return { text, truncated: false }
   const room = text.slice(0, max - 1)
-  const sentence = lastMark(room, /[。！？!?；;\n]/g)
-  const at = sentence >= 0 ? sentence : lastMark(room, /[，,、]/g)
-  return { text: `${at < 0 ? room : room.slice(0, at + 1).trimEnd()}…`, truncated: true }
+  // A mark that would keep fewer than CLIP_MIN_KEEP chars is passed over: a 6-char headline is not a report.
+  const sentence = lastMark(room, SENTENCE_END)
+  const pause = sentence >= CLIP_MIN_KEEP - 1 ? sentence : lastMark(room, PAUSE_MARK)
+  const at = pause >= CLIP_MIN_KEEP - 1 ? pause : -1
+  // Never leave half a surrogate pair at the cut.
+  const keep = at < 0 ? room.length : at + 1
+  const cut = /[\uD800-\uDBFF]/.test(room[keep - 1] ?? '') ? keep - 1 : keep
+  return { text: `${room.slice(0, cut).trimEnd()}…`, truncated: true }
 }
 
 /** Every reason follow_report refuses a call, in the order they are checked. `budget` is the in-turn token check of §4. */
@@ -574,7 +583,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       const text: string = typeof args.text === 'string' ? args.text.trim() : ''
       if (text.length > REPORT_TEXT_HARD_MAX) return reject('text-too-long', `text 超过 ${REPORT_TEXT_HARD_MAX} 字，重写，只说事实，≤${REPORT_TEXT_MAX} 字`)
       const clipped = clipReport(text, REPORT_TEXT_MAX)
-      if (clipped.text === '' || scrubReport(clipped.text).text.trim() === '') return reject('text-empty', 'text 不能为空')
+      if (clipped.text === '') return reject('text-empty', 'text 不能为空')
       const today = dateKey(deps.now(), tzOf(deps))
       if (job.pushes.date !== today) job.pushes = { date: today, count: 0 }
       if (!first && rule >= 1 && job.pushes.count >= JOB_PUSH_PER_DAY) return reject('push-cap', `#${job.n} 今天已推 ${job.pushes.count} 条，上限 ${JOB_PUSH_PER_DAY}`)
@@ -584,7 +593,9 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       job.reportCalled = true
       // One report per wake, whatever the send does: a second call in this turn is refused ('not-woken').
       wake.done = true
-      const { text: clean, hits } = scrubReport(clipped.text)
+      // Scrub first, then cut: a secret cut in half is no longer recognised as one.
+      const { text: scrubbed, hits } = scrubReport(text)
+      const clean = clipped.truncated ? clipReport(scrubbed, REPORT_TEXT_MAX).text : scrubbed
       if (hits.length > 0) deps.emit({ ts: deps.now(), event: 'follow-scrub', job: job.n, reason: hits.join(',') })
       // The rule's own words, not its number: the user reads this on a phone days later and cannot look the number up.
       const hit = !first && rule >= 1 ? job.notify.rules[rule - 1]?.text : undefined
@@ -626,7 +637,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       // The wake itself stays, marked done, until the host's turn-end handler sees the report (it deletes pendingWake and drops the turn text).
       deps.save()
       deps.emit({ ...base, outcome: pushed.kind })
-      return { ok: true, text: (pushed.kind === 'hold' ? '已暂存，静默期结束后合并发出' : '已交给发送') + (clipped.truncated ? '（text 超过 200 字，已按句子截断）' : '') }
+      return { ok: true, text: (pushed.kind === 'hold' ? '已暂存，静默期结束后合并发出' : '已交给发送') + (clipped.truncated ? '（text 超过 200 字，已按句子截断发出；不要重发）' : '') }
     },
   })
 
