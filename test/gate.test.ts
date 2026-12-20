@@ -48,6 +48,7 @@ test('decision order', () => {
   assert.equal(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true, requested: true }).kind, 'send', 'a result the owner asked for is not held by the cooldown')
   st.circuitOpenAt = DAY - 1
   assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true, requested: true }), { kind: 'hold', reason: 'circuit' }, 'the circuit still holds it')
+  delete st.circuitOpenAt
   delete st.day.lastConfirmedAt
   st.day.recent.push({ hash: bodyHash('a'), ts: DAY })
   assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true }), { kind: 'skip', reason: 'duplicate' })
