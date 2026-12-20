@@ -370,7 +370,7 @@ test('a wake that is still pending is not stacked; a disposed plugin schedules n
 
 test('the tick skips checks while blocked and logs one line per change of state', async (t) => {
   const h = timerHost(t)
-  let blocked: 'budget' | 'circuit' | undefined = 'budget'
+  let blocked: 'budget' | 'circuit' | 'limit' | undefined = 'budget'
   h.deps.blocked = () => blocked
   h.deps.schedule = undefined
   const j = h.job({ end: { kind: 'result' } })
@@ -388,6 +388,11 @@ test('the tick skips checks while blocked and logs one line per change of state'
   stop.poke()
   await new Promise((r) => setTimeout(r, 350))
   assert.deepEqual(h.events.filter((e) => e.event === 'follow-check').map((e) => e.reason), ['skipped:budget', 'skipped:circuit'])
+  blocked = 'limit'
+  j.nextCheckAt = h.deps.now()
+  stop.poke()
+  await new Promise((r) => setTimeout(r, 350))
+  assert.deepEqual(h.events.filter((e) => e.event === 'follow-check').map((e) => e.reason), ['skipped:budget', 'skipped:circuit', 'skipped:limit'], 'a spent push limit must not buy a model turn')
   blocked = undefined
   j.nextCheckAt = h.deps.now()
   stop.poke()

@@ -590,7 +590,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     if (checks) {
       const stopTimer = startCheckTimer({
         jobs, checksDir: checks, now, schedule: ctx.get('schedule'), wakePending, save: saveJobsNow, emit, notify: closeNotify,
-        blocked: () => (state.circuitOpenAt !== undefined ? 'circuit' : overBudget(state, config) ? 'budget' : undefined),
+        // Nothing the session says can leave today once the push limit is spent: do not spend a turn finding out.
+    blocked: () => (state.circuitOpenAt !== undefined ? 'circuit' : overBudget(state, config) ? 'budget' : state.day.count >= config.dailyLimit ? 'limit' : undefined),
         disposed: () => disposed,
       })
       pokeTimer = stopTimer.poke

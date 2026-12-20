@@ -288,7 +288,8 @@ export interface TimerDeps {
   /** Tells the owner that a job ended by itself (count used up or until passed); the job is already closed. */
   notify?(job: Job, reason: string): void
   /** Why checks must not run now (budget spent, circuit open), or undefined to run them. */
-  blocked?(): 'budget' | 'circuit' | undefined
+  /** Why no check may run now; 'limit' means today's pushes are spent, so a turn could not reach the owner anyway. */
+  blocked?(): 'budget' | 'circuit' | 'limit' | undefined
   /** True once the plugin was disposed: nothing may be scheduled any more. */
   disposed?(): boolean
 }
