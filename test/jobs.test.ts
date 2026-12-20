@@ -273,14 +273,17 @@ test('a v1 row is upgraded in memory on every load, never rewritten; a disallowe
   assert.deepEqual(again, ['bad notify'])
 })
 
-test('feedback: nine phrasings close or grade a job; a stop without a number is a cancel with no number', () => {
-  for (const w of ['停', '别盯了', '不盯了', '不要盯了']) {
+test('feedback: every phrasing of stop-with-a-number closes or grades a job; a stop without a number is a cancel with no number', () => {
+  for (const w of ['停', '别盯了', '不盯了', '不要盯了', '别盯', '不盯', '不要盯']) {
+    assert.deepEqual(parseFeedback(w + '3了'), { kind: 'cancel', n: 3 }, w + '3了')
+    assert.deepEqual(parseFeedback(w + '3'), { kind: 'cancel', n: 3 }, w + '3')
     assert.deepEqual(parseFeedback(w + ' 3'), { kind: 'cancel', n: 3 }, w)
     assert.deepEqual(parseFeedback(' ' + w + '12 '), { kind: 'cancel', n: 12 }, w)
+    if (['别盯', '不盯', '不要盯'].includes(w)) { assert.equal(parseFeedback(w), undefined, w + ' without a number is not a stop'); continue }
     assert.deepEqual(parseFeedback(w), { kind: 'cancel' }, w + ' without a number')
   }
   assert.deepEqual(parseFeedback('停。'), { kind: 'cancel' }, 'trailing punctuation is allowed')
-  for (const bad of ['停 -1', '停 3 吧', '别看了 3', '取消', '停一下', '不盯']) assert.equal(parseFeedback(bad), undefined, bad)
+  for (const bad of ['停 -1', '停 3 吧', '别看了 3', '取消', '停一下', '别停', '不停', '先停', '不盯']) assert.equal(parseFeedback(bad), undefined, bad)
 })
 
 test('a v1 file with a pending first-report wake loads as version 2 and the wake is gone', (t) => {

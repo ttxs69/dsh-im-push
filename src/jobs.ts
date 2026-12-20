@@ -388,8 +388,11 @@ export function fmtLocal(ms: number, timeZone?: string): string {
 
 export type FeedbackKind = 'done' | 'useless' | 'cancel'
 
-/** Feedback by the owner: 「做了 3」 / 「没用 2」 / 「别盯了 3」 / 「不盯了 3」 / 「取消 3」 / 「停 3」. */
-export const FEEDBACK_RE = /^(做了|没用|别盯了|不盯了|取消|停|不要盯了)\s*(\d+)$/
+/**
+ * Feedback by the owner: 「做了 3」 / 「没用 2」 / 「别盯了 3」 / 「不盯 3」 / 「别盯 3 了」 / 「不要盯 3 了」 / 「取消 3」 / 「停 3」.
+ * 了 may sit before or after the number; a stop with other words in it (「停一下」) is not feedback.
+ */
+export const FEEDBACK_RE = /^(做了|没用|取消|(?:别|不|不要)盯了?|停)\s*(\d+)\s*了?$/
 /** Stop without a number: 「停」 / 「别盯了」 / 「不盯了」 / 「不要盯了」, possibly with punctuation. */
 const STOP_RE = /^(?:停|别盯了|不盯了|不要盯了)[。.!！\s]*$/
 
