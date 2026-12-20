@@ -1,0 +1,18 @@
+# Fragment for ~/.dsh/profiles/web/cordis.patch.yml (DESIGN-v3 1.1). Not applied by this repo.
+# Replaces the existing `preset-im-push` insert: the dispatch preset becomes im-push,
+# and task sessions get their own preset that offers only follow_report and a trimmed prompt.
+- insert:
+    - id: preset-im-push-task
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: im-push-task
+        order: 3
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow: [follow_report]
+          - id: task-preset
+            name: 'dsh-im-push/task-preset'

@@ -1,0 +1,15 @@
+# Fragment for ~/.dsh/profiles/web/cordis.patch.yml (DESIGN-v3 1.1). Not applied by this repo.
+# Replaces the existing `preset-im-push` insert: the dispatch session keeps only the IM and follow tools.
+- insert:
+    - id: preset-im-push
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: im-push
+        order: 3
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow: [follow_create, follow_list, follow_cancel, follow_report, im_send, im_reply, im_send_file, im_history, im_read]
