@@ -15,3 +15,6 @@
 | 隔离宿主 e2e（stub 替换 im.send） | 可用 | spike/ | 手动，见 README |
 | 生产 QQ 真实发送验证（2026-12-20 05:59–06:01，两条 confirmed） | 可用 | — | ~/.dsh/logs/im-push.jsonl |
 | npm 安装形态：tsc 编译到 lib/，main/exports 指向 lib/index.js | 可用 | tsconfig.build.json、scripts.build/prepack | 生产 profile 以别名 dsh-im-push-lib 加载 |
+| 跟进任务存储：jobs.json（version 1，短号从 1 递增不复用），0600 原子写，损坏拒绝加载 | 可用（尚无调用方） | src/jobs.ts loadJobs/saveJobs/allocateJob | test/jobs.test.ts |
+| 检查脚本必须在 $DSH_HOME/im-push/checks/ 内（realpath，拒绝 ..、越界绝对路径、符号链接逃逸） | 可用 | src/jobs.ts resolveCheckPath/assertInsideChecks | test/jobs.test.ts |
+| 先脚本后模型：脚本无 shell 运行、30 秒超时，sha-256 前 16 位做 baseline，相同不算变化，失败算变化 | 可用（尚无调用方） | src/jobs.ts checkJob/runScript | test/jobs.test.ts |

@@ -90,7 +90,7 @@ export function loadState(file: string): PushState {
   }
 }
 
-export function saveState(file: string, state: PushState): void {
+export function saveState<T>(file: string, state: T): void {
   const dir = dirname(file)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   chmodSync(dir, 0o700)
