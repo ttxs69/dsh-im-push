@@ -43,7 +43,7 @@ function host(t: { after(f: () => void): void }, extra: Record<string, unknown> 
     effect: (body: () => () => void) => body(),
     config: { bot: 'stub:1', ownerOpenId: 'owner', preset: 'p', timeZone: 'UTC', ...extra },
   }
-  apply(ctx, ctx.config)
+  const seam = apply(ctx, ctx.config)!
   const emit = (e: string, ...a: any[]) => handlers.get(e)?.(...a)
   const owner = (text: string) => emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random(), text })
   const jobs = () => JSON.parse(readFileSync(jobsFile(), 'utf8'))
@@ -55,7 +55,7 @@ function host(t: { after(f: () => void): void }, extra: Record<string, unknown> 
     emit('session/event', s, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] }, usage: { inputTokens: 100 } } })
     emit('session/event', s, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
   }
-  return { home, tools, creates, jobs, owner, call, emit, sent, turn, failCreate: () => (createFails = true) }
+  return { home, tools, creates, jobs, owner, call, emit, sent, turn, failCreate: () => (createFails = true), wake: (n: number) => seam.wake(n), log: () => readFileSync(join(home, 'logs', 'im-push.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) }
 }
 
 test('follow_create allocates number 1, reserves a preset session through schedule.create and records it', async (t) => {
@@ -144,6 +144,7 @@ function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1
   const events: any[] = []
   const creates: any[] = []
   let failCreate = false
+  const notified: [number, string][] = []
   const deps = {
     jobs: { version: 1, nextN: 2, jobs: [] as Job[] } as JobsFile,
     checksDir: checks,
@@ -151,6 +152,7 @@ function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1
     wakePending: new Set<number>(),
     save: () => {},
     emit: (r: any) => events.push(r),
+    notify: (job: Job, reason: string) => notified.push([job.n, reason]),
     schedule: {
       create: async (r: any) => {
         creates.push(r)
@@ -164,7 +166,7 @@ function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1
     check: { kind: 'script', path: 'check.sh' }, end: { kind: 'count', max: 2, done: 0 },
     sessionId: 'session-1', scheduleId: 'sched-1', nextCheckAt: clock, ...over,
   })
-  return { deps, events, creates, job, write, advance: (ms: number) => (clock += ms), fail: () => (failCreate = true), script }
+  return { deps, events, creates, job, write, advance: (ms: number) => (clock += ms), fail: () => (failCreate = true), script, notified }
 }
 
 test('an unchanged script only moves nextCheckAt: no wake, no count, nothing told', async (t) => {
@@ -222,6 +224,7 @@ test('a spent job closes on its next change without a model turn', async (t) => 
   assert.equal(j.nextCheckAt, undefined)
   assert.equal(h.creates.length, 0)
   assert.equal(h.events.at(-1).event, 'follow-close')
+  assert.deepEqual(h.notified, [[1, 'exhausted:changed']], 'the owner is told through notify, after the close event')
 })
 
 test('the timer fires at the earliest nextCheckAt and stops cleanly', async (t) => {
@@ -265,12 +268,56 @@ test('a job turn ends with "#n " in front of the text, marks the job reported an
   h.turn('session-1', '.')
   assert.equal(h.sent.length, 0)
   assert.equal(h.jobs().jobs[0].status, 'active')
+  h.wake(1)
+  h.turn('session-1', '。')
+  assert.equal(h.sent.length, 0, 'a wake-up turn that says nothing is not pushed')
+  assert.equal(h.jobs().jobs[0].status, 'active')
+  h.wake(1)
   h.turn('session-1', '构建失败了，错误在 src/a.ts:12')
   await new Promise((r) => setTimeout(r, 30))
   assert.equal(h.sent.length, 1)
   assert.ok(String(h.sent[0].text).startsWith('#1 构建失败了'), String(h.sent[0].text))
   const [job] = h.jobs().jobs
   assert.deepEqual([job.status, job.result?.text.slice(0, 3)], ['reported', '#1 '])
+})
+
+test('a skipped push leaves the job active with its next check intact; a later wake can still report', async (t) => {
+  const h = host(t, { dailyLimit: 1, cooldownMinutes: 0 })
+  h.owner('盯着构建')
+  await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  await h.call('follow_create', { watch: '测试', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  h.wake(1)
+  h.turn('session-1', '构建失败了')
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(h.sent.length, 1, 'the first push of the day goes out')
+  assert.equal(h.jobs().jobs[0].status, 'reported')
+  const second = h.jobs().jobs[1].nextCheckAt
+  h.wake(2)
+  h.turn('session-2', '测试挂了')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(h.sent.length, 1, 'daily cap reached: nothing sent')
+  const job = h.jobs().jobs[1]
+  assert.deepEqual([job.status, job.result, job.nextCheckAt], ['active', undefined, second], 'still active, no result, next check unchanged')
+  const skips = h.log().filter((e) => e.event === 'skip')
+  assert.ok(skips.some((e) => e.reason === 'daily-limit' && e.job === 2), 'the skip is logged against the job: ' + JSON.stringify(skips))
+})
+
+test('a turn that is not the wake-up turn is dropped, also after the job closed', async (t) => {
+  const h = host(t)
+  h.owner('盯着构建')
+  await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  h.turn('session-1', '好的')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(h.sent.length, 0, 'a holder turn answering something else is not pushed')
+  assert.equal(h.jobs().jobs[0].status, 'active')
+  h.wake(1)
+  assert.equal((await h.call('follow_cancel', { n: 1 })).ok, true)
+  h.turn('session-1', '构建失败了')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(h.sent.length, 0, 'the late wake-up turn of a closed job pushes nothing')
+  assert.equal(h.jobs().jobs[0].status, 'closed')
+  const skip = h.log().filter((e) => e.event === 'skip').map((e) => e.reason)
+  assert.deepEqual(skip, ['follow-not-wake', 'follow-closed'])
 })
 
 test('a turn on a session nobody tracks is not pushed', async (t) => {
@@ -280,6 +327,21 @@ test('a turn on a session nobody tracks is not pushed', async (t) => {
   await new Promise((r) => setTimeout(r, 10))
   assert.equal(h.sent.length, 0)
 })
+
+test('a silent wake-up turn on a job whose until has passed closes it and pushes "#n 已停止盯"', async (t) => {
+  const h = host(t)
+  h.owner('盯着构建')
+  const out = await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 5, end: { kind: 'until', at: new Date(Date.now() + 80).toISOString() } })
+  assert.equal(out.ok, true, out.text)
+  await new Promise((r) => setTimeout(r, 150))
+  h.wake(1)
+  h.turn('session-1', '。')
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(h.sent.length, 1)
+  assert.equal(h.sent[0].text, '#1 已停止盯：构建')
+  assert.equal(h.jobs().jobs[0].status, 'closed')
+  assert.deepEqual(h.log().filter((e) => e.event === 'follow-close').map((e) => e.reason), ['exhausted:silent'])
+})
 // ---- feedback ----
 
 test('"做了 1" closes the reported job, records the feedback and confirms with a quote', async (t) => {
@@ -288,6 +350,7 @@ test('"做了 1" closes the reported job, records the feedback and confirms with
   await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'fb-too-early', text: '做了 1' })
   assert.equal(h.sent.length, 0, 'not reported yet: nothing to confirm')
+  h.wake(1)
   h.turn('session-1', '构建失败了')
   await new Promise((r) => setTimeout(r, 30))
   assert.equal(h.jobs().jobs[0].status, 'reported')
@@ -305,6 +368,7 @@ test('"没用 1" records useless; an unknown number or no message key sends noth
   h.owner('盯着')
   await h.call('follow_create', { watch: 'a', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
   await h.call('follow_create', { watch: 'b', check: { kind: 'model', question: 'q' }, everyMinutes: 5 })
+  h.wake(2)
   h.turn('session-2', '结果')
   await new Promise((r) => setTimeout(r, 30))
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'x', text: '做了 9' })

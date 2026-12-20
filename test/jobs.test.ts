@@ -115,7 +115,7 @@ test('feedback is only the exact 「做了 n」 or 「没用 n」', () => {
   for (const bad of ['做了', '做了 a', '做了 3 谢谢', '', undefined, '做了 -1', '做了3。']) assert.equal(parseFeedback(bad), undefined, String(bad))
 })
 
-test('due, next and session lookups cover only active jobs', () => {
+test('due and next lookups cover only active jobs; the session lookup knows every job', () => {
   const jobs: JobsFile = { version: 1, nextN: 4, jobs: [
     job({ n: 1, nextCheckAt: 20 }),
     job({ n: 2, nextCheckAt: 10 }),
@@ -125,5 +125,5 @@ test('due, next and session lookups cover only active jobs', () => {
   assert.equal(nextCheckAt(jobs), 10)
   assert.equal(jobForSession(jobs, 'nope'), undefined)
   jobs.jobs[2].sessionId = 's3'
-  assert.equal(jobForSession(jobs, 's3'), undefined, 'reported jobs are not waiting to report')
+  assert.equal(jobForSession(jobs, 's3')?.n, 3, 'a reported job is still recognised by its session, so its late turns are dropped')
 })

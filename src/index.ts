@@ -10,7 +10,7 @@ import { inQuiet, nextLocalMidnight, parseQuietHours } from './quiet.ts'
 import { checksDirOf, ensureChecksDir, exhausted, jobForSession, loadJobs, parseFeedback, saveJobs, type Job, type JobsFile } from './jobs.ts'
 import { HELD_MAX, heldByOther, hostStartedAt, loadState, rollover, saveState } from './state.ts'
 import { TurnTracker } from './turn.ts'
-import type { EventRecord, PushState, TurnOutcome } from './types.ts'
+import type { Decision, EventRecord, PushState, TurnOutcome } from './types.ts'
 
 export const name = 'im-push'
 // schedule is required: follow_create reserves a session through it and the check timer wakes sessions through it.
@@ -66,7 +66,7 @@ async function listAll(schedule: any): Promise<any[]> {
 }
 
 /** The host calls this with the plugin's scope. All registration goes through ctx.effect. */
-export function apply(ctx: ContextLike, raw: RawConfig): void {
+export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => void } | undefined {
   const config = resolveConfig(raw)
   if (!config.enabled) return
   const statePath = stateFile()
@@ -186,7 +186,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
   /** Passive replies are allowed only inside the platform window after the owner's last message (QQ: 60 min, 4 replies). */
   const PASSIVE_WINDOW_MS = 55 * 60_000
   const quoteFor = (): string | undefined => (state.inbound && now() - state.inbound.at < PASSIVE_WINDOW_MS ? state.inbound.key : undefined)
-  const send = (op: string, text: string, session?: string, turn?: number, quote?: string): Promise<boolean> =>
+  const send = (op: string, text: string, session?: string, turn?: number, quote?: string, job?: number): Promise<boolean> =>
     deliver(
       {
         send: (id, body) => ctx.im!.send(key, body, quote === undefined ? { operationId: id } : { operationId: id, quote }),
@@ -198,6 +198,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
         canRetry: () => state.day.count < config.dailyLimit && state.circuitOpenAt === undefined && !inQuiet(now(), quietRange, config.timeZone),
         session,
         turn,
+        job,
         onCircuitOpen: () => pauseAll('circuit'),
       },
       op,
@@ -341,6 +342,54 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
     save()
   }
 
+  /** Push one gated text: send now, hold for a digest, or log why it was skipped. */
+  const dispatch = (decision: Decision, outcome: TurnOutcome, quote?: string, job?: number): void => {
+    if (decision.kind === 'send') {
+      if (decision.truncated > 0) emit({ ts: now(), event: 'truncated', session: outcome.sessionId, turn: outcome.turn, truncated: decision.truncated })
+      void send(decision.op, decision.text, outcome.sessionId, outcome.turn, quote, job)
+    } else if (decision.kind === 'hold') {
+      if (state.held.length >= HELD_MAX) {
+        const dropped = state.held.shift()
+        emit({ ts: now(), event: 'skip', reason: 'held-dropped', session: outcome.sessionId, turn: outcome.turn, ts_of: dropped?.ts })
+      }
+      state.held.push({ text: outcome.text.slice(0, config.maxChars), ts: now(), reason: decision.reason })
+      emit({ ts: now(), event: 'hold', session: outcome.sessionId, turn: outcome.turn, reason: decision.reason, job })
+      scheduleRelease()
+    } else {
+      emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: decision.reason, job })
+      if (decision.reason === 'unbound' && state.boundTo === undefined && !hinted) {
+        hinted = true
+        emit({ ts: now(), event: 'hint', reason: `owner has not written to ${config.bot} since install; check ownerOpenId, then send the bot one message from that QQ account` })
+      }
+    }
+    save()
+  }
+
+  /**
+   * A job that ended by itself (count used up or until passed): close it and tell the owner through the normal
+   * gate and send chain, as "#n 已停止盯：<watch>".
+   */
+  const closeNotify = (job: Job, reason: string): void => {
+    if (job.status === 'closed') return
+    job.status = 'closed'
+    job.nextCheckAt = undefined
+    wakePending.delete(job.n)
+    saveJobsNow()
+    emit({ ts: now(), event: 'follow-close', job: job.n, reason })
+    const text = `#${job.n} 已停止盯：${job.watch}`
+    dispatch(decide(gateInput(text, `follow-${job.n}`, 0, false)), { sessionId: `follow-${job.n}`, turn: 0, completed: true, text, inputTokens: 0 }, undefined, job.n)
+  }
+
+  const gateInput = (text: string, sessionId: string, turn: number, paid: boolean) => ({
+    config,
+    state,
+    now: now(),
+    outcome: { sessionId, turn, completed: true, text, inputTokens: 0 },
+    hasChat: ctx.im!.chat(key) !== undefined,
+    bound: state.boundTo === key,
+    paid,
+  })
+
   let hinted = false
   const handle = (letOutcome: TurnOutcome): void => {
     let outcome = letOutcome
@@ -369,53 +418,32 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
       save()
       return
     }
-    // A follow job's turn: a real answer is reported as "#n …" and the job waits for the owner's feedback;
-    // a bare stop ("." or "。") means "not worth telling" and leaves the job active.
+    // A turn of a job session counts as the job's wake-up turn only while its wake is pending and the job is
+    // active. Every other turn of that session (the holder turn, a turn arriving after the job closed) is the model
+    // talking to itself: its text never reaches the owner.
     const job = jobForSession(jobs, outcome.sessionId)
-    if (job) {
-      wakePending.delete(job.n)
-      if (!isQuietText(outcome.text.trim())) {
-        outcome = { ...outcome, text: `#${job.n} ${outcome.text.trim()}` }
+    const woke = job !== undefined && job.status === 'active' && wakePending.delete(job.n)
+    if (job && !woke) {
+      emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: job.status === 'active' ? 'follow-not-wake' : 'follow-closed', job: job.n })
+      save()
+      return
+    }
+    if (job && !isQuietText(outcome.text.trim())) outcome = { ...outcome, text: `#${job.n} ${outcome.text.trim()}` }
+    // Not forced here: the owner's message itself triggers the passive digest (im/stored); a turn only follows the clock.
+    releaseHeld()
+    const decision = decide({ ...gateInput(outcome.text, outcome.sessionId, outcome.turn, paid), outcome })
+    if (job && woke) {
+      if (!isQuietText(outcome.text.trim()) && (decision.kind === 'send' || decision.kind === 'hold')) {
+        // Reported only once the text is on its way: a skipped push leaves the job active for the next check.
         job.status = 'reported'
         job.result = { at: now(), text: outcome.text.slice(0, 500) }
-        emit({ ts: now(), event: 'follow-report', job: job.n, session: outcome.sessionId, chars: outcome.text.length })
+        emit({ ts: now(), event: 'follow-report', job: job.n, session: outcome.sessionId, chars: outcome.text.length, outcome: decision.kind })
       } else if (exhausted(job, now())) {
-        job.status = 'closed'
-        job.nextCheckAt = undefined
-        emit({ ts: now(), event: 'follow-close', job: job.n, reason: 'exhausted:silent' })
+        closeNotify(job, 'exhausted:silent')
       }
       saveJobsNow()
     }
-    // Not forced here: the owner's message itself triggers the passive digest (im/stored); a turn only follows the clock.
-    releaseHeld()
-    const decision = decide({
-      config,
-      state,
-      now: now(),
-      outcome,
-      hasChat: ctx.im!.chat(key) !== undefined,
-      bound: state.boundTo === key,
-      paid,
-    })
-    if (decision.kind === 'send') {
-      if (decision.truncated > 0) emit({ ts: now(), event: 'truncated', session: outcome.sessionId, turn: outcome.turn, truncated: decision.truncated })
-      void send(decision.op, decision.text, outcome.sessionId, outcome.turn, quoteFor())
-    } else if (decision.kind === 'hold') {
-      if (state.held.length >= HELD_MAX) {
-        const dropped = state.held.shift()
-        emit({ ts: now(), event: 'skip', reason: 'held-dropped', session: outcome.sessionId, turn: outcome.turn, ts_of: dropped?.ts })
-      }
-      state.held.push({ text: outcome.text.slice(0, config.maxChars), ts: now(), reason: decision.reason })
-      emit({ ts: now(), event: 'hold', session: outcome.sessionId, turn: outcome.turn, reason: decision.reason })
-      scheduleRelease()
-    } else {
-      emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: decision.reason })
-      if (decision.reason === 'unbound' && state.boundTo === undefined && !hinted) {
-        hinted = true
-        emit({ ts: now(), event: 'hint', reason: `owner has not written to ${config.bot} since install; check ownerOpenId, then send the bot one message from that QQ account` })
-      }
-    }
-    save()
+    dispatch(decision, outcome, quoteFor(), job?.n)
   }
 
   ctx.effect(() => {
@@ -490,7 +518,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
     scheduleMidnight()
     // Checks run on the plugin's own clock: every minute, and once at the earliest nextCheckAt.
     if (checks) {
-      const stopTimer = startCheckTimer({ jobs, checksDir: checks, now, schedule: ctx.get('schedule'), wakePending, save: saveJobsNow, emit })
+      const stopTimer = startCheckTimer({ jobs, checksDir: checks, now, schedule: ctx.get('schedule'), wakePending, save: saveJobsNow, emit, notify: closeNotify })
       pokeTimer = stopTimer.poke
       cleanup.push(stopTimer)
     } else {
@@ -522,4 +550,6 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
     event: 'loaded',
     reason: `preset=${config.preset} bound=${state.boundTo === key} held=${state.held.length} circuit=${state.circuitOpenAt === undefined ? 'closed' : 'open'} pausedBudget=${state.paused.budget.length} pausedCircuit=${state.paused.circuit.length} day=${state.day.date}`,
   })
+  /** Test seam: marks job n as woken, so its next turn is handled as the wake-up turn. */
+  return { wake: (n: number) => void wakePending.add(n) }
 }

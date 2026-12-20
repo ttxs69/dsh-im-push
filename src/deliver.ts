@@ -28,6 +28,8 @@ export interface DeliverDeps {
   canRetry?: () => boolean
   session?: string
   turn?: number
+  /** Follow job number the send is about, for the log. */
+  job?: number
   onCircuitOpen?: (at: number) => void
 }
 
@@ -66,7 +68,7 @@ export const isTooLong = (r: SendResultLike) => TOO_LONG.test(hay(r))
 export async function deliver(deps: DeliverDeps, op: string, text: string): Promise<boolean> {
   let reached = false
   const { state, emit } = deps
-  const base = { session: deps.session, turn: deps.turn }
+  const base = { session: deps.session, turn: deps.turn, job: deps.job }
   const record = (id: string, outcome: string, level: EventRecord['level'] = 'info') =>
     emit({ ...base, ts: deps.now(), event: 'result', op: id, outcome, level })
 

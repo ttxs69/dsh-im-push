@@ -199,9 +199,11 @@ export const nextCheckAt = (jobs: JobsFile): number | undefined => {
   return times.length === 0 ? undefined : Math.min(...times)
 }
 
-/** The job a session belongs to: the one that is still waiting to report. */
-export const jobForSession = (jobs: JobsFile, sessionId: string): Job | undefined =>
-  jobs.jobs.find((j) => j.sessionId === sessionId && (j.status === 'active' || (j.status === 'closed' && j.result === undefined)))
+/**
+ * The job a session belongs to, whatever its status: a closed job's session is still a job session, so its late
+ * turns are recognised and dropped rather than pushed as if they were the preset's own output.
+ */
+export const jobForSession = (jobs: JobsFile, sessionId: string): Job | undefined => jobs.jobs.find((j) => j.sessionId === sessionId)
 
 /** Persist, reporting a failure through the caller's log rather than throwing into the host. */
 export function persist(file: string, jobs: JobsFile, onError: (message: string) => void): void {

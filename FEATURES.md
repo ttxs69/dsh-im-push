@@ -21,7 +21,8 @@
 | 跟踪条件：预设匹配，或 sessionId 属于 Job 表 | 可用 | src/turn.ts manages | test/turn.test.ts、test/follow.test.ts |
 | 到点检查：script 型先跑脚本比摘要，相同只推进 nextCheckAt；有变化建一条 at 当下 的调度唤醒 Job 会话（prompt 带「这是跟进任务 #n」），count.done 加一；已耗尽的 Job 直接关闭不叫模型 | 可用 | src/follow.ts runDueChecks / startCheckTimer，src/index.ts 接入 | test/follow.test.ts |
 | 计时器：每分钟 tick，加载时按最早 nextCheckAt 恢复；唤醒失败保留旧基线和计数，下次重试 | 可用 | src/follow.ts startCheckTimer | test/follow.test.ts |
-| Job 会话的轮次结束：非句号的回复前加「#n 」推送，状态改 reported 并存 result；句号不推；已耗尽则关闭 | 可用 | src/index.ts handle | test/follow.test.ts |
+| Job 会话的轮次结束：只有 wakePending 里有编号的 active Job 轮次才算唤醒轮；非句号的回复前加「#n 」过 gate，send 或 hold 才改 reported 并存 result，skip 保持 active 下次再查；句号不推；已耗尽则关闭。非唤醒轮（holder 轮、关闭后的迟到轮）丢弃并记 skip:follow-not-wake / follow-closed | 可用 | src/index.ts handle / dispatch | test/follow.test.ts |
+| 任务结束（count 用满或 until 到期，含无变化分支）推一条「#n 已停止盯：<watch>」，走 deliver（gate、operationId、事件） | 可用 | src/index.ts closeNotify，src/follow.ts notify | test/follow.test.ts |
 | 反馈：owner 回「做了 n」/「没用 n」匹配 reported 的 Job，写 feedback 改 closed，quote 原消息回一句确认；无 key 或无匹配不发 | 可用 | src/index.ts im/stored | test/follow.test.ts |
 | inject [im, schedule, tools]：插件只在带 dsh-schedule 的宿主加载；cordis 要求访问 ctx.tools 必须先 inject | 可用 | src/index.ts inject，README 跟进任务 | 隔离宿主 2026-12-20（没 inject tools 时加载失败） |
 | 静默回复：空、"."、"。" 都算「不值得说」，不推送不标记 | 可用 | src/gate.ts isQuietText | test/follow.test.ts，隔离宿主 holder 轮回「。」未推送 |

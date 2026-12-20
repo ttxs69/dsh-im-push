@@ -1,6 +1,7 @@
 # EVENTS
 
 ## 2026-12-20
+- 审查修订 1（k2 B1/M6/M7、k3 第 3 条）：Job 原来在轮次一结束就置 reported，gate 若 skip 就再也不会重查；改为只在 send 或 hold 时置 reported。Job 会话的所有轮次都会被 tracker 跟踪，之前 holder 轮的非静默文本会被当成结果推出去；改为只有 wakePending 里有编号的轮次才算唤醒轮。jobForSession 改为任何状态都匹配，这样关闭后的迟到轮能被识别并丢弃，而不是当作预设自己的输出推出去。apply() 返回 {wake(n)} 作为测试接缝，因为 wakePending 是闭包内部状态。
 +- 跟踪与推送、反馈两步合在一个提交：都改 index.ts 的 handle 和 im/stored，拆开需要部分暂存，收益不大。
 - 「做了 n」目前只记录不改：im/stored 在 im/message 瀑布之前发出，插件在这里回复确认后，消息仍会进分派会话跑一轮。要拦住需要 ctx.on('im/message') 返回 {kind:'handled'}，留给下一步。
 - 跟进任务：Job 多了一个架构稿里没有的字段 everyMinutes，因为推进 nextCheckAt 需要间隔。checkJob 的原因多一个 changed（基线已存在且摘要不同）；之前只有 baseline，日志分不清首次和变化。

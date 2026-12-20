@@ -241,6 +241,8 @@ export interface TimerDeps {
   wakePending: Set<number>
   save(): void
   emit(rec: EventRecord): void
+  /** Tells the owner that a job ended by itself (count used up or until passed); the job is already closed. */
+  notify?(job: Job, reason: string): void
 }
 
 /**
@@ -272,8 +274,9 @@ export async function runDueChecks(deps: TimerDeps): Promise<number> {
     if (exhausted(job, at)) {
       job.status = 'closed'
       job.nextCheckAt = undefined
-      deps.emit({ ts: deps.now(), event: 'follow-close', job: job.n, reason: `exhausted:${outcome.reason}` })
       deps.save()
+      deps.emit({ ts: deps.now(), event: 'follow-close', job: job.n, reason: `exhausted:${outcome.reason}` })
+      deps.notify?.(job, `exhausted:${outcome.reason}`)
       continue
     }
     const sessionId = job.sessionId
