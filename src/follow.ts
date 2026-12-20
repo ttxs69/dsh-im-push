@@ -21,6 +21,10 @@ export interface FollowDeps {
   emit(rec: EventRecord): void
   /** Called after a job got its session: lets the check timer aim at the new nextCheckAt. */
   jobAdded?(): void
+  /** Whether the check timer is running (false when the checks directory could not be created or the plugin is disposed). */
+  timerRunning?(): boolean
+  /** IANA zone for follow_list times; the host default when omitted. */
+  timeZone?: string
 }
 
 export interface ToolRunLike {
@@ -151,6 +155,10 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
     host: 'independent',
     description:
       'Create a follow job when the user asks to watch something and be told when there is a result (「盯着 X，有结果告诉我」). '
+      + 'Use this tool for 「盯着」, not schedule_create: schedule_create would spin a fresh session every time with no check, no gate and no record. '
+      + `Script checks live in ${deps.checksDir} (put the file there first; only trusted sessions may write there). `
+      + 'Prefer kind script: a model check spends a model call on every check. '
+      + `Suggested everyMinutes: script 15, model 60 (minimum script ${EVERY_MIN.script}, model ${EVERY_MIN.model}). `
       + 'The plugin runs a cheap check on a timer and only wakes a model session when the check changes; '
       + 'the result is pushed to the user with the job number, and the user closes it by answering 「做了 n」.',
     parameters: {
@@ -225,14 +233,15 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
   ctx.tools.register({
     name: 'follow_list',
     host: 'independent',
-    description: 'List the follow jobs of this user: number, status, what is watched, and how each ends.',
+    description: 'List the follow jobs of this user in Chinese with local times: number, status, what is watched, how each ends, next check, consecutive failures, and whether the check timer is running.',
     parameters: { type: 'object', additionalProperties: false, properties: {}, required: [] },
     output: { schema: OK_SCHEMA, render: text },
     async execute() {
       const live = deps.jobs.jobs.filter((j) => j.status !== 'closed')
       const closed = deps.jobs.jobs.length - live.length
-      const body = live.length === 0 ? '没有进行中的跟进任务' : live.map(describeJob).join('\n')
-      return { ok: true, text: closed === 0 ? body : `${body}\n（已关闭 ${closed} 个）` }
+      const body = live.length === 0 ? '没有未关闭的跟进任务' : live.map((j) => describeJob(j, deps)).join('\n')
+      const head = `检查计时器：${deps.timerRunning?.() === false ? '未运行' : '在跑'}`
+      return { ok: true, text: [head, body, closed === 0 ? undefined : `（已关闭 ${closed} 个）`].filter(Boolean).join('\n') }
     },
   })
 
@@ -379,7 +388,7 @@ export async function runDueChecks(deps: TimerDeps): Promise<number> {
 const redactShort = (s: string): string => s.replace(/[A-Za-z0-9_-]{24,}/g, '<id>').slice(0, 160)
 
 /** Every minute, plus one wake at the earliest next check (also after a reload, when that time is already past). */
-export type CheckTimer = (() => void) & { poke(): void }
+export type CheckTimer = (() => void) & { poke(): void; running(): boolean }
 
 export function startCheckTimer(deps: TimerDeps): CheckTimer {
   let running = false
@@ -431,5 +440,6 @@ export function startCheckTimer(deps: TimerDeps): CheckTimer {
   /** Call after a job was added: the early timer is otherwise only re-armed after a tick. */
   const timer = stop as CheckTimer
   timer.poke = armEarly
+  timer.running = () => !stopped
   return timer
 }

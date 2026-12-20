@@ -172,6 +172,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     registerFollowTools(ctx as any, {
       jobs, preset: config.preset, checksDir: checks, now, schedule: ctx.get('schedule'),
       jobAdded: () => pokeTimer?.(),
+      timerRunning: () => timerRunning(),
+      timeZone: config.timeZone,
       caller: async (exec) => {
         const refuse = (reason: string) => ({ ok: false as const, reason: `跟进任务只能由 owner 在 IM 里发起：${reason}` })
         const session = exec.agent?.session
@@ -204,6 +206,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   const key = chatKey(config.bot, config.ownerOpenId)
   /** Text of the owner's last message: the follow tools record it as a job's origin. */
   let inboundText = ''
+  let timerRunning = (): boolean => false
 
   /** Passive replies are allowed only inside the platform window after the owner's last message (QQ: 60 min, 4 replies). */
   const PASSIVE_WINDOW_MS = 55 * 60_000
@@ -560,6 +563,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         disposed: () => disposed,
       })
       pokeTimer = stopTimer.poke
+      timerRunning = stopTimer.running
       cleanup.push(stopTimer)
     } else {
       emit({ ts: now(), event: 'error', reason: 'check-timer-not-started: no checks directory', level: 'error' })

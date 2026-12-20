@@ -3,7 +3,7 @@ import { chmodSync, linkSync, realpathSync, mkdirSync, mkdtempSync, readFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { allocateJob, assertInsideChecks, checkJob, describeJob, dueJobs, exhausted, jobForSession, loadJobs, nextCheckAt, parseFeedback, resolveCheckPath, runScript, saveJobs, wakePrompt, type Job, type JobsFile } from '../src/jobs.ts'
+import { allocateJob, assertInsideChecks, checkJob, describeJob, dueJobs, exhausted, fmtLocal, jobForSession, loadJobs, nextCheckAt, parseFeedback, resolveCheckPath, runScript, saveJobs, wakePrompt, type Job, type JobsFile } from '../src/jobs.ts'
 
 function home(t: { after(f: () => void): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'im-push-jobs-'))
@@ -140,7 +140,11 @@ test('prompts name the job and tell the model to stay quiet when nothing is wort
   assert.ok(s.includes('c.sh "a b"'))
   const f = wakePrompt(job({ check: { kind: 'script', path: 'c.sh' } }), { changed: true, reason: 'script-failed', error: 'exit 1' })
   assert.ok(f.includes('检查脚本运行失败：exit 1'))
-  assert.equal(describeJob(job({ end: { kind: 'count', max: 3, done: 1 } })), '#1 active X（最多 3 次，已报 1）')
+  assert.equal(describeJob(job({ end: { kind: 'count', max: 3, done: 1 } })), '#1 进行中 X（最多 3 次，已报 1）；下次检查 待定')
+  const until = job({ end: { kind: 'until', at: Date.UTC(2026, 11, 21, 16, 5) }, nextCheckAt: Date.UTC(2026, 11, 21, 8, 0), failures: 2 })
+  assert.equal(describeJob(until, { timeZone: 'Asia/Shanghai' }), '#1 进行中 X（到 12-22 00:05）；下次检查 12-21 16:00；连续失败 2 次')
+  assert.equal(describeJob({ ...until, status: 'reported' }, { timeZone: 'Asia/Shanghai' }), '#1 已汇报 X（到 12-22 00:05）；连续失败 2 次')
+  assert.equal(fmtLocal(Date.UTC(2026, 0, 2, 3, 4), 'Not/AZone'), '2026-01-02T03:04:00.000Z')
 })
 
 test('feedback is only the exact 「做了 n」 or 「没用 n」', () => {

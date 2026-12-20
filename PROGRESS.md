@@ -1,4 +1,6 @@
 # PROGRESS
+
+- 2026-12-20：审查修订第 6 组（工具描述与输出）。follow_create 描述补 follow vs schedule_create、checks 路径、model 花费、everyMinutes 建议；follow_list 中文本地时区、下次检查、失败次数、计时器状态。第 7 组文档收尾；TODO 记下四条不做的及理由。
 - 2026-12-20：审查修订第 5 组（反馈）。「做了 n」对 active 任务也生效；编号错误有带引用的回复；回执走 deliver。为什么：k3 指出 active 任务无法用反馈关闭、回执绕过门控。
 
 - 2026-12-20：审查修订第 4 组（脚本环境）。检查脚本只拿 PATH/HOME/LANG；README 写明 checks 目录的信任边界。顺手完成第 7 组文档：inject 示例补 tools、jobs.json 与事件清单、删空的「## 验证」、每次唤醒留一条已结束任务。为什么：k1 指出脚本会继承宿主全部环境变量（含 API key）。
