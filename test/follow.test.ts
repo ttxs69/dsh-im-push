@@ -48,7 +48,8 @@ function host(t: { after(f: () => void): void }, extra: Record<string, unknown> 
   // The dispatch session's log as the caller check reads it: one user/message per stored owner message.
   const messages: any[] = []
   // Shape copied from the real host log (~/.dsh/sessions/.../im-*/session.v4.jsonl): a text part list wrapped in im-message.
-  const relay = (header: string, text: string) => [{ type: 'text', text: header + '\n<im-message seq="28" from="Sarace" time="10:05">' + text + '</im-message>' }]
+  // The real host separates the two tags with a space, not a newline.
+const relay = (header: string, text: string) => [{ type: 'text', text: header + ' <im-message seq="28" from="Sarace" time="10:05">' + text + '</im-message>' }]
   const userMessage = (content: unknown, source: unknown = { kind: 'im', form: 'relay' }) => ({ type: 'user/message', time: Date.now(), data: { id: 'u' + messages.length, role: 'user', content, source } })
   const owner = (text: string) => {
     const key = 'm-' + Math.random()
@@ -145,6 +146,21 @@ test('follow_create refuses callers that are not the owner\'s IM dispatch sessio
   assert.equal(noLog.ok, false)
   assert.equal(h.creates.length, 0)
   assert.equal(existsSync(jobsFile()), false)
+})
+
+test('skill catalog and clock messages after the IM turn do not hide the owner message; the result is the value, not the arguments', async (t) => {
+  const h = host(t)
+  h.owner('盯着构建')
+  const events = [
+    h.userMessage(h.relay('<im-chat key="stub:1|user:owner" source="qq" type="private" />', '盯着构建')),
+    h.userMessage('<system-reminder>skill catalog</system-reminder>', { kind: 'skill-catalog' }),
+    h.userMessage('Time sampled', { kind: 'time-context' }),
+  ]
+  const out = await h.call('follow_create', { watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 30 }, { agent: { session: h.sessionOf(events) } })
+  assert.equal(out.ok, true, out.text)
+  assert.equal(h.jobs().jobs[0]?.origin.text, '盯着构建')
+  const rendered = h.tools.get('follow_list')!.output.render({ unexpected: 1 }, { ok: true, text: '正文' })
+  assert.equal(JSON.stringify(rendered), JSON.stringify([{ type: 'text', text: JSON.stringify({ ok: true, text: '正文' }) }]))
 })
 
 test('at most 20 active follow jobs; everyMinutes has a lower bound per check kind; script args are bounded', async (t) => {

@@ -184,9 +184,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         } catch (e) {
           return refuse(`读不到会话消息：${redact(String((e as Error)?.message ?? e)).slice(0, 120)}`)
         }
-        const last = [...events].reverse().find((e) => e?.type === 'user/message')
+        // Runtime context (skills, clock) also arrives as user/message after the IM turn; the proof is the latest IM-sourced one.
+        const last = [...events].reverse().find((e) => e?.type === 'user/message' && e?.data?.source?.kind === 'im')
         const data = last?.data
         if (!last) return refuse('这个会话还没有用户消息')
+        if (!last) return refuse('这个会话还没有 IM 消息')
         if (data?.source?.kind !== 'im') return refuse(`这轮输入不是 IM 消息（来源 ${JSON.stringify(data?.source ?? null).slice(0, 60)}）`)
         const header = imChatHeader(data.content)
         if (header?.key !== key) return refuse(`消息来自聊天 ${header?.key ?? '未知'}，不是 owner 私聊 ${key}`)

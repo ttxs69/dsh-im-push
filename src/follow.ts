@@ -45,7 +45,7 @@ export type CallerVerdict = { ok: true; origin: Job['origin'] } | { ok: false; r
 
 /** Active jobs one owner may have at once. */
 export const ACTIVE_MAX = 20
-const HEADER_RE = /^<im-chat key="([^"]*)" source="[^"]*" type="([^"]*)" \/>\r?\n?(?:<im-message\b[^>]*>\r?\n?)?/
+const HEADER_RE = /^<im-chat key="([^"]*)" source="[^"]*" type="([^"]*)" \/>\s*(?:<im-message\b[^>]*>\s*)?/
 
 // The host hands an IM turn to the session as a text part list; older builds passed one string.
 const contentText = (content: unknown): string | undefined => {
@@ -65,7 +65,8 @@ export function imChatHeader(content: unknown): { key: string; type: string; bod
   return { key: unescapeAttr(m[1]!), type: unescapeAttr(m[2]!), body }
 }
 
-const text = (value: unknown): unknown[] => [{ type: 'text', text: JSON.stringify(value) }]
+// The host calls render(args, value); rendering the first parameter echoes the arguments back to the model.
+const text = (_args: unknown, value: unknown): unknown[] => [{ type: 'text', text: JSON.stringify(value) }]
 const str = (description: string) => ({ type: 'string', description })
 
 const CHECK_SCHEMA = {
@@ -194,7 +195,10 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         if (deps.jobs.jobs.filter((j) => j.status === 'active').length >= ACTIVE_MAX) throw new ArgError(`${ACTIVE_MAX} follow jobs are already active; close some with 「做了 n」 or follow_cancel first`)
         if (!deps.schedule) throw new ArgError('the host has no schedule service; follow jobs need dsh-schedule')
         const caller = await deps.caller(exec)
-        if (!caller.ok) throw new ArgError(caller.reason)
+        if (!caller.ok) {
+          deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'failed', reason: caller.reason, level: 'warn' })
+          throw new ArgError(caller.reason)
+        }
         const origin = caller.origin
         const job = allocateJob(deps.jobs, {
           status: 'active', origin, watch: args.watch.trim(), check, everyMinutes: args.everyMinutes, end,
