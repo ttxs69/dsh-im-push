@@ -793,6 +793,8 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
   }
   // The wake is owed from here: a failure below puts the old baseline back through it.
   job.pendingWake = { at, reason: outcome.reason, ...(prevBaseline === undefined ? {} : { prevBaseline }) }
+  // Persist before the host is asked for a session: a reload during that await must still find the wake (safety M1).
+  deps.save()
   let entry: any
   let thrown: unknown
   // The first wake creates the session (new_once, the task preset); later ones deliver to it.
@@ -808,6 +810,7 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
     wakeFailed(deps, job, at)
     return
   }
+  job.pendingWake.sessionId = wokenIn
   job.sessionId = wokenIn
   job.scheduleId = entry.id
   job.reportCalled = false

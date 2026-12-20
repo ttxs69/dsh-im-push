@@ -40,6 +40,8 @@ export interface PendingWake {
   prevBaseline?: string
   /** follow_report already pushed for this wake; a second call in the same turn is refused. Deleted with the wake at turn end. */
   done?: boolean
+  /** The session the wake was reserved for, written as soon as the host names it (before the job row catches up). */
+  sessionId?: string
 }
 
 export type JobEnd = { kind: 'result' } | { kind: 'count'; max: number; done: number } | { kind: 'until'; at: number }
@@ -68,6 +70,8 @@ export interface Job {
   lastAnswer?: { at: number; text: string }
   /** Whether a wake turn ever called follow_report, rejected calls included; reset on every wake. */
   reportCalled?: boolean
+  /** Turns the job's session has ended so far, whatever they did. Zero or absent: the session never ran. */
+  turnsRan?: number
   /** Minutes between checks. */
   everyMinutes: number
   end: JobEnd
@@ -164,7 +168,8 @@ export function validateJob(raw: unknown, checksDir?: string): string | undefine
   const pushes = j.pushes as Job['pushes'] | undefined
   if (!pushes || typeof pushes.date !== 'string' || !Number.isInteger(pushes.count) || pushes.count < 0) return 'bad pushes'
   const pw = j.pendingWake as PendingWake | undefined
-  if (pw !== undefined && (typeof pw?.at !== 'number' || !WAKE_REASONS.includes(pw.reason) || (pw.done !== undefined && typeof pw.done !== 'boolean'))) return 'bad pendingWake'
+  if (pw !== undefined && (typeof pw?.at !== 'number' || !WAKE_REASONS.includes(pw.reason) || (pw.done !== undefined && typeof pw.done !== 'boolean') || (pw.sessionId !== undefined && typeof pw.sessionId !== 'string'))) return 'bad pendingWake'
+  if (j.turnsRan !== undefined && !(typeof j.turnsRan === 'number' && Number.isInteger(j.turnsRan) && j.turnsRan >= 0)) return 'bad turnsRan'
   if (j.lastCheckAt !== undefined && typeof j.lastCheckAt !== 'number') return 'bad lastCheckAt'
   if (j.lastCheckReason !== undefined && !CHECK_REASONS.includes(j.lastCheckReason as CheckReason)) return 'bad lastCheckReason'
   const c = j.check as Record<string, unknown> | undefined
@@ -423,7 +428,7 @@ export const nextCheckAt = (jobs: JobsFile): number | undefined => {
  * The job a session belongs to, whatever its status: a closed job's session is still a job session, so its late
  * turns are recognised and dropped rather than pushed as if they were the preset's own output.
  */
-export const jobForSession = (jobs: JobsFile, sessionId: string): Job | undefined => jobs.jobs.find((j) => j.sessionId === sessionId)
+export const jobForSession = (jobs: JobsFile, sessionId: string): Job | undefined => jobs.jobs.find((j) => j.sessionId === sessionId || j.pendingWake?.sessionId === sessionId)
 
 /** Persist, reporting a failure through the caller's log rather than throwing into the host. */
 export function persist(file: string, jobs: JobsFile, onError: (message: string) => void): void {

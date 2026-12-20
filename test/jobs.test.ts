@@ -286,6 +286,22 @@ test('feedback: every phrasing of stop-with-a-number closes or grades a job; a s
   for (const bad of ['停 -1', '停 3 吧', '别看了 3', '取消', '停一下', '别停', '不停', '先停', '不盯']) assert.equal(parseFeedback(bad), undefined, bad)
 })
 
+test('jobForSession also recognises the session a pending wake reserved before the schedule entry exists', (t) => {
+  const j: Job = { ...job(), n: 7, pendingWake: { at: 1, reason: 'changed', sessionId: 'reserved-7' } }
+  const file: JobsFile = { version: 2, nextN: 8, jobs: [j] }
+  assert.equal(jobForSession(file, 'reserved-7'), j)
+  assert.equal(jobForSession(file, 'other'), undefined)
+  const h = home(t)
+  writeFileSync(h.file, JSON.stringify({ version: 2, nextN: 8, jobs: [{ ...j, turnsRan: '1' }] }))
+  const dropped: string[] = []
+  loadJobs(h.file, { onDrop: (_j, why) => dropped.push(why) })
+  assert.deepEqual(dropped, ['bad turnsRan'])
+  writeFileSync(h.file, JSON.stringify({ version: 2, nextN: 8, jobs: [{ ...j, pendingWake: { at: 1, reason: 'changed', sessionId: 5 } }] }))
+  dropped.length = 0
+  loadJobs(h.file, { onDrop: (_j, why) => dropped.push(why) })
+  assert.deepEqual(dropped, ['bad pendingWake'])
+})
+
 test('a v1 file with a pending first-report wake loads as version 2 and the wake is gone', (t) => {
   const h = home(t)
   writeFileSync(h.file, JSON.stringify({ version: 1, nextN: 2, jobs: [{ ...job(), pendingWake: { at: 1, reason: 'first' } }] }))

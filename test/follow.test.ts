@@ -433,17 +433,25 @@ function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1
   const events: any[] = []
   const creates: any[] = []
   let failCreate = false
+  let failWith: unknown
+  let saves = 0
   const notified: [number, string][] = []
   const deps: TimerDeps = {
     jobs: { version: 2, nextN: 2, jobs: [] as Job[] },
     checksDir: checks,
     now: () => clock,
-    save: () => {},
+    save: () => { saves++; savedPending.push(deps.jobs.jobs[0]?.pendingWake !== undefined) },
     emit: (r: any) => events.push(r),
     notify: (job: Job, reason: string) => notified.push([job.n, reason]),
     schedule: {
       create: async (r: any) => {
         creates.push(r)
+        // One failure per failWith: the next create is the retry.
+        if (failWith !== undefined) {
+          const e = failWith
+          failWith = undefined
+          throw e
+        }
         if (failCreate) throw new Error('target Session "s" does not exist.')
         return { id: 'w' + creates.length, status: 'active', target: { kind: r.target.kind, sessionId: 'new-session' } }
       },
@@ -454,7 +462,7 @@ function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1
     check: { kind: 'script', path: 'check.sh' }, end: { kind: 'count', max: 2, done: 0 }, notify: { rules: [{ text: '输出变了' }] }, pushes: { date: '', count: 0 },
     sessionId: 'session-1', scheduleId: 'sched-1', nextCheckAt: clock, ...over,
   } as Job)
-  return { deps, events, creates, job, write, advance: (ms: number) => (clock += ms), fail: (on = true) => (failCreate = on), script, notified, now: () => clock }
+  return { deps, events, creates, job, write, advance: (ms: number) => (clock += ms), fail: (on = true) => (failCreate = on), failWith: (e: unknown) => (failWith = e), saves: () => saves, savedPending, script, notified, now: () => clock }
 }
 
 test('an unchanged script only moves nextCheckAt: no wake, no count, nothing told', async (t) => {
@@ -726,6 +734,15 @@ test('a wake whose schedule fails leaves the job as it was: no pending wake, the
   assert.deepEqual([j.pendingWake, j.baseline, j.failures, j.nextCheckAt], [undefined, 'aaaaaaaaaaaaaaaa', 1, h.now() + 5 * 60_000])
   assert.equal(j.end.kind === 'count' && j.end.done, 0)
   assert.equal(h.events.at(-1).outcome, 'failed')
+})
+
+test('the pending wake is saved before the schedule entry is created, and the reserved session is the job\'s from then on', async (t) => {
+  const h = timerHost(t, ['a', 'b'])
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
+  h.deps.jobs.jobs.push(j)
+  h.write()
+  await runDueChecks(h.deps)
+  assert.deepEqual([h.savedPending[0], h.savedPending.every(Boolean), h.creates.length, jobForSession(h.deps.jobs, 'new-session')?.n], [true, true, 1, 1], 'every save carries the wake; the first one is the one before the create; the reserved session identifies the job')
 })
 
 // ---- review fixes ----
