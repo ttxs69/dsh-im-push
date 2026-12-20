@@ -236,7 +236,7 @@ test('follow_list reads as owner-facing Chinese: three lines per job, the timer 
 })
 
 // ---- follow_report ----
-
+// ---- follow_report ----
 test('follow_report refuses each bad call with its code, logs it, tells the host, and pushes nothing', async (t) => {
   const h = host(t)
   const j = h.woken()
@@ -256,6 +256,7 @@ test('follow_report refuses each bad call with its code, logs it, tells the host
     const saved = { ...j, pendingWake: j.pendingWake, pushes: j.pushes, status: j.status }
     Object.assign(j, over ?? {})
     if (code === 'budget') h.state.day.turns = 50
+    j.reportCalled = false
     const out = await h.call('follow_report', args, session)
     assert.equal(out.ok, false, code)
     assert.equal(h.rejected.at(-1)?.[2], code, code + ': the host is told')
@@ -263,7 +264,7 @@ test('follow_report refuses each bad call with its code, logs it, tells the host
     const ev = h.events.slice(before).filter((e) => e.event === 'follow-report')
     assert.deepEqual(ev.map((e) => [e.outcome, e.reason, e.level]), [['rejected', code, 'warn']], code)
     assert.equal(h.pushes.length, 0, code)
-    assert.equal(j.reportCalled, true, code + ': a rejected call still counts as called')
+    assert.equal(j.reportCalled, code !== 'not-job-session', code + ': a rejected call counts as called, except from a session that is not the job\'s')
     Object.assign(j, { ...saved, pushes: { ...saved.pushes } })
     delete j.pendingWake
     if (saved.pendingWake) j.pendingWake = saved.pendingWake
@@ -383,7 +384,7 @@ test('a held report is kept for the digest; a skipped or failed send restores th
   assert.deepEqual([failed.ok, k.pushes.count, k.baseline, k.pendingWake?.reason, h.events.at(-1)!.outcome, h.events.at(-1)!.level], [true, 0, 'old', 'changed', 'failed', 'error'], 'a failed send keeps the wake owed')
 })
 
-test('a successful report ends its own turn (exec.concludeTurn); a rejected, skipped or failed one does not', async (t) => {
+test('a successful, held or failed send ends its own turn (exec.concludeTurn); a rejected or skipped one does not', async (t) => {
   const h = host(t)
   const j = h.woken()
   assert.equal((await h.call('follow_report', { n: 1, text: 'x' })).ok, false)
@@ -394,14 +395,14 @@ test('a successful report ends its own turn (exec.concludeTurn); a rejected, ski
   j.pendingWake = { at: h.now(), reason: 'changed' }
   h.pushNext({ kind: 'send', reached: false })
   await h.call('follow_report', { n: 1, rule: 1, text: '构建失败了' })
-  assert.equal(h.concluded(), 0, 'a failed send does not end the turn')
+  assert.equal(h.concluded(), 1, 'a failed send ends the turn too: the model did its part, the next check reports again')
   j.pendingWake = { at: h.now(), reason: 'changed' }
   h.pushNext({ kind: 'hold', reached: true })
   await h.call('follow_report', { n: 1, rule: 1, text: '构建失败了' })
   j.pendingWake = { at: h.now(), reason: 'changed' }
   j.status = 'active'
   await h.call('follow_report', { n: 1, rule: 1, text: '构建失败了' })
-  assert.equal(h.concluded(), 2, 'held and sent both end the turn')
+  assert.equal(h.concluded(), 3, 'held and sent both end the turn')
   const bare = await h.tools.get('follow_report')!.execute({ n: 1, rule: 1, text: 'x' }, { agent: { session: { id: 'session-1' } } } as any)
   assert.equal(bare.ok, false, 'a host without concludeTurn still gets the normal refusal path')
 })
@@ -438,6 +439,8 @@ function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1
   let failWith: unknown
   let saves = 0
   const notified: [number, string][] = []
+  /** What was on the job when each save happened, so a test can prove the save preceded the schedule call. */
+  const savedPending: (boolean | undefined)[] = []
   const deps: TimerDeps = {
     jobs: { version: 2, nextN: 2, jobs: [] as Job[] },
     checksDir: checks,

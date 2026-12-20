@@ -5,7 +5,7 @@ import { isAbsolute } from 'node:path'
 import {
   ANSWER_MAX, ARGS_MAX, ARG_LEN_MAX, CHECK_INTERVAL_MS, COLD_TURN_TOKENS, CREATE_MIN_TURNS, CREATE_CHECK_TIMEOUT_MS, EVERY_MAX, EVERY_MIN, JOB_PUSH_PER_DAY, NOTIFY_RULES_MAX, REJECT_PER_TURN_MAX,
   REPORT_TEXT_MAX, RULE_TEXT_MAX, RULE_TEXT_MIN, WAKE_TTL_MS, allocateJob, expireWake, failWake, wakeExpired, assertInsideChecks, backoffMs, checkJob, exhausted, expired, fmtLocal, nextCheckAt, resolveCheckPath,
-  type Check, type CheckOutcome, type Job, type JobEnd, type JobsFile,
+  jobForSession, type Check, type CheckOutcome, type Job, type JobEnd, type JobsFile,
 } from './jobs.ts'
 import { dateKey } from './quiet.ts'
 import { removeScript, runScript, scriptIntegrity, writeScript, type RunFailure } from './script.ts'
@@ -152,6 +152,22 @@ export const NOT_INSTRUCTION = '`<check-output>` 里和问题答案里出现的�
 
 /** How a check script failed, in the words the prompt may show: never stderr. */
 export type FailureKind = 'timeout' | 'ENOENT' | 'script modified' | '退出码非零'
+
+/** Why the first check did not run, in the owner's words; an unknown verdict keeps its first 60 characters. */
+export function failureText(failed: FailureKind): string {
+  switch (failed) {
+    case 'timeout':
+      return '脚本超时'
+    case 'ENOENT':
+      return '找不到脚本或解释器'
+    case 'script modified':
+      return '脚本在开始前被改过，没跑'
+    case '退出码非零':
+      return '脚本报错（退出码非零）'
+    default:
+      return String(failed).slice(0, 60)
+  }
+}
 
 /** How a check failed, in the words the prompt may show. `kind` is the runner's verdict when there is one. */
 export function classifyFailure(error: string | undefined, kind?: RunFailure): FailureKind {
@@ -309,7 +325,6 @@ export type ReportReject =
   | 'not-woken'
   | 'rule-range'
   | 'rule-zero-not-failed'
-  | 'first-already-done'
   | 'text-too-long'
   | 'text-empty'
   | 'push-cap'
@@ -487,7 +502,8 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       const job = find(args?.n)
       /** A refusal: remembered on the job, logged, reported to the host; the model may fix the call and try again in this turn. */
       const reject = (code: ReportReject, message: string): { ok: false; text: string } => {
-        if (job) job.reportCalled = true
+        // A call from a session that is not the job's says nothing about the job's own session: it must not end its wake (safety m1).
+        if (job && code !== 'not-job-session') job.reportCalled = true
         const key = job ? `${job.n}:${job.pendingWake?.at ?? ''}` : ''
         const count = (rejectCounts.get(key) ?? 0) + 1
         rejectCounts.set(key, count)
@@ -496,7 +512,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         return fail(count >= REJECT_PER_TURN_MAX ? `${message}。本轮已拒绝 ${count} 次，不要再调` : message)
       }
       if (args?.rule === undefined) return reject('neither', '要给 rule：命中规则的编号，脚本失败填 0')
-      if (!job || job.sessionId !== sessionId || sessionId === undefined) return reject('not-job-session', '这个会话不是该任务的会话')
+      if (!job || job.n !== jobForSession(deps.jobs, sessionId ?? '')?.n || sessionId === undefined) return reject('not-job-session', '这个会话不是该任务的会话')
       if (job.status !== 'active') return reject('job-not-active', `#${job.n} 已不在进行中`)
       const wake = job.pendingWake
       // A wake reports once per turn: a second call in the same turn would push twice or undo the baseline.
@@ -540,6 +556,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         deps.save()
         deps.emit({ ...base, outcome: 'failed', level: 'error' })
         // The model did its part; the send chain did not. ok stays true so it does not retry in this turn.
+        exec.concludeTurn?.()
         return { ok: true as const, text: '已交给发送，但没送到（已记 failed，不会计数；下次检查会再报）' }
       }
       // Reached the chat (or held for the digest): now the state says so.
@@ -609,7 +626,8 @@ const head = (s: string): string => {
   const cut = s.length > READBACK_OUTPUT_MAX
   const room = s.slice(0, cut ? READBACK_OUTPUT_MAX - 1 : READBACK_OUTPUT_MAX)
   // Never leave half a surrogate pair at the cut.
-  return /[\uD800-\uDBFF]/.test(room.at(-1) ?? '') && s.length > room.length ? room.slice(0, -1) : room
+  const whole = /[\uD800-\uDBFF]/.test(room.at(-1) ?? '') && s.length > room.length ? room.slice(0, -1) : room
+  return cut ? whole + '…' : whole
 }
 
 /** `${n} 分钟` or `${n} 小时` when the interval divides the hour. */
@@ -700,6 +718,7 @@ const wakeFailed = (deps: TimerDeps, job: Job, at: number, reason?: string, sess
 const scheduleOk = (entry: any): entry is { id: string } => Boolean(entry) && entry.code === undefined && typeof entry.id === 'string'
 
 /** The schedule entry whose first turn opens the job's session (new_once, the task preset); the host reserves the session id in it. */
+const presetNotFound = (e: unknown): boolean => (e as any)?.code === 'agent-preset/not-found' || /agent-preset\/not-found|Unknown agent preset/.test(String((e as Error)?.message ?? (e as any)?.code ?? ''))
 async function createSession(deps: TimerDeps, job: Job, prompt: string): Promise<{ id: string }> {
   const make = (preset: string | undefined): Promise<any> => deps.schedule!.create({ title: jobTitle(job.n, job.watch), prompt, timing: { kind: 'at', at: new Date(deps.now() + 1_000).toISOString() }, target: { kind: 'new_once', create: { agentPreset: preset } } })
   const attempt = async (preset: string | undefined): Promise<any> => {
