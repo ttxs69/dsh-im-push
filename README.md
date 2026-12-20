@@ -1,24 +1,24 @@
 # dsh-im-push
 
-把 DSH 里一个专用预设（agent preset）会话的最终文本，在代码级门控之后推到 owner 的 QQ。
+把 DSH 里一个专用预设（agent preset）会话的最终文本，在代码级门控之后推到 owner 的 QQ。跟进任务的判断跑在另一个预设（默认 `im-push-task`）的会话里，建任务只花 owner 一条消息，任务一轮的输入控制在 1,000 token 以内（工具少、提醒短）。
 
 为什么不是别的做法：无模型定时推送与 launchd + curl 等价，还多一个「宿主活着」的依赖，所以放弃；这里只做「有判断的推送」，判断由会话里的模型做，门控全部在代码里，不花 token。
 
 ## 怎么跑
 
-1. 声明一个预设，只挂需要的插件（例子：只挂 time-context，模型只回一句话）：
+1. 声明两个预设：`im-push` 给推送会话，`im-push-task` 给跟进任务的判断会话。各自只挂需要的插件（例子：只挂 time-context，模型只回一句话）：
 
 ```yaml
 - id: preset-im-push
   name: '@deepseek-ai/dsh-agent-preset'
   config:
-    id: im-push
+    id: im-push-task          # 跟进任务用；另一个照抄，id 改成 im-push
     plugins:
       - id: time-context
         name: '@deepseek-ai/dsh-time-context'
 ```
 
-2. 装插件（`npm pack` 会先 `tsc` 编译到 `lib/`；宿主不能加载 `node_modules` 里的 `.ts`），配置三项必填：
+2. 装插件（`npm pack` 会先 `tsc` 编译到 `lib/`；宿主不能加载 `node_modules` 里的 `.ts`），配置三项必填，第四项可选：
 
 ```yaml
 - id: im-push
@@ -28,6 +28,7 @@
     bot: qq:<appId>             # dsh-im 的 bot id：<platform>:<appId>，不是 im_connector.json 里的 bot-… 存储 id
     ownerOpenId: XXXX          # 该 bot 的 owner openid（~/.dsh/storages/im_connector.json → bots.<id>.owner）
     preset: im-push            # 只推这个预设的会话
+    taskPreset: im-push-task   # 跟进任务的判断会话用这个预设，默认 im-push-task
 ```
 
 3. 用 Web 的「任务」建一个定时任务，目标选「新建会话」+ 预设 `im-push`。会话里的 `schedule_create` 工具建的新会话固定用当前会话的预设，指定不了 `agentPreset`，所以不要用它建。盯一件事用下面的 `follow_create`，不要用 `schedule_create`：它建的任务也会出现在同一个 Web 任务列表里，每次唤醒留一条已结束的一次性（at）任务。
@@ -38,13 +39,13 @@
 
 插件 `inject` 了 `schedule` 和 `tools`，所以只在带 dsh-schedule 的宿主里加载；headless 或没装 schedule 的 profile 不会加载它。cordis 规定访问 ctx.tools 必须先 inject，隔离验证时没 inject 的写法在真实宿主上报 `cannot get property "tools" without inject`，单测的假 ctx 测不出这一点。
 
-owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `follow_create` 建任务。只有 owner 私聊的 IM 分派会话能建：插件读调用会话最近一条用户消息，来源必须是 IM、聊天必须是 owner 私聊、正文必须是 owner 最近发的那条，其它会话（Web 页面、子代理、别的群）一律拒绝并在工具结果里说明。建好后插件自己回一条确认（任务号、盯什么、多久查一次、会推什么、怎么改、怎么停），工具结果只给模型一句「已告知用户，不要再复述」，所以 owner 不会听到模型转述的第二遍。同时进行（active）的任务最多 20 个。
+owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `follow_create` 建任务。只有 owner 私聊的 IM 分派会话能建：插件读调用会话最近一条用户消息，来源必须是 IM、聊天必须是 owner 私聊、正文必须是 owner 最近发的那条，其它会话（Web 页面、子代理、别的群）一律拒绝并在工具结果里说明。建任务不建会话、不花一轮：插件落好脚本后立刻跑一次检查，把输出（前 300 字；没输出就用 `emptyNote`，脚本没跑成就说「第一次检查没跑成：…，会按间隔重试」）并进它自己发的那条确认里（盯什么、现在怎样、怎么停），工具结果只给模型一句「已告知用户，不要再复述」。任务的会话在第一次需要叫模型时才用 `taskPreset` 新建（new_once），之后的唤醒都发给这个会话。同时进行（active）的任务最多 20 个。
 
 `check` 是 `{ kind: 'script', path, args? }`（脚本必须是 `$DSH_HOME/im-push/checks/` 里的普通可执行文件，不接受符号链接逃逸；`args` 最多 16 个、每个 200 字符）或 `{ kind: 'model', question }`（每次检查都是一次模型调用，能用脚本就用脚本）。`everyMinutes`：script 型 5–1440，model 型 30–1440。`end` 是 `{ kind: 'result' }`（默认）、`{ kind: 'count', max }` 或 `{ kind: 'until', at }`。任务存在 `$DSH_HOME/im-push/jobs.json`，编号从 1 递增不复用。
 
 脚本无 shell 运行，环境变量只有 `PATH`、`HOME`、`LANG`，其余一概不继承（没有 API key、没有 DSH 的变量）。脚本里跑 git 时，插件用 `GIT_CONFIG_*` 钉住会执行命令的配置项（`core.sshCommand`、`core.gitProxy`、`credential.helper`、`core.askPass`、`gpg.program` 等），再用环境变量 `GIT_ALLOW_PROTOCOL=file:http:https:ssh` 封掉 `git://`、`ext::` 这类会触发它们的传输，`GIT_SSH_COMMAND=/usr/bin/ssh`——仓库自己的 `.git/config` 对 `core.gitProxy` 这类项先于命令级配置生效，只靠配置项钉不住。钉不住的还有仓库自己 `.git/config` 里的 `diff.external`、`remote.*.uploadpack`、`alias.*`：脚本在不受信任的仓库里跑相应的 git 子命令时它们照样执行命令，所以检查脚本只在自己写的仓库里跑 git。注意反向的一条：有写文件工具的会话可以往 `checks/` 里写脚本，脚本以宿主用户身份执行，所以这个目录只给自己信任的会话用，不要把它开放给不信任的会话或群。
 
-到点先跑脚本：输出（stdout+stderr 的 sha-256 前 16 位）没变只推进下一次检查时间，不打扰；变了或脚本失败才唤醒任务的会话叫模型判断，值得说才推（过门控，带 operationId，记事件），推送以「#n 」开头，命中规则时带原文：「#3 CI 连续红了 3 次 → 命中：连续 3 次构建失败」；model 型每次到点都叫模型。脚本连续失败只唤醒一次，之后按 2 倍指数退避（上限 6 小时）且不唤醒，成功一次清零。唤醒发出去 15 分钟会话还没轮到，就当作没醒：不计失败、不退避，下一次检查到点再试。任务自己结束时说原因：`result` 型就是命中那条推送；`count` 型推「#3 已推满 5 次，停止盯：<watch>」；`until` 型推「#3 到了 12/25，停止盯：<watch>」。owner 回「别盯了 n」「做了 n」或「没用 n」在任务进行中和已汇报时都能关闭它并记下反馈，编号不存在会回一句「没有 #n」。`follow_list` 用 owner 看得懂的中文列出进行中的任务和最近 3 条已结束的（盯着什么、多久查一次、下次什么时候、会推什么、今天推了几条），计时器只在停了的时候才提，`follow_cancel` 关任务。
+到点先跑脚本：输出（stdout+stderr 的 sha-256 前 16 位）没变只推进下一次检查时间，不打扰；变了或脚本失败才唤醒任务的会话叫模型判断，值得说才推（过门控，带 operationId，记事件），推送以「#n 」开头，不带规则后缀（命中的规则编号只记在日志 follow-report 的 op 里）：「#3 CI 连续红了 3 次」；`count` 型只数命中规则（rule ≥ 1）的推送；推送成功后工具替模型结束本轮，模型不用再回「。」；model 型每次到点都叫模型。脚本连续失败只唤醒一次，之后按 2 倍指数退避（上限 6 小时）且不唤醒，成功一次清零。唤醒发出去 15 分钟会话还没轮到，就当作没醒：不计失败、不退避，下一次检查到点再试。任务自己结束时说原因：`result` 型就是命中那条推送；`count` 型推「#3 已推满 5 次，停止盯：<watch>」；`until` 型推「#3 到了 12/25，停止盯：<watch>」。owner 回「停 n」「别盯了 n」「不盯了 n」「不要盯了 n」「做了 n」「没用 n」在任务进行中和已汇报时都能关闭它并记下反馈（回「已停 #n」或「已记下：…」）。不带编号的「停」「别盯了」「不盯了」「不要盯了」：只盯着一件事就直接关掉，回「已停 #n」；盯着几件就回「在盯的有 #2 #3，回「停 2」」。这些短句由插件直接处理，不进分派会话；编号不存在回「没有 #n」，已关闭回「#n 已经关闭了」。`follow_list` 用 owner 看得懂的中文列出进行中的任务和最近 3 条已结束的（盯着什么、多久查一次、下次什么时候、会推什么、今天推了几条），计时器只在停了的时候才提，`follow_cancel` 关任务。
 
 ## 门控与默认值
 
@@ -54,8 +55,10 @@ owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `foll
 | dailyLimit | 6 | 每天最多发 6 条（含重试） |
 | cooldownMinutes | 30 | 两条推送至少间隔 30 分钟，期间的内容进合并 |
 | maxChars | 1500 | 单条上限，超出截断并标「截断 N 字」 |
-| dailyInputTokens | 200000 | 该预设会话一天消耗的输入 token（未命中缓存部分）达到即停 |
-| maxTurnsPerDay | 12 | 该预设会话一天的 turn 数达到即停 |
+| dailyInputTokens | 200000 | 推送预设会话一天消耗的输入 token（未命中缓存部分）达到即停 |
+| maxTurnsPerDay | 12 | 推送预设会话一天的 turn 数达到即停 |
+
+预算或熔断时暂停的是目标为 `preset` 或 `taskPreset` 的 active 定时任务；建任务只要还剩一轮预算。
 
 - 定时任务的 `schedule.edit` 可能抛错（目标会话已归档或不存在）；插件逐条捕获，记 `edit-failed`，不会让宿主退出。
 超预算或连续两次被平台拒收时，插件把所有目标为该预设的 active 定时任务改成暂停（`schedule.edit`），日志里记 `pause`；次日零点（预算）或 owner 再发消息（熔断）时恢复。超预算期间每一轮都重新扫描任务列表（同一时刻只扫一遍，id 去重）。
@@ -90,7 +93,7 @@ dsh-im 会把 bot 收发的每条消息明文写进 `~/.dsh/storages/im_messages
 日志在 `$DSH_HOME/logs/im-push.jsonl`，先看最后一行 `loaded`：它带 held 条数、熔断开关、被暂停的任务数。常用查询：
 
 ```sh
-tail -1 ~/.dsh/logs/im-push.jsonl            # loaded：preset / bound / held / circuit / paused
+tail -1 ~/.dsh/logs/im-push.jsonl            # loaded：preset / taskPreset / bound / held / circuit / paused
 grep '"event":"skip"' ~/.dsh/logs/im-push.jsonl | tail -5   # 为什么没发：reason 字段
 grep -E '"event":"(circuit|budget|pause|resume)"' ~/.dsh/logs/im-push.jsonl | tail -10
 cat ~/.dsh/im-push/state.json | jq '{day, held: (.held|length), circuitOpenAt, paused}'

@@ -46,3 +46,12 @@
 - 未核实项 (b)：schedule.create 请求字段 title / prompt / timing（{kind:'at', at: ISO} 或 {kind:'after', after_seconds}）/ target（{kind:'new_once', create:{agentPreset, cwd}}、{kind:'session', sessionId}、{kind:'new', create:{…}}），第二、三个参数 actorSessionId 和 signal；返回 {id, title, prompt, timing, target, status}，new_once 的 target 里带 sessionId。隔离宿主上三种目标都跑通。
 - 未核实项 (c)：im/stored 是 emit，在入库时发，早于分派，return 值没人看；分派走的是 `im/message` waterfall（ctx.on('im/message', (event, next) => ImOutcome)）。要让「做了 n」不进分派会话，要在 im/message 监听里匹配到 reported 的 Job 时直接返回 {kind:'handled', by:'im-push'}，不调 next()。隔离 stub 直接 emit im/stored，没有分派器，所以这次没有观测到「做了 1」跑分派轮；生产行为未验证，留给下一步。
 - 隔离观测：推送 quote 的是最近一条 owner 消息（这里是「做了 1」之前的「盯着…」或反馈本身），Job 推送 quote 的是 state.inbound 而不是 Job.origin.messageKey，待定是否改。
+## 2026-12-20 DESIGN-v3：任务一轮 <1,000 inputToken，建任务只收一条
+
+- 基线：任务会话一轮 25,273 inputToken，工具定义占 69%、系统提示 25%。改法：任务判断跑在独立预设 `taskPreset`（默认 im-push-task，由预设侧裁工具），插件建任务会话与唤醒目标都用它；暂停预算任务时同时扫 `preset` 和 `taskPreset`。
+- 删首报状态机（Job.firstReport、pendingWake reason=first、首报冷却豁免）。follow_create 改为落脚本后立刻跑一次检查，输出并进插件自己发的回读；首轮脚本失败照建任务，回读说明会重试。jobs.json / state.json 升 version 2，旧文件加载时迁移，firstReport 字段丢弃。
+- follow_report 成功后调 exec.concludeTurn()：以前循环总在推送后再请求一轮，模型回「。」白花一轮。提醒正文删掉「只回复一个句号」「不要再调」「不要自己再运行脚本」和与 follow_report 参数描述重复的句子。
+- 推送正文去掉「→ 命中：<规则>」后缀，规则编号只记日志；count 型只数命中规则的推送。
+- 快捷关闭：「停」「别盯了」「不盯了」「不要盯了」带编号直接关；不带编号只盯一件也关，盯多件回「在盯的有 #2 #3，回「停 2」」。这些由插件在 im/stored 直接处理，不进分派会话。
+- 偏离设计：设计写 follow_create 时就 new_once 建任务会话；实现改为第一次需要叫模型时才建。理由：建任务那一刻不花宿主的会话配额，脚本一直没变化的任务永远不会产生会话；回读由插件直接发，不依赖会话。代价是 Job.sessionId 在第一次唤醒前为空，pauseAll 扫不到它（它也还没有 schedule 任务）。
+- 回执文案以 src/index.ts 为准：「已记下：跟进任务 #n 做完了」「已记下：跟进任务 #n 的结果没用」「已停 #n」「#n 已经关闭了」「现在没有在盯的任务」。
