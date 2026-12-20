@@ -1,21 +1,21 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { AGENT_SCOPE_SECTIONS, apply, inject, WITHDRAWN_SECTIONS } from '../src/task-preset.ts'
+import { apply, inject, trimPresentation, WITHDRAWN_SECTIONS, type Presentation } from '../src/task-preset.ts'
 
 type Section = { name: string; order: number; text: string }
 type Prompt = { getSectionOrder(name: string): number; section(section: Section): () => void; suppressRuntimeContext(): () => void }
 
-/** Root sections plus the preset layer, resolved nearest-scope-last like dsh-system-prompt. */
-function prompt(root: Section[], contexts: string[]) {
-  const layers: Section[][] = [root, []]
+/** Root sections, the preset layer and an agent layer, resolved nearest-scope-last like dsh-system-prompt, then the assemble waterfall. */
+function prompt(root: Section[], contexts: string[], agentLayer: Section[] = [], lifecycle = true) {
+  const layers: Section[][] = [root, [], agentLayer]
   let suppressed = 0
   const orders: Record<string, number> = { PLAN_POLICY: 500, TEAM_POLICY: 600, FILE_REFERENCE: 900, TOOL_PTY: 1700, TOOL_PTY_PANEL: 1710, TOOL_SESSION_QUERY: 2300, TOOL_COMPUTER_USE: 3000, DELIVERABLE_FILE_REFERENCES: 9000, HARNESS_SOURCE: 10000, WEB_SURFACE: 10100 }
   const disposers: (() => void)[] = []
-  const listeners = new Map<string, ((payload: { agent: Agent }) => unknown)[]>()
+  const waterfalls: (((a: Presentation, c: unknown, next: () => Promise<Presentation>) => Promise<Presentation>))[] = []
   const systemPrompt: Prompt = {
     getSectionOrder: (name: string) => orders[name]!,
     section(section: Section) {
-      const layer = layers[layers.length - 1]!
+      const layer = layers[1]! // registrations made through the preset's ctx land in the preset layer
       layer.push(section)
       return () => { layer.splice(layer.indexOf(section), 1) }
     },
@@ -24,81 +24,72 @@ function prompt(root: Section[], contexts: string[]) {
       return () => { suppressed-- }
     },
   }
-  type Agent = { ctx: { inject(deps: string[], body: (scope: { systemPrompt: Prompt }) => void): void } }
+  const ctx = {
+    systemPrompt,
+    effect: (body: () => () => void) => disposers.push(body()),
+    ...(lifecycle ? { on: (_event: 'system-prompt/assemble', listener: (a: Presentation, c: unknown, next: () => Promise<Presentation>) => Promise<Presentation>) => { waterfalls.push(listener); return () => { waterfalls.splice(waterfalls.indexOf(listener), 1) } } } : {}),
+  }
   return {
     disposers,
-    ctx: {
-      systemPrompt,
-      effect: (body: () => () => void) => disposers.push(body()),
-      on: (event: string, listener: (payload: { agent: Agent }) => unknown) => {
-        listeners.set(event, [...(listeners.get(event) ?? []), listener])
-        return () => { listeners.set(event, (listeners.get(event) ?? []).filter(l => l !== listener)) }
-      },
-    },
-    /** What the model reads: latest registration per name, empty text withdrawn, optional context unless suppressed. */
-    assemble: () => ({
-      sections: [...new Map(layers.flat().map(s => [s.name, s])).values()].filter(s => s.text !== '').sort((a, b) => a.order - b.order).map(s => s.text),
-      contexts: suppressed > 0 ? [] : contexts,
-    }),
-    /** A host like dsh-cua / dsh-file-reference-local: on agent/created it registers its section on the agent's own
-     * scope. The host loads before this preset, so its registration comes first and the preset's must win. */
-    createAgent(hostSections: readonly string[], presetScope = true) {
-      const own: Section[] = []
-      const agent: Agent = { ctx: { inject: (_deps, body) => body({ systemPrompt: { ...systemPrompt, section: (s: Section) => { own.push(s); return () => { own.splice(own.indexOf(s), 1) } } } }) } }
-      if (presetScope) layers.push(own)
-      for (const name of hostSections) agent.ctx.inject(['systemPrompt'], (scope) => scope.systemPrompt.section({ name, order: 1000, text: `BODY OF ${name}` }))
-      for (const l of listeners.get('agent/created') ?? []) l({ agent })
-      return { agent, own, dispose: () => { for (const l of listeners.get('agent/disposed') ?? []) l({ agent }) } }
+    ctx,
+    /** What the model reads after the waterfall. */
+    assemble: async () => {
+      const merged = [...new Map(layers.flat().map(s => [s.name, s])).values()].filter(s => s.text !== '').sort((a, b) => a.order - b.order)
+      const assembly: Presentation = { sections: merged.map(({ name, text }) => ({ name, text })), contexts: suppressed > 0 ? [] : contexts, variables: {} }
+      let chain = async () => assembly
+      for (const w of [...waterfalls].reverse()) { const inner = chain; chain = () => w(assembly, {}, inner) }
+      return chain()
     },
   }
 }
 
 const body = (name: string) => `BODY OF ${name}`
-const root = (names: readonly string[]): Section[] => [
-  { name: 'harness:identity', order: -1000, text: 'You are an AI agent powered by DeepSeek Harness.' },
-  { name: 'deployment:persona-prefix', order: 0, text: 'You are a coding agent.' },
-  ...names.map(name => ({ name, order: 1000, text: body(name) })),
-]
-test('withdraws every listed section and keeps the identity sentence', () => {
-  const names = WITHDRAWN_SECTIONS.map(s => s.name)
-  const p = prompt(root(names), ['Current working directory: /x.'])
+const names = WITHDRAWN_SECTIONS.map(s => s.name)
+const texts = async (p: ReturnType<typeof prompt>) => (await p.assemble()).sections.map(s => s.text)
+
+test('without the plugin every listed section reaches the model', async () => {
+  const p = prompt([{ name: 'harness:identity', order: -1000, text: 'You are an AI agent.' }, ...names.map(name => ({ name, order: 1000, text: body(name) }))], ['ctx'])
+  for (const name of names) assert.ok((await texts(p)).includes(body(name)), name)
+  assert.deepEqual((await p.assemble()).contexts, ['ctx'])
+})
+
+test('withdraws every listed section, keeps other sections and the identity sentence, suppresses runtime context', async () => {
+  const p = prompt([{ name: 'harness:identity', order: -1000, text: 'You are an AI agent.' }, ...names.map(name => ({ name, order: 1000, text: body(name) })), { name: 'tool:other', order: 50, text: 'OTHER' }], ['ctx'])
+  apply(p.ctx)
   assert.equal(inject.join(), 'systemPrompt')
-  // Control: without the plugin every one of them reaches the model.
-  for (const name of names) assert.ok(p.assemble().sections.includes(body(name)), name)
-  apply(p.ctx)
-  const { sections, contexts } = p.assemble()
-  for (const name of names) assert.ok(!sections.includes(body(name)), name)
-  assert.deepEqual(sections, ['You are an AI agent powered by DeepSeek Harness.', 'You are a coding agent.'])
-  assert.deepEqual(contexts, [])
+  assert.deepEqual(await texts(p), ['You are an AI agent.', 'OTHER'])
+  assert.deepEqual((await p.assemble()).contexts, [])
 })
 
-test('each override is released with the preset scope', () => {
-  const p = prompt(root(['team:policy']), ['ctx'])
+test('a section the host registers on the agent\'s own scope is dropped by the assemble waterfall, whatever the listener order', async () => {
+  const p = prompt([{ name: 'harness:identity', order: -1000, text: 'You are an AI agent.' }], [], [
+    { name: 'computer-use:dsh-cua', order: 3000, text: 'macOS: accessibility tree operations …' },
+    { name: 'context:file-reference', order: 900, text: body('context:file-reference') },
+    { name: 'tool:other', order: 50, text: 'OTHER' },
+  ])
   apply(p.ctx)
-  assert.equal(p.disposers.length, WITHDRAWN_SECTIONS.length + 1)
+  assert.deepEqual(await texts(p), ['You are an AI agent.', 'OTHER'])
+})
+
+test('the waterfall registration is released with the preset scope', async () => {
+  const p = prompt([], [], [{ name: 'computer-use:dsh-cua', order: 3000, text: body('computer-use:dsh-cua') }])
+  apply(p.ctx)
+  assert.equal(p.disposers.length, WITHDRAWN_SECTIONS.length + 2)
+  assert.deepEqual(await texts(p), [])
   for (const dispose of p.disposers) dispose()
-  const { sections, contexts } = p.assemble()
-  assert.ok(sections.includes(body('team:policy')))
-  assert.deepEqual(contexts, ['ctx'])
+  assert.deepEqual(await texts(p), [body('computer-use:dsh-cua')])
 })
 
-test('a section a host plugin registers on the agent\'s own scope is withdrawn there too, before the first prompt is assembled', () => {
-  const p = prompt(root(WITHDRAWN_SECTIONS.map(s => s.name)), [])
-  apply(p.ctx)
-  const a = p.createAgent(AGENT_SCOPE_SECTIONS)
-  // No tick: the first prompt is assembled right after agent/created (v3-e2e measured 16,679 CUA characters
-  // reaching step 1 when this registration was deferred).
-  assert.deepEqual(p.assemble().sections.filter(s => s.startsWith('BODY OF ')), [], 'withdrawn on the agent scope at once')
-  assert.equal(a.own.filter(s => s.text === '' && AGENT_SCOPE_SECTIONS.includes(s.name)).length, AGENT_SCOPE_SECTIONS.length, 'registered through agent.ctx')
-  assert.deepEqual(AGENT_SCOPE_SECTIONS.map(body), ['BODY OF context:file-reference', 'BODY OF computer-use:dsh-cua'])
+test('trimPresentation leaves an assembly without listed sections as it was and copies the rest', () => {
+  const untouched: Presentation = { sections: [{ name: 'tool:other', text: 'OTHER' }], contexts: [1], variables: { a: 'b' } }
+  assert.equal(trimPresentation(untouched), untouched)
+  const trimmed = trimPresentation({ ...untouched, sections: [...untouched.sections, { name: 'team:policy', text: '' }, { name: 'tool:pty', text: 'x' }] })
+  assert.deepEqual(trimmed, untouched)
+  assert.equal(untouched.sections.length, 1)
 })
 
-test('without an agent lifecycle only the preset layer withdraws', () => {
-  const p = prompt(root(AGENT_SCOPE_SECTIONS), [])
+test('without scope events only the preset layer withdraws', async () => {
+  const p = prompt([], [], [{ name: 'computer-use:dsh-cua', order: 3000, text: body('computer-use:dsh-cua') }], false)
   apply(p.ctx)
-  const bare = prompt(root(AGENT_SCOPE_SECTIONS), [])
-  const { on: _on, ...ctx } = bare.ctx
-  apply(ctx as unknown as typeof bare.ctx)
-  bare.createAgent(AGENT_SCOPE_SECTIONS)
-  assert.deepEqual(bare.assemble().sections.filter(s => s.startsWith('BODY OF ')).sort(), AGENT_SCOPE_SECTIONS.map(body).sort(), 'the host\'s agent-scope registration still wins there: the preset layer alone is not enough')
+  assert.deepEqual(await texts(p), [body('computer-use:dsh-cua')])
 })

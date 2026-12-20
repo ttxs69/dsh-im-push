@@ -1,17 +1,17 @@
 /**
+/**
  * Preset-scoped prompt trimmer for task sessions (DESIGN-v3 1.2).
  *
- * Mounted as a child plugin of an agent preset. A preset revision is the parent
- * scope of every Agent bound to it, so a same-named section registered here is
- * nearer than the root one and wins; empty text withdraws the instruction.
+ * Mounted as a child plugin of an agent preset. Two layers, because the host registers the same
+ * sections at different scopes:
  *
- * Two host plugins (dsh-cua, dsh-file-reference-local) go further: on
- * `agent/created` they register `computer-use:dsh-cua` and
- * `context:file-reference` on `agent.ctx`, the agent's own scope, which is nearer
- * than this preset. In that scope the latest registration wins, and this plugin
- * is mounted after them, so it registers the same empty sections on `agent.ctx`
- * too, synchronously on agent/created: the first prompt is assembled right after that event.
- * The override lives and dies with the agent.
+ * 1. Preset scope: same-named empty sections withdraw the root registrations that sit above the
+ *    preset (dsh-system-prompt: nearest scope wins, empty text withdraws).
+ * 2. The `system-prompt/assemble` waterfall, scope-filtered to agents bound to this preset: drops
+ *    every listed section from the assembled presentation, whatever scope it came from. This is what
+ *    removes `computer-use:dsh-cua` and `context:file-reference`, which dsh-cua and
+ *    dsh-file-reference-local register on `agent.ctx` (nearer than the preset) on agent/created;
+ *    their listener order relative to this plugin is not something to depend on.
  */
 export const name = 'task-preset'
 
@@ -24,12 +24,19 @@ export interface ContextLike {
     suppressRuntimeContext(): () => void
   }
   effect(body: () => () => void): unknown
-  /** Scope filter for `agent/created` / `agent/disposed`; absent in a host that gives the preset no agent lifecycle. */
-  on?(event: 'agent/created' | 'agent/disposed', listener: (payload: { agent: AgentLike }) => void): () => void
+  /** Scope-filtered `system-prompt/assemble` waterfall; absent in a host that gives the preset no scope events. */
+  on?(event: 'system-prompt/assemble', listener: (assembly: Presentation, context: unknown, next: () => Promise<Presentation>) => Promise<Presentation>): () => void
 }
 
-export interface AgentLike {
-  ctx: { inject(deps: string[], body: (scope: { systemPrompt: ContextLike['systemPrompt'] }) => void): unknown }
+export interface AssembledSectionLike {
+  name: string
+  text: string
+}
+
+export interface Presentation {
+  sections: AssembledSectionLike[]
+  contexts: unknown[]
+  variables: Record<string, unknown>
 }
 
 /** One root section a task session does not need: its runtime name and its central order slot. */
@@ -46,26 +53,20 @@ export const WITHDRAWN_SECTIONS: readonly { readonly name: string; readonly orde
   { name: 'app:web-surface', order: 'WEB_SURFACE' },
 ]
 
-/** Sections a host plugin re-registers on the agent's own scope; withdrawn there as well. */
-export const AGENT_SCOPE_SECTIONS: readonly string[] = ['context:file-reference', 'computer-use:dsh-cua']
+const WITHDRAWN_NAMES: ReadonlySet<string> = new Set(WITHDRAWN_SECTIONS.map(s => s.name))
+
+/** Sections removed from an assembled presentation, wherever they were registered. */
+export function trimPresentation(assembly: Presentation): Presentation {
+  if (!assembly.sections.some(s => WITHDRAWN_NAMES.has(s.name))) return assembly
+  return { ...assembly, sections: assembly.sections.filter(s => !WITHDRAWN_NAMES.has(s.name)) }
+}
 
 /** The host calls this with the preset scope. Every registration goes through ctx.effect. */
 export function apply(ctx: ContextLike): void {
-  const empty = (systemPrompt: ContextLike['systemPrompt'], names: readonly string[]) => {
-    for (const { name: section, order } of WITHDRAWN_SECTIONS) {
-      if (!names.includes(section)) continue
-      systemPrompt.section({ name: section, order: systemPrompt.getSectionOrder(order), text: '' })
-    }
-  }
   for (const { name: section, order } of WITHDRAWN_SECTIONS) {
     ctx.effect(() => ctx.systemPrompt.section({ name: section, order: ctx.systemPrompt.getSectionOrder(order), text: '' }))
   }
   ctx.effect(() => ctx.systemPrompt.suppressRuntimeContext())
-  // Synchronous on purpose: the first prompt is assembled right after agent/created, so a deferred
-    // registration misses step 1. This plugin loads after the host plugins that register the same
-    // sections on the agent's scope (dsh-cua, dsh-file-reference-local), and within one scope the
-    // latest registration wins.
-  ctx.on?.('agent/created', ({ agent }) => {
-    agent.ctx.inject(['systemPrompt'], (scope) => empty(scope.systemPrompt, AGENT_SCOPE_SECTIONS))
-  })
+  const on = ctx.on?.bind(ctx)
+  if (on) ctx.effect(() => on('system-prompt/assemble', async (_assembly, _context, next) => trimPresentation(await next())))
 }
