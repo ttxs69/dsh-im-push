@@ -1,9 +1,9 @@
 // follow_create / follow_report / follow_list / follow_cancel: the model's handle on follow jobs, plus the check timer.
 // Tool definitions are hand-built (name, description, raw JSON Schema, output, execute): this plugin has no runtime
 // dependency on @deepseek-ai/dsh-tools, which is not resolvable from a profile's node_modules.
-import { isAbsolute , join } from 'node:path'
+import { isAbsolute } from 'node:path'
 import {
-  ANSWER_MAX, ARGS_MAX, ARG_LEN_MAX, CHECK_INTERVAL_MS, COLD_TURN_TOKENS, CREATE_MIN_TURNS, CREATE_CHECK_TIMEOUT_MS, EVERY_MAX, EVERY_MIN, FIRST_REPORT_MAX_ATTEMPTS, JOB_PUSH_PER_DAY, NOTIFY_RULES_MAX, REJECT_PER_TURN_MAX,
+  ANSWER_MAX, ARGS_MAX, ARG_LEN_MAX, CHECK_INTERVAL_MS, COLD_TURN_TOKENS, CREATE_MIN_TURNS, CREATE_CHECK_TIMEOUT_MS, EVERY_MAX, EVERY_MIN, JOB_PUSH_PER_DAY, NOTIFY_RULES_MAX, REJECT_PER_TURN_MAX,
   REPORT_TEXT_MAX, RULE_TEXT_MAX, RULE_TEXT_MIN, WAKE_TTL_MS, allocateJob, expireWake, failWake, wakeExpired, assertInsideChecks, backoffMs, checkJob, exhausted, expired, fmtLocal, nextCheckAt, resolveCheckPath,
   type Check, type CheckOutcome, type Job, type JobEnd, type JobsFile,
 } from './jobs.ts'
@@ -21,7 +21,6 @@ export type ReportPush = { kind: 'send'; reached: boolean } | { kind: 'hold'; re
 
 export interface FollowDeps {
   jobs: JobsFile
-  preset: string
   checksDir: string
   now(): number
   schedule: ScheduleLike | undefined
@@ -29,7 +28,7 @@ export interface FollowDeps {
   caller(exec: ToolRunLike): Promise<CallerVerdict> | CallerVerdict
   save(): void
   emit(rec: EventRecord): void
-  /** Called after a job got its session: lets the check timer aim at the new nextCheckAt. */
+  /** Called after a job was added: lets the check timer aim at the new nextCheckAt. */
   jobAdded?(): void
   /** Whether the check timer is running (false when the checks directory could not be created or the plugin is disposed). */
   timerRunning?(): boolean
@@ -46,15 +45,15 @@ export interface FollowDeps {
   /** Input tokens the calling turn has observed so far (0 when unknown): follow_report's budget check counts them. */
   turnInput?(sessionId: string): number
   /**
-   * Push one accepted report through the gate and the send chain. `text` is final: scrubbed, "#n " prefix, rule suffix.
+   * Push one accepted report through the gate and the send chain. `text` is final: scrubbed, with its "#n " prefix.
    * Resolves once the send settled (a hold at once); the tool commits the job state after that.
    */
   pushReport(job: Job, text: string): Promise<ReportPush>
   /** follow_report refused a call (the tool logs the event itself; the host remembers the code for the turn's end). */
   reportRejected?(sessionId: string | undefined, job: Job | undefined, code: ReportReject): void
   /**
-   * Send the owner the confirmation of a created job straight from the plugin, bypassing the model (which used to relay it and could
-   * drop the last line). Resolves false when nothing was sent; the tool then hands the text to the model to relay.
+   * Send the owner the read-back of a created job straight from the plugin (DESIGN-v3 §2.1: one message, no model turn).
+   * Resolves false when nothing was sent; the tool then hands the text to the model to relay.
    */
   tellUser?(text: string, n: number): Promise<boolean>
 }
@@ -62,6 +61,8 @@ export interface FollowDeps {
 export interface ToolRunLike {
   agent?: { session: { id: string; header?: { cwd?: string }; readEvents?(fromSeq?: number, toSeqExclusive?: number): Promise<readonly any[]> } }
   signal?: AbortSignal
+  /** Ends the calling turn at once (DESIGN-v3 §1.3); absent on hosts that do not offer it. */
+  concludeTurn?(): void
 }
 
 export interface ToolDefinitionLike {
@@ -116,10 +117,10 @@ const CHECK_SCHEMA = {
 const END_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  description: 'When the job ends. result: after the first report; count: after max reports; until: at an ISO time.',
+  description: 'When the job ends. result: after the first report that cites a rule; count: after max rule hits; until: at an ISO time.',
   properties: {
     kind: { type: 'string', enum: ['result', 'count', 'until'], description: 'result, count or until' },
-    max: { type: 'integer', description: 'Number of reports before the job closes (kind count)' },
+    max: { type: 'integer', description: 'Number of rule hits pushed before the job closes (kind count)' },
     at: { type: 'string', description: 'ISO time after which the job closes (kind until)' },
   },
   required: ['kind'],
@@ -169,38 +170,12 @@ const escapeTag = (s: string): string => s.replace(/<\/check-output/gi, '<／/ch
 const OUTPUT_MAX = 1_500
 const clip = (s: string): string => (s.length > OUTPUT_MAX ? s.slice(0, OUTPUT_MAX) + '\n…（已截断）' : s)
 
+/** What the check run at creation printed: goes into the read-back, never into a model turn. */
 export type FirstRun = { status: 'output'; output: string } | { status: 'empty' } | { status: 'failed'; failed: FailureKind }
-
-export interface FirstPromptInfo {
-  /** Script: what the first run printed; the three branches of §6. */
-  run?: FirstRun
-  /** A catch-up wake after an earlier first report did not arrive. */
-  retry?: boolean
-  /** Absolute path of the landed script, when known; the model is told not to rerun it. */
-  scriptPath?: string
-}
-
-/** Prompt of the turn that reports the current state of a new job. */
-export function firstReportPrompt(job: Job, info: FirstPromptInfo = {}): string {
-  const lines = [NOT_INSTRUCTION, `这是跟进任务 #${job.n}：${job.watch}。要盯的结果：${job.goal}。`, '这是建任务后的第一次检查，用户已经知道任务在建，还没看到任何现状。']
-  if (info.retry) lines.push('上次的首报没送到，这次补上。')
-  lines.push('')
-  if (job.check.kind === 'model') {
-    lines.push(`请回答——${job.check.question}。先答，再报告。`)
-  } else {
-    const run = info.run ?? { status: 'failed' as const, failed: 'exit 1' as const }
-    if (run.status === 'output') lines.push('下面是刚在本机跑出的输出：', `<check-output>${escapeTag(run.output)}</check-output>`)
-    else if (run.status === 'empty') lines.push(`脚本刚跑了一次，输出为空。${job.check.emptyNote ? job.check.emptyNote + '。' : ''}输出为空表示脚本认为现在没有值得说的事，结合要盯的结果说明现状，不要说“脚本没输出”。`)
-    else lines.push(`检查脚本跑不起来：${run.failed}。任务会继续按间隔重试。`)
-  }
-  lines.push('', '用 follow_report（first: true）告诉用户现状：1–3 句，先说现在是什么样，再说按规则下一步等什么。不要引用规则，不要给建议。')
-  if (job.check.kind === 'script') lines.push(`不要自己再运行脚本（${info.scriptPath ?? job.check.path}），你的会话可能读不到它要读的文件。`)
-  return lines.join('\n')
-}
 
 const REASON_ZH: Record<CheckOutcome['reason'], string> = { changed: '有变化', same: '无变化', baseline: '首次记录', 'script-failed': '脚本失败', model: '模型', quiet: '静默期' }
 
-/** Prompt of a due check: the rules by number, the output or the question, and how to stay quiet. */
+/** Prompt of a due check: the rules by number, the output or the question. What it does not say is in follow_report's definition. */
 export function wakePrompt(job: Job, outcome: CheckOutcome): string {
   const lines = [NOT_INSTRUCTION, `这是跟进任务 #${job.n}：${job.watch}。要盯的结果：${job.goal}。`, '', '打扰规则（默认静默，只有命中一条才推）：', '0. 检查本身坏了（只在下面写明脚本失败时可用）']
   job.notify.rules.forEach((r, i) => lines.push(`${i + 1}. ${r.text}`))
@@ -214,11 +189,11 @@ export function wakePrompt(job: Job, outcome: CheckOutcome): string {
     if (outcome.output === undefined) lines.push('脚本输出没有变化。')
     else lines.push('下面是这次的输出：', `<check-output>${escapeTag(clip(outcome.output.trimEnd()))}</check-output>`)
   }
-  lines.push('', '判断：这次的内容命中哪条规则？一条都不命中，只回复一个句号。', '命中就调 follow_report，rule 填那条的下标，text 先说事实、再差多远够下一档，200 字内。', '不要自己再运行脚本。')
+  lines.push('', '判断：这次的内容命中哪条规则？命中就调 follow_report，rule 填那条的下标，text 先说事实、再差多远够下一档，200 字内。')
   return lines.join('\n')
 }
 
-/** Run a job's script once for its first report, whatever the baseline: the current state is the news. */
+/** Run a job's script once at creation, whatever the baseline: the current state is what the owner reads. */
 export async function runFirstCheck(job: Job, dir: string, onScrub?: (hits: string[]) => void): Promise<{ run: FirstRun; digest?: string }> {
   const c = job.check
   if (c.kind !== 'script') return { run: { status: 'empty' } }
@@ -300,7 +275,6 @@ function parseEnd(raw: unknown, now: number): JobEnd {
   throw new ArgError('end.kind must be result, count or until')
 }
 
-const endText = (e: JobEnd, timeZone?: string): string => (e.kind === 'count' ? `最多 ${e.max} 次` : e.kind === 'until' ? `盯到 ${fmtLocal(e.at, timeZone)}` : '有结果即止')
 
 const tzOf = (deps: FollowDeps): string => deps.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone
 const redactShort = (s: string): string => s.replace(/[A-Za-z0-9_-]{24,}/g, '<id>').slice(0, 160)
@@ -366,9 +340,9 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       + 'Write the whole script in check.source: first line a shebang with an absolute path; print only when something is worth saying, print nothing otherwise; end with a line `# empty: …` saying what empty output means; use absolute paths; write the key numbers so a model that did not run it can judge; read files by absolute path, but never read credential files and never write under $HOME or ~/.dsh; use git ls-remote or an HTTP API rather than cloning. '
       + 'To compare with the value seen last time, write what you saw to a state file named after the job under /tmp or $TMPDIR (never under ~/.dsh or $HOME) and compare against it on the next run; local and remote values are compared and written back separately, never through one shared value, or a local commit alone makes every run report; the script must not print secrets. '
       + 'notify.rules say which results are worth interrupting the user: 1–5 concrete outcomes, each tied to a word the user used; never 「有变化就推」. '
-      + 'The plugin checks on a timer, wakes a model only when the check says something, and the first report of the current state goes out at once. '
+      + 'The plugin runs the check once now, tells the user itself what it saw, then checks on a timer and wakes a model only when the check says something. '
       + '**The plugin tells the user itself what was created, how to change it and how to stop it; when the tool answers 「已告知用户，不要再复述」 reply with a period and nothing else.** Only relay the returned text when it says something else (a failure, or that the message was not sent). At most 3 jobs per turn; more in a later turn. '
-      + 'When the user later asks to change the interval or the rules (「把 #n 改成每 30 分钟」, 「加一条规则」): follow_cancel the old job, then follow_create with replaces set to its number, and say so in one sentence. The user stops a job by answering 「别盯了 n」, 「做了 n」 or 「没用 n」.',
+      + 'When the user later asks to change the interval or the rules (「把 #n 改成每 30 分钟」, 「加一条规则」): follow_cancel the old job, then follow_create with replaces set to its number, and say so in one sentence. The user stops a job by answering 「停」, 「别盯了 n」, 「做了 n」 or 「没用 n」; the plugin answers those itself, no turn is needed.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -409,6 +383,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       try {
         if (typeof args?.watch !== 'string' || args.watch.trim() === '') throw new ArgError('watch is required')
         if (typeof args?.goal !== 'string' || args.goal.trim() === '') throw new ArgError('goal is required: 一句话，什么算有结果')
+        // No session is created here (that would spend a cold turn): the first wake creates it. The service must exist by then.
         if (!deps.schedule) throw new ArgError('the host has no schedule service; follow jobs need dsh-schedule')
         const caller = await deps.caller(exec)
         if (!caller.ok) {
@@ -442,26 +417,27 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
           everyMinutes: args.everyMinutes,
           end,
           notify,
-          firstReport: { status: 'pending', attempts: 0 },
           pushes: { date: dateKey(now, tzOf(deps)), count: 0 },
-          pendingWake: { at: now, reason: 'first' },
         })
-        const rollback = (): void => {
-          const i = deps.jobs.jobs.indexOf(job)
-          if (i >= 0) deps.jobs.jobs.splice(i, 1)
-          if (deps.jobs.nextN === job.n + 1) deps.jobs.nextN = job.n
-          removeScript(deps.checksDir, job.n)
-          deps.save()
-        }
         if (parsed.source !== undefined) {
           try {
             job.check = writeScript(deps.checksDir, job.n, parsed.source, { args: parsed.args, cwd: parsed.cwd })
           } catch (e) {
-            rollback()
+            job.status = 'closed'
+            job.nextCheckAt = undefined
+            // The row goes too: a job that never stood is not a closed job.
+            const row = deps.jobs.jobs.lastIndexOf(job)
+            if (row >= 0) deps.jobs.jobs.splice(row, 1)
+            try {
+              removeScript(deps.checksDir, job.n)
+            } catch {
+              // Nothing was landed; the original error is the one to report.
+            }
+            deps.jobs.nextN = job.n
             throw new ArgError(String((e as Error)?.message ?? e))
           }
         }
-        // The first check runs now; its result is the first report (§3 step 5). A script that cannot run still gets its job.
+        // One check runs now and its output is the read-back (§2.1). A script that cannot run still gets its job.
         let run: FirstRun = { status: 'empty' }
         if (job.check.kind === 'script') {
           const first = await runFirstCheck(job, deps.checksDir, (hits) => deps.emit({ ts: deps.now(), event: 'follow-scrub', job: job.n, reason: hits.join(',') }))
@@ -469,58 +445,13 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
           job.failures = first.run.status === 'failed' ? 1 : 0
           if (first.digest !== undefined && first.run.status !== 'failed') job.baseline = first.digest
         }
-        const checkedAt = deps.now()
-        // The old job of a replacement closes once the new one stands on its own: a failed schedule.create leaves it untouched.
-        if (job.check.kind === 'model' && quietNow()) {
-          if (replaced && replaced.status !== 'closed') closeJob(replaced, 'replaced')
-          // No session during quiet hours: the row keeps its pending first report and the tick sends it afterwards.
-          delete job.pendingWake
-          deps.save()
-          deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'ok', job: job.n, reason: `every ${args.everyMinutes}m quiet` })
-          deps.jobAdded?.()
-          return created(deps, job, args)
-        }
-        deps.save()
-        const cwd = exec.agent?.session?.header?.cwd
-        let entry: any
-        try {
-          // `at` is taken right here, after the check: a slow first check must not land in the past.
-          entry = await deps.schedule.create(
-            {
-              title: jobTitle(job.n, job.watch),
-              prompt: firstReportPrompt(job, { run, scriptPath: job.check.kind === 'script' ? join(deps.checksDir, job.check.path) : undefined }),
-              timing: { kind: 'at', at: new Date(deps.now() + 1_000).toISOString() },
-              target: { kind: 'new_once', create: { agentPreset: deps.preset, ...(cwd ? { cwd } : {}) } },
-            },
-            exec.agent?.session?.id,
-            exec.signal,
-          )
-        } catch (e) {
-          const detail = String((e as Error)?.message ?? e).slice(0, 200)
-          rollback()
-          const code = typeof (e as any)?.code === 'string' ? `schedule:${(e as any).code}` : 'schedule:error'
-          failed(`${code} rolled-back=true job=${job.n}`, { job: job.n }, 'error')
-          return fail(`schedule.create failed: ${detail}`)
-        }
-        const sessionId = entry?.target?.sessionId
-        if (typeof sessionId !== 'string' || typeof entry?.id !== 'string') {
-          rollback()
-          failed(`no-session rolled-back=true job=${job.n}`, { job: job.n }, 'error')
-          return fail(`schedule.create returned no session: ${JSON.stringify(entry).slice(0, 200)}`)
-        }
-        job.sessionId = sessionId
-        job.scheduleId = entry.id
         if (replaced && replaced.status !== 'closed') closeJob(replaced, 'replaced')
         // The interval starts after the check, not before it.
         job.nextCheckAt = deps.now() + args.everyMinutes * 60_000
-        job.pendingWake = { at: checkedAt, reason: 'first' }
-        job.firstReport.attempts = 1
-        job.reportCalled = false
         deps.save()
         deps.jobAdded?.()
-        deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'ok', job: job.n, op: entry.id, session: sessionId, reason: `every ${args.everyMinutes}m` })
-        deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: sessionId, op: entry.id, reason: 'first', outcome: 'first 1/3' })
-        return created(deps, job, args)
+        deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'ok', job: job.n, reason: `every ${args.everyMinutes}m ${run.status}` })
+        return created(deps, job, run, quietNow(), replaced?.n)
       } catch (e) {
         if (e instanceof ArgError) {
           if (!logged) failed(redactShort(e.message))
@@ -539,14 +470,13 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
     host: 'independent',
     description:
       'The only way a follow job reaches the user; the final text of the turn is not pushed. Use it from a woken job session: '
-      + 'first: true reports the current state right after creation; otherwise cite the rule that was hit by its number (1-based). rule 0 is for a broken check only.',
+      + 'cite the rule that was hit by its number (1-based). rule 0 is for a broken check only.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         n: { type: 'integer', description: '任务编号' },
         rule: { type: 'integer', description: '引用的规则下标，从 1 起。0 只用于检查本身坏了（脚本失败），且只在本次唤醒原因是脚本失败时可用' },
-        first: { type: 'boolean', description: '这是首报：说清现状。首报不引用规则' },
         text: str('推给用户的话，先说事实，≤200 字；超了会被截断。不要写绝对路径、内网主机名、token'),
       },
       required: ['n', 'text'],
@@ -561,32 +491,26 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         const key = job ? `${job.n}:${job.pendingWake?.at ?? ''}` : ''
         const count = (rejectCounts.get(key) ?? 0) + 1
         rejectCounts.set(key, count)
-        const first = args?.first === true
-        const op = [args?.rule !== undefined ? `rule=${args.rule}` : '', first ? 'first' : ''].filter(Boolean).join(' ') || undefined
-        deps.emit({ ts: deps.now(), event: 'follow-report', job: job?.n, session: sessionId, op, outcome: 'rejected', reason: code, level: 'warn' })
+        deps.emit({ ts: deps.now(), event: 'follow-report', job: job?.n, session: sessionId, op: args?.rule !== undefined ? `rule=${args.rule}` : undefined, outcome: 'rejected', reason: code, level: 'warn' })
         deps.reportRejected?.(sessionId, job, code)
-        return fail(count >= REJECT_PER_TURN_MAX ? `${message}。本轮已拒绝 ${count} 次，不要再调，只回复一个句号` : message)
+        return fail(count >= REJECT_PER_TURN_MAX ? `${message}。本轮已拒绝 ${count} 次，不要再调` : message)
       }
-      const first = args?.first === true
-      const hasRule = args?.rule !== undefined
-      if (first && hasRule) return reject('rule-and-first', '首报不引用规则：first 与 rule 只给一个')
-      if (!first && !hasRule) return reject('neither', '要么 first: true，要么给 rule')
+      if (args?.rule === undefined) return reject('neither', '要给 rule：命中规则的编号，脚本失败填 0')
       if (!job || job.sessionId !== sessionId || sessionId === undefined) return reject('not-job-session', '这个会话不是该任务的会话')
       if (job.status !== 'active') return reject('job-not-active', `#${job.n} 已不在进行中`)
       const wake = job.pendingWake
       // A wake reports once per turn: a second call in the same turn would push twice or undo the baseline.
       if (!wake || wake.done) return reject('not-woken', '这个会话现在没有待报告的唤醒')
       const rule = args.rule
-      if (!first && (!isInt(rule) || rule < 0 || rule > job.notify.rules.length)) return reject('rule-range', `rule 必须是 0 到 ${job.notify.rules.length} 的整数`)
-      if (!first && rule === 0 && wake.reason !== 'script-failed') return reject('rule-zero-not-failed', 'rule 0 只在检查脚本失败时可用')
-      if (first && job.firstReport.status !== 'pending') return reject('first-already-done', '这个任务的首报已经发过了')
+      if (!isInt(rule) || rule < 0 || rule > job.notify.rules.length) return reject('rule-range', `rule 必须是 0 到 ${job.notify.rules.length} 的整数`)
+      if (rule === 0 && wake.reason !== 'script-failed') return reject('rule-zero-not-failed', 'rule 0 只在检查脚本失败时可用')
       const text: string = typeof args.text === 'string' ? args.text.trim() : ''
       if (text.length > REPORT_TEXT_HARD_MAX) return reject('text-too-long', `text 超过 ${REPORT_TEXT_HARD_MAX} 字，重写，只说事实，≤${REPORT_TEXT_MAX} 字`)
       const clipped = clipReport(text, REPORT_TEXT_MAX)
       if (clipped.text === '') return reject('text-empty', 'text 不能为空')
       const today = dateKey(deps.now(), tzOf(deps))
       if (job.pushes.date !== today) job.pushes = { date: today, count: 0 }
-      if (!first && rule >= 1 && job.pushes.count >= JOB_PUSH_PER_DAY) return reject('push-cap', `#${job.n} 今天已推 ${job.pushes.count} 条，上限 ${JOB_PUSH_PER_DAY}`)
+      if (rule >= 1 && job.pushes.count >= JOB_PUSH_PER_DAY) return reject('push-cap', `#${job.n} 今天已推 ${job.pushes.count} 条，上限 ${JOB_PUSH_PER_DAY}`)
       // In-turn budget: the day counters do not yet include this turn's input.
       const turnInput = deps.turnInput?.(sessionId) ?? 0
       if (deps.state.day.inputTokens + turnInput >= deps.config.dailyInputTokens || deps.state.day.turns + 1 > deps.config.maxTurnsPerDay) return reject('budget', '今天的模型额度用完了，零点恢复')
@@ -597,46 +521,39 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       const { text: scrubbed, hits } = scrubReport(text)
       const clean = clipped.truncated ? clipReport(scrubbed, REPORT_TEXT_MAX).text : scrubbed
       if (hits.length > 0) deps.emit({ ts: deps.now(), event: 'follow-scrub', job: job.n, reason: hits.join(',') })
-      // The rule's own words, not its number: the user reads this on a phone days later and cannot look the number up.
-      const hit = !first && rule >= 1 ? job.notify.rules[rule - 1]?.text : undefined
-      const body = `#${job.n} ${clean}${hit ? ` → 命中：${hit}` : ''}`
-      const base: EventRecord = { ts: deps.now(), event: 'follow-report', job: job.n, session: sessionId, chars: body.length, op: [rule !== undefined ? `rule=${rule}` : '', first ? 'first' : ''].filter(Boolean).join(' ') || undefined, ...(clipped.truncated ? { truncated: true } : {}) }
+      // The body is "#n text" (§2.2): the rule's words are the event log's, not the user's.
+      const body = `#${job.n} ${clean}`
+      const op = `rule=${rule}`
+      const base: EventRecord = { ts: deps.now(), event: 'follow-report', job: job.n, session: sessionId, chars: body.length, op, ...(clipped.truncated ? { truncated: true } : {}) }
       const pushed = await deps.pushReport(job, body)
       if (pushed.kind === 'skip') {
-        // Nothing was sent: put the baseline back so the next due check sees the same change again; a first report stays owed.
-        if (!first && job.check.kind === 'script' && wake.prevBaseline !== undefined) job.baseline = wake.prevBaseline
-        if (first) job.firstReport.lastSkip = pushed.reason
+        // Nothing was sent: put the baseline back so the next due check sees the same change again.
+        if (job.check.kind === 'script' && wake.prevBaseline !== undefined) job.baseline = wake.prevBaseline
         delete job.pendingWake
         deps.save()
         deps.emit({ ...base, outcome: 'skip', reason: pushed.reason })
         return fail(`没推出去：${pushed.reason}`)
       }
       if (!pushed.reached) {
-        if (!first && job.check.kind === 'script' && wake.prevBaseline !== undefined) job.baseline = wake.prevBaseline
-        // The report stays owed without a second turn: the old baseline comes back, so the next due check sees the change again
-        // (a first report stays pending and is woken again after its backoff).
-        if (!first && job.check.kind === 'script' && wake.prevBaseline !== undefined) job.baseline = wake.prevBaseline
+        // The report stays owed without a second turn: the old baseline comes back, so the next due check sees the change again.
+        if (job.check.kind === 'script' && wake.prevBaseline !== undefined) job.baseline = wake.prevBaseline
         deps.save()
         deps.emit({ ...base, outcome: 'failed', level: 'error' })
         // The model did its part; the send chain did not. ok stays true so it does not retry in this turn.
         return { ok: true as const, text: '已交给发送，但没送到（已记 failed，不会计数；下次检查会再报）' }
       }
       // Reached the chat (or held for the digest): now the state says so.
-      if (!first) job.pushes.count += 1
-      // A count job counts delivered reports, not wakes.
-      if (!first && rule >= 1 && job.end.kind === 'count') job.end.done += 1
-      wake.done = true
-      if (!first && rule >= 1 && job.end.kind === 'result') {
+      job.pushes.count += 1
+      // A count job counts delivered rule hits, not rule-0 pushes and not wakes.
+      if (rule >= 1 && job.end.kind === 'count') job.end.done += 1
+      if (rule >= 1 && job.end.kind === 'result') {
         job.status = 'reported'
         job.result = { at: deps.now(), text: body }
-      }
-      if (first) {
-        const { lastSkip: _drop, ...rest } = job.firstReport
-        job.firstReport = { ...rest, status: 'delivered', at: deps.now() }
       }
       // The wake itself stays, marked done, until the host's turn-end handler sees the report (it deletes pendingWake and drops the turn text).
       deps.save()
       deps.emit({ ...base, outcome: pushed.kind })
+      exec.concludeTurn?.()
       return { ok: true, text: (pushed.kind === 'hold' ? '已暂存，静默期结束后合并发出' : '已交给发送') + (clipped.truncated ? '（text 超过 200 字，已按句子截断发出；不要重发）' : '') }
     },
   })
@@ -645,7 +562,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
     name: 'follow_list',
     host: 'independent',
     description:
-      "List the follow jobs of this user in readable Chinese: what each one watches, how often it checks, what it will push, when the first report went out and how many pushes went out today; at most the three most recently ended jobs after the active ones.",
+      "List the follow jobs of this user in readable Chinese: what each one watches, how often it checks, what it will push, when it next checks and how many pushes went out today; at most the three most recently ended jobs after the active ones.",
     parameters: { type: 'object', additionalProperties: false, properties: {}, required: [] },
     output: { schema: OK_SCHEMA, render: plain },
     async execute(_args: unknown, exec: ToolRunLike) {
@@ -686,23 +603,27 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
 /** How many ended jobs follow_list still spells out after the active ones. */
 const ENDED_SHOWN = 3
 export const TOLD = '已告知用户，不要再复述'
-const SKIP_ZH: Record<string, string> = { quiet: '等静默期结束一起发', budget: '今天的额度用完了，零点再发', 'daily-limit': '今天推送条数到顶，零点再发', duplicate: '和刚才那条重复，没发', unbound: '还没连上聊天窗口', 'no-chat': '还没连上聊天窗口' }
+/** Characters of the first check's output that go into the read-back. */
+export const READBACK_OUTPUT_MAX = 300
+const head = (s: string): string => {
+  const room = s.slice(0, READBACK_OUTPUT_MAX)
+  // Never leave half a surrogate pair at the cut.
+  return /[\uD800-\uDBFF]/.test(room.at(-1) ?? '') && s.length > room.length ? room.slice(0, -1) : room
+}
 
-/** What the plugin sends the owner itself when a job stands (x3 M1): the number, what is watched, how it is changed, how it is stopped. */
-export function readbackText(n: number, a: { watch: string; check: { kind: string }; everyMinutes: number; end: unknown; notify: { rules: { text: string }[] }; replaces?: number }, quiet: boolean, timeZone?: string): string {
-  const unit = a.everyMinutes % 60 === 0 ? a.everyMinutes / 60 + ' 小时' : a.everyMinutes + ' 分钟'
+/** What the plugin sends the owner itself when a job stands (DESIGN-v3 §2.1): what is watched, what the first check saw, how it is stopped. */
+export function readbackText(n: number, a: { watch: string; check: { kind: string; emptyNote?: string }; replaces?: number }, run: FirstRun, quiet: boolean): string {
+  const now = run.status === 'output' ? head(run.output).replace(/\s*\n\s*/g, ' / ') : run.status === 'empty' ? a.check.emptyNote?.trim() || '还没有可报的' : `第一次检查没跑成：${run.failed}，会按间隔重试`
   return [
-    `#${n} 已建${a.replaces ? '，接替 #' + a.replaces : ''}，盯着：${a.watch}。每 ${unit}${a.check.kind === 'model' ? '看一次' : '查一次'}，${endText(parseEnd(a.end, 0), timeZone)}。`,
-    '会推给你的：',
-    ...a.notify.rules.map((r, i) => `${i + 1}. ${r.text}`),
-    quiet ? '其他情况不打扰，现在是静默期，现状明早一起发。' : '其他情况不打扰，现状马上发你。',
-    `想改频率或规则直接告诉我；不想盯了回「别盯了 ${n}」。`,
+    `在盯：${a.watch}${a.replaces ? `（接替 #${a.replaces}）` : ''}`,
+    `现在：${now}${quiet ? '（现在是静默期，命中也等静默期结束一起发）' : ''}`,
+    `有动静会告诉你。回「停」或「别盯了 ${n}」结束。`,
   ].join('\n')
 }
 
 /** The user is told by the plugin; the model gets one sentence, or the read-back to relay when the send failed. */
-async function created(deps: FollowDeps, job: Job, args: Parameters<typeof readbackText>[1]): Promise<{ ok: true; n: number; text: string }> {
-  const text = readbackText(job.n, args, deps.quiet?.() === true, deps.timeZone)
+async function created(deps: FollowDeps, job: Job, run: FirstRun, quiet: boolean, replaces?: number): Promise<{ ok: true; n: number; text: string }> {
+  const text = readbackText(job.n, { watch: job.watch, replaces, check: job.check.kind === 'script' ? { kind: 'script', emptyNote: job.check.emptyNote } : { kind: 'model' } }, run, quiet)
   const told = deps.tellUser === undefined ? false : await deps.tellUser(text, job.n)
   return { ok: true, n: job.n, text: told ? TOLD : text + '\n（这条确认没有发出去，请原样转告用户）' }
 }
@@ -712,14 +633,12 @@ export function describeJob(job: Job, opts: { timeZone?: string; today?: string 
   const t = (ms: number) => fmtLocal(ms, opts.timeZone)
   const every = job.everyMinutes % 60 === 0 ? `${job.everyMinutes / 60} 小时` : `${job.everyMinutes} 分钟`
   const l1 = `#${job.n} ${job.status === 'reported' ? '已出结果，已结束。' : ''}盯着：${job.watch}`
-  const next = job.status !== 'active' ? '' : `，下次 ${job.nextCheckAt === undefined ? '等首报发出后排' : t(job.nextCheckAt)}`
+  const next = job.status !== 'active' || job.nextCheckAt === undefined ? '' : `，下次 ${t(job.nextCheckAt)}`
   const end = job.end.kind === 'count' ? `（最多推 ${job.end.max} 次）` : job.end.kind === 'until' ? `（盯到 ${t(job.end.at)}）` : ''
   const failures = (job.failures ?? 0) > 0 ? `，已连续失败 ${job.failures} 次` : ''
   const l2 = `每 ${every}${job.check.kind === 'model' ? '看一次' : '查一次'}${end}${next}${failures}。会推：${job.notify.rules.map((r) => r.text).join('；')}`
-  const fr = job.firstReport
-  const first = fr.status === 'delivered' ? `首报已发${fr.at === undefined ? '' : ' ' + t(fr.at)}` : fr.status === 'dropped' ? '首报发不出去，已放弃' : `首报还没发${fr.lastSkip ? '，' + (SKIP_ZH[fr.lastSkip] ?? '稍后再发') : ''}`
   const count = opts.today === undefined || job.pushes.date === opts.today ? job.pushes.count : 0
-  const l3 = `${first}，今天推了 ${count} 条${job.result ? `，上次推 ${t(job.result.at)}` : ''}`
+  const l3 = `今天推了 ${count} 条${job.result ? `，上次推 ${t(job.result.at)}` : ''}`
   return [l1, l2, l3].join('\n')
 }
 
@@ -728,7 +647,7 @@ export interface TimerDeps {
   checksDir: string
   now(): number
   schedule: ScheduleLike | undefined
-  /** Preset of the session a model check gets after a quiet period (its first report could not be created at once). */
+  /** Preset of the session a job's first wake creates (DESIGN-v3 §1.1). */
   preset?: string
   /** True inside quiet hours now; model checks do not run then. */
   quiet?(): boolean
@@ -772,92 +691,30 @@ const wakeFailed = (deps: TimerDeps, job: Job, at: number, reason?: string): voi
 
 const scheduleOk = (entry: any): entry is { id: string } => Boolean(entry) && entry.code === undefined && typeof entry.id === 'string'
 
-/** Reserve the job's session (new_once) for a first report that could not be created with the job; the schedule delivers the prompt. */
-async function createFirstSession(deps: TimerDeps, job: Job, prompt: string): Promise<string | undefined> {
-  let entry: any
-  let thrown: unknown
-  try {
-    entry = await deps.schedule!.create({ title: jobTitle(job.n, job.watch), prompt, timing: { kind: 'at', at: new Date(deps.now() + 1_000).toISOString() }, target: { kind: 'new_once', create: { agentPreset: deps.preset } } })
-  } catch (e) {
-    thrown = e
-  }
-  if (thrown !== undefined || !scheduleOk(entry)) throw new Error(thrown !== undefined ? String((thrown as Error)?.message ?? thrown) : `${entry?.code ?? 'no id'}`)
-  const sessionId = (entry as any).target?.sessionId
-  if (typeof sessionId !== 'string') throw new Error('no-session')
-  job.sessionId = sessionId
-  job.scheduleId = entry.id
-  return sessionId
+/** The schedule entry whose first turn opens the job's session (new_once, the task preset); the host reserves the session id in it. */
+async function createSession(deps: TimerDeps, job: Job, prompt: string): Promise<{ id: string }> {
+  const entry: any = await deps.schedule!.create({ title: jobTitle(job.n, job.watch), prompt, timing: { kind: 'at', at: new Date(deps.now() + 1_000).toISOString() }, target: { kind: 'new_once', create: { agentPreset: deps.preset } } })
+  if (!scheduleOk(entry)) throw new Error(`${entry?.code ?? 'no id'}`)
+  return entry
 }
 
-/** The first report a job still owes (§3 tick 1): run the check and wake the session with the first-report prompt. */
-async function wakeFirst(deps: TimerDeps, job: Job, at: number): Promise<void> {
-  const retry = job.firstReport.attempts > 0
-  let run: FirstRun = { status: 'empty' }
-  if (job.check.kind === 'script') {
-    const first = await runFirstCheck(job, deps.checksDir, (hits) => deps.emit({ ts: deps.now(), event: 'follow-scrub', job: job.n, reason: hits.join(',') }))
-    run = first.run
-    if (first.digest !== undefined && first.run.status !== 'failed') job.baseline = first.digest
-  }
-  job.lastCheckReason = job.check.kind === 'model' ? 'model' : run.status === 'failed' ? 'script-failed' : 'changed'
-  const prompt = firstReportPrompt(job, { run, retry, scriptPath: job.check.kind === 'script' ? join(deps.checksDir, job.check.path) : undefined })
-  try {
-    if (!deps.schedule) throw new Error('no-session-or-schedule')
-    if (deps.disposed?.()) throw new Error('disposed')
-    let sessionId = job.sessionId
-    let op = job.scheduleId
-    if (sessionId === undefined) {
-      sessionId = await createFirstSession(deps, job, prompt)
-      op = job.scheduleId
-    } else {
-      let entry: any
-      let thrown: unknown
-      try {
-        entry = await deps.schedule.create({ title: jobTitle(job.n, job.watch), prompt, timing: { kind: 'at', at: new Date(deps.now() + 1_000).toISOString() }, target: { kind: 'session', sessionId } })
-      } catch (e) {
-        thrown = e
-      }
-      if (thrown !== undefined || !scheduleOk(entry)) throw new Error(thrown !== undefined ? String((thrown as Error)?.message ?? thrown) : `${entry?.code ?? 'no id'}`)
-      op = entry.id
-    }
-    job.pendingWake = { at, reason: 'first', ...(job.baseline === undefined ? {} : { prevBaseline: job.baseline }) }
-    job.reportCalled = false
-    if (run.status === 'failed') job.failures = Math.max(job.failures ?? 0, 1)
-    // An attempt counts once the schedule took the prompt: a schedule that is down does not spend the three tries.
-    job.firstReport.attempts += 1
-    job.nextCheckAt = deps.now() + job.everyMinutes * 60_000
-    deps.save()
-    deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: sessionId, op, reason: 'first', outcome: `first ${job.firstReport.attempts}/${FIRST_REPORT_MAX_ATTEMPTS}${retry ? ' retry' : ''}` })
-  } catch (e) {
-    // No wake: the report stays pending and the tick tries again one interval later, until the attempts are spent.
-    job.nextCheckAt = deps.now() + job.everyMinutes * 60_000
-    deps.save()
-    deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: job.sessionId, outcome: 'failed', reason: redactShort(String((e as Error)?.message ?? e)), level: 'error' })
-  }
+/** The session a schedule entry delivers to; absent when the host could not make one. */
+const sessionOf = (entry: any): string | undefined => {
+  const id = entry?.target?.sessionId
+  return typeof id === 'string' ? id : undefined
 }
-
-/** A first report is still owed: pending, with attempts left; it wakes at the job's nextCheckAt like any other check. */
-export const owesFirstReport = (job: Job): boolean => job.firstReport.status === 'pending' && job.firstReport.attempts < FIRST_REPORT_MAX_ATTEMPTS
 
 /**
- * Run every check that is due, one job at a time (DESIGN-v2 §3 tick). A first report still owed wakes at its nextCheckAt; an unchanged script only moves nextCheckAt; a change wakes the job's session through a one-shot schedule.
+ * Run every check that is due, one job at a time (DESIGN-v2 §3 tick): an unchanged script only moves nextCheckAt; a change wakes the job's session through a one-shot schedule.
  * @returns How many jobs were due.
  */
 export async function runDueChecks(deps: TimerDeps): Promise<number> {
   // A reported job still ends when its until passes, even with nothing new to look at.
   for (const job of expired(deps.jobs, deps.now())) closeEnded(deps, job, 'until')
-  for (const job of deps.jobs.jobs) {
-    if (job.status === 'active' && job.firstReport.status === 'pending' && job.firstReport.attempts >= FIRST_REPORT_MAX_ATTEMPTS) {
-      job.firstReport.status = 'dropped'
-      // The dropped report owes nothing; the next look is a regular one, one interval from now.
-      job.nextCheckAt = deps.now() + job.everyMinutes * 60_000
-      deps.save()
-      deps.emit({ ts: deps.now(), event: 'follow-report', job: job.n, outcome: 'first-dropped', level: 'warn' })
-    }
-  }
-  // Due: a reached nextCheckAt, a first report still owed — also for a row that has no session yet (created in quiet hours) — or a wake
+  // Due: a reached nextCheckAt, or a wake
   // that expired before its turn ran (a job with a long interval would otherwise hold it until its own next check, and the backoff would pile on top).
   const now = deps.now()
-  const due = deps.jobs.jobs.filter((j) => j.status === 'active' && ((j.nextCheckAt ?? Infinity) <= now || owesFirstReport(j) || wakeExpired(j, now))).sort((a, b) => (a.nextCheckAt ?? 0) - (b.nextCheckAt ?? 0))
+  const due = deps.jobs.jobs.filter((j) => j.status === 'active' && ((j.nextCheckAt ?? Infinity) <= now || wakeExpired(j, now))).sort((a, b) => (a.nextCheckAt ?? 0) - (b.nextCheckAt ?? 0))
   for (const job of due) await tickJob(deps, job)
   return due.length
 }
@@ -866,7 +723,6 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
   const at = deps.now()
   const interval = job.everyMinutes * 60_000
   const quiet = deps.quiet?.() === true
-  const owes = owesFirstReport(job)
   if (job.pendingWake) {
     if (at - job.pendingWake.at > WAKE_TTL_MS) {
       // The wake's turn never ended (a reload between turn/start and turn/end, a cancelled turn). The host never looked, so the
@@ -877,22 +733,9 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
       return
     }
     // The previous wake-up has not run yet: a second one would stack turns on the same session.
-    if (!owes) job.nextCheckAt = at + interval
+    job.nextCheckAt = at + interval
     deps.save()
     deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: job.sessionId, outcome: 'held', reason: 'wake-pending' })
-    return
-  }
-  // An owed first report waits for its nextCheckAt: a wake that failed or got no tool call backs off like any other.
-  if (owes && (job.nextCheckAt ?? 0) > at) return
-  if (owes) {
-    job.lastCheckAt = at
-    bumpDay(deps, job, 'checks')
-    if (job.check.kind === 'model' && quiet) {
-      job.lastCheckReason = 'quiet'
-      deps.save()
-      return
-    }
-    await wakeFirst(deps, job, at)
     return
   }
   if ((job.nextCheckAt ?? Infinity) > at) return
@@ -940,8 +783,7 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
     deps.emit({ ts: deps.now(), event: 'follow-check', job: job.n, outcome: 'failed', reason: redactShort(outcome.error ?? 'script failed'), failures: job.failures, next: job.nextCheckAt, level: 'warn' })
     return
   }
-  const sessionId = job.sessionId
-  if (!deps.schedule || sessionId === undefined) {
+  if (!deps.schedule) {
     wakeFailed(deps, job, at, 'no-session')
     return
   }
@@ -953,21 +795,27 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
   job.pendingWake = { at, reason: outcome.reason, ...(prevBaseline === undefined ? {} : { prevBaseline }) }
   let entry: any
   let thrown: unknown
+  // The first wake creates the session (new_once, the task preset); later ones deliver to it.
+  const prompt = wakePrompt(job, outcome)
   try {
-    entry = await deps.schedule.create({ title: jobTitle(job.n, job.watch), prompt: wakePrompt(job, outcome), timing: { kind: 'at', at: new Date(deps.now() + 1_000).toISOString() }, target: { kind: 'session', sessionId } })
+    entry = job.sessionId === undefined ? await createSession(deps, job, prompt) : await deps.schedule.create({ title: jobTitle(job.n, job.watch), prompt, timing: { kind: 'at', at: new Date(deps.now() + 1_000).toISOString() }, target: { kind: 'session', sessionId: job.sessionId } })
   } catch (e) {
     thrown = e
   }
-  if (thrown !== undefined || !scheduleOk(entry)) {
+  // A session made just now is the job's from here on; a schedule that made none is a failed wake.
+  const wokenIn = sessionOf(entry)
+  if (thrown !== undefined || !scheduleOk(entry) || wokenIn === undefined) {
     wakeFailed(deps, job, at)
     return
   }
+  job.sessionId = wokenIn
+  job.scheduleId = entry.id
   job.reportCalled = false
-  if (outcome.reason === 'script-failed') job.failures = 1
+  if (outcome.reason === 'script-failed') job.failures = Math.max(job.failures ?? 0, 1)
   job.nextCheckAt = at + interval
   deps.save()
   const endNote = job.end.kind === 'count' ? `${job.end.done}/${job.end.max}` : job.end.kind
-  deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: sessionId, op: entry.id, reason: outcome.reason, outcome: endNote })
+  deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: wokenIn, op: entry.id, reason: outcome.reason, outcome: endNote })
 }
 
 /** While blocked, how often the tick re-checks whether it still is (a blocked tick leaves nextCheckAt in the past, so the early timer must not re-arm at 0ms). */
