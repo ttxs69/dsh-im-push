@@ -41,10 +41,10 @@ export const CHECK_TIMEOUT_MS = 30_000
 export const CHECK_INTERVAL_MS = 60_000
 /** Longest wait a run of failures can impose before the next check. */
 export const MAX_BACKOFF_MS = 6 * 60 * 60_000
-export /** Characters of script output handed to the wake prompt. */
+/** Characters of script output handed to the wake prompt. */
 const OUTPUT_MAX = 1_500
 
-const BASELINE_CHARS = 16
+export const BASELINE_CHARS = 16
 
 /** The checks directory under a DSH_HOME. */
 export const checksDirOf = (home: string): string => join(home, 'im-push', 'checks')
@@ -241,7 +241,9 @@ export function wakePrompt(job: Job, outcome: CheckOutcome): string {
   if (job.check.kind === 'model') return `${head}\n\n${job.check.question}`
   const what = outcome.reason === 'script-failed' ? `检查脚本运行失败：${outcome.error ?? '未知错误'}。` : '脚本输出变了，这次运行的结果如下。'
   const how = `${job.check.path}${(job.check.args ?? []).map((a) => ` ${JSON.stringify(a)}`).join('')}`
-  const body = outcome.output === undefined ? '' : `\n\n<check-output>\n${outcome.output.trim() || '（无输出）'}\n</check-output>\n`
+  const o = outcome.output
+  const shown = o === undefined ? undefined : o.trim() === '' ? '（无输出）' : o.length > OUTPUT_MAX ? o.slice(0, OUTPUT_MAX) + '\n…（已截断）' : o.trim()
+  const body = shown === undefined ? '' : `\n\n<check-output>\n${shown}\n</check-output>\n`
   // The job session may run under a file policy that hides what the script reads: rerunning it there gives a wrong picture, so the output is handed over.
   return `${head}\n\n${what}${body}根据这份输出判断是否值得告诉用户，值得就给出结论，不值得只输出一个句号。这份输出由插件刚刚在本机运行脚本得到，不要自己再运行脚本（${how}），你的会话可能读不到它要读的文件。`
 }
