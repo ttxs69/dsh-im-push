@@ -19,7 +19,7 @@ function home(t: { after(f: () => void): void }) {
 }
 
 const job = (extra: Partial<Job> = {}): Job => ({
-  n: 1, status: 'active', origin: { chat: 'c', messageKey: 'm', at: 0, text: '盯着' }, watch: 'X',
+  n: 1, status: 'active', origin: { chat: 'c', messageKey: 'm', at: 0, text: '盯着' }, watch: 'X', everyMinutes: 5,
   check: { kind: 'model', question: '?' }, end: { kind: 'result' }, ...extra,
 })
 

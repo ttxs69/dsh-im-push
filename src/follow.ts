@@ -1,7 +1,7 @@
 // follow_create / follow_list / follow_cancel: the model's handle on follow jobs.
 // Tool definitions are hand-built (name, description, raw JSON Schema, output, execute): this plugin has no runtime
 // dependency on @deepseek-ai/dsh-tools, which is not resolvable from a profile's node_modules.
-import { assertInsideChecks, allocateJob, describeJob, holderPrompt, resolveCheckPath, type Check, type Job, type JobEnd, type JobsFile } from './jobs.ts'
+import { CHECK_INTERVAL_MS, allocateJob, assertInsideChecks, checkJob, describeJob, dueJobs, exhausted, nextCheckAt, holderPrompt, resolveCheckPath, wakePrompt, type Check, type Job, type JobEnd, type JobsFile } from './jobs.ts'
 import type { EventRecord } from './types.ts'
 
 export interface ScheduleLike {
@@ -156,7 +156,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         const origin = deps.origin()
         if (!origin) throw new ArgError('the owner has not written to the chat yet; a job needs the message that asked for it')
         const job = allocateJob(deps.jobs, {
-          status: 'active', origin, watch: args.watch.trim(), check, end,
+          status: 'active', origin, watch: args.watch.trim(), check, everyMinutes: args.everyMinutes, end,
           nextCheckAt: now + args.everyMinutes * 60_000,
         })
         deps.save()
@@ -228,4 +228,121 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       return { ok: true, n: job.n, text: `跟进任务 #${job.n} 已关闭` }
     },
   })
+}
+export interface TimerDeps {
+  jobs: JobsFile
+  checksDir: string
+  now(): number
+  schedule: ScheduleLike | undefined
+  /** Numbers of jobs whose wake-up is out and not yet answered by a turn. */
+  wakePending: Set<number>
+  save(): void
+  emit(rec: EventRecord): void
+}
+
+/**
+ * Run every check that is due, one job at a time. An unchanged script only moves nextCheckAt; a change wakes the
+ * job's session through a one-shot schedule due now.
+ * @returns How many jobs were checked.
+ */
+export async function runDueChecks(deps: TimerDeps): Promise<number> {
+  const due = dueJobs(deps.jobs, deps.now())
+  for (const job of due) {
+    const at = deps.now()
+    const interval = job.everyMinutes * 60_000
+    let outcome
+    try {
+      outcome = await checkJob(job, deps.checksDir, at)
+    } catch (e) {
+      outcome = { changed: true, reason: 'script-failed' as const, error: String((e as Error)?.message ?? e).slice(0, 200) }
+    }
+    if (!outcome.changed) {
+      job.nextCheckAt = at + interval
+      deps.save()
+      continue
+    }
+    const prevBaseline = job.baseline
+    if (outcome.digest !== undefined) job.baseline = outcome.digest
+    // Spent (max reports reached, or past until): close it without paying for a model turn.
+    if (exhausted(job, at)) {
+      job.status = 'closed'
+      job.nextCheckAt = undefined
+      deps.emit({ ts: deps.now(), event: 'follow-close', job: job.n, reason: `exhausted:${outcome.reason}` })
+      deps.save()
+      continue
+    }
+    const sessionId = job.sessionId
+    if (!deps.schedule || sessionId === undefined) {
+      deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, outcome: 'failed', reason: 'no-session-or-schedule', level: 'error' })
+      job.baseline = prevBaseline
+      continue
+    }
+    let entry: any
+    let thrown: unknown
+    try {
+      entry = await deps.schedule.create({
+        title: jobTitle(job.n, job.watch),
+        prompt: wakePrompt(job, outcome),
+        timing: { kind: 'at', at: new Date(deps.now() + 1_000).toISOString() },
+        target: { kind: 'session', sessionId },
+      })
+    } catch (e) {
+      thrown = e
+    }
+    if (thrown !== undefined || !entry || entry.code !== undefined || typeof entry.id !== 'string') {
+      const detail = thrown !== undefined ? String((thrown as Error)?.message ?? thrown) : `${entry?.code ?? 'no id'}`
+      deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, outcome: 'failed', reason: redactShort(detail), level: 'error' })
+      job.baseline = prevBaseline
+      continue
+    }
+    if (job.end.kind === 'count') job.end.done += 1
+    job.nextCheckAt = at + interval
+    deps.wakePending.add(job.n)
+    deps.save()
+    deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: sessionId, op: entry.id, reason: outcome.reason, outcome: `${job.end.kind === 'count' ? `${job.end.done}/${job.end.max}` : job.end.kind}` })
+  }
+  return due.length
+}
+
+const redactShort = (s: string): string => s.replace(/[A-Za-z0-9_-]{24,}/g, '<id>').slice(0, 160)
+
+/** Every minute, plus one wake at the earliest next check (also after a reload, when that time is already past). */
+export function startCheckTimer(deps: TimerDeps): () => void {
+  let running = false
+  let stopped = false
+  const tick = async (): Promise<void> => {
+    if (running) return
+    running = true
+    try {
+      await runDueChecks(deps)
+    } catch (e) {
+      deps.emit({ ts: deps.now(), event: 'error', reason: `check-tick: ${redactShort(String((e as Error)?.message ?? e))}`, level: 'error' })
+    } finally {
+      running = false
+    }
+  }
+  const interval = setInterval(() => void tick(), CHECK_INTERVAL_MS)
+  interval.unref?.()
+  let early: ReturnType<typeof setTimeout> | undefined
+  const armEarly = (): void => {
+    if (early !== undefined) clearTimeout(early)
+    early = undefined
+    const next = nextCheckAt(deps.jobs)
+    if (next === undefined || stopped) return
+    early = setTimeout(
+      () => {
+        early = undefined
+        void tick().finally(armEarly)
+      },
+      Math.max(0, Math.min(next - deps.now() + 200, 2_147_000_000)),
+    )
+    early.unref?.()
+  }
+  armEarly()
+  void tick()
+  return () => {
+    stopped = true
+    clearInterval(interval)
+    if (early !== undefined) clearTimeout(early)
+  }
 }

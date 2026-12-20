@@ -15,6 +15,8 @@ export interface Job {
   origin: { chat: string; messageKey: string; at: number; text: string }
   watch: string
   check: Check
+  /** Minutes between checks. */
+  everyMinutes: number
   end: JobEnd
   /** sha-256 prefix of the script's last output; absent until the first run. */
   baseline?: string
@@ -120,7 +122,7 @@ export function runScript(path: string, args: string[] = [], timeoutMs = CHECK_T
 
 export interface CheckOutcome {
   changed: boolean
-  reason: 'baseline' | 'same' | 'script-failed' | 'model'
+  reason: 'baseline' | 'changed' | 'same' | 'script-failed' | 'model'
   digest?: string
   error?: string
 }
@@ -139,7 +141,7 @@ export async function checkJob(job: Job, dir: string, now: number): Promise<Chec
   const r = await runScript(path, c.args ?? [])
   if (!r.ok) return { changed: true, reason: 'script-failed', digest: r.digest, error: r.error }
   if (job.baseline !== undefined && r.digest === job.baseline) return { changed: false, reason: 'same', digest: r.digest }
-  return { changed: true, reason: 'baseline', digest: r.digest }
+  return { changed: true, reason: job.baseline === undefined ? 'baseline' : 'changed', digest: r.digest }
 }
 
 /** The end condition is met once the job has reported (or can no longer report) this many times. */

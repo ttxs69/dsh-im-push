@@ -2,7 +2,7 @@ import { chmodSync, closeSync, mkdirSync, openSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { resolveConfig, type RawConfig } from './config.ts'
-import { registerFollowTools } from './follow.ts'
+import { registerFollowTools, startCheckTimer } from './follow.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
 import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
 import { inQuiet, nextLocalMidnight, parseQuietHours } from './quiet.ts'
@@ -170,6 +170,9 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
   } else {
     emit({ ts: now(), event: 'error', reason: 'no-tools-service: follow_* tools not registered', level: 'error' })
   }
+  /** Numbers of jobs whose wake-up is out and not yet answered by a turn (the turn's push closes or reports the job). */
+  const wakePending = new Set<number>()
+  const cleanup: (() => void)[] = []
   const quietRange = parseQuietHours(config.quietHours)
   const key = chatKey(config.bot, config.ownerOpenId)
   /** Text of the owner's last message: the follow tools record it as a job's origin. */
@@ -300,7 +303,9 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
           emit({ ts: now(), event: 'pause', reason: 'aborted:disposed', level: 'warn' })
           return
         }
-        const ids = tasks.filter((task: any) => targetsPreset(task, config.preset, state.sessions)).map((task: any) => String(task.id))
+        // Job sessions count too: their wake-ups would otherwise keep running past an exhausted budget.
+        const jobSessions = jobs.jobs.filter((j) => j.status === 'active' && j.sessionId !== undefined).map((j) => j.sessionId as string)
+        const ids = tasks.filter((task: any) => targetsPreset(task, config.preset, [...state.sessions, ...jobSessions])).map((task: any) => String(task.id))
         const missed = await editTasks(ids, { active: false }, `paused:${why}`)
         // Only tasks the host really paused are ours to resume; the misses are reported and left alone.
         state.paused[why] = ids.filter((id) => !missed.includes(id))
@@ -446,8 +451,15 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
       timers.add(t)
     }
     scheduleMidnight()
+    // Checks run on the plugin's own clock: every minute, and once at the earliest nextCheckAt.
+    if (checks) {
+      cleanup.push(startCheckTimer({ jobs, checksDir: checks, now, schedule: ctx.get('schedule'), wakePending, save: saveJobsNow, emit }))
+    } else {
+      emit({ ts: now(), event: 'error', reason: 'check-timer-not-started: no checks directory', level: 'error' })
+    }
     return () => {
       disposed = true
+      for (const stop of cleanup) stop()
       if (inFlight !== undefined) {
         // Settles after this instance is gone: put the items back before the final write.
         state.held.unshift(...inFlight)

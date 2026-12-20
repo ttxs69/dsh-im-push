@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { runDueChecks, startCheckTimer } from '../src/follow.ts'
 import { apply, jobsFile } from '../src/index.ts'
+import type { Job, JobsFile } from '../src/jobs.ts'
 
 // A fake host for the follow tools: tools registered by name, a fake schedule that records creates, DSH_HOME in a temp dir.
 function host(t: { after(f: () => void): void }, extra: Record<string, unknown> = {}) {
@@ -112,4 +114,115 @@ test('follow_list describes live jobs; follow_cancel closes by number and is ide
   assert.equal(h.jobs().jobs[0].status, 'closed')
   assert.equal((await h.call('follow_cancel', { n: 1 })).text, '#1 已经关闭')
   assert.equal((await h.call('follow_list', {})).text.includes('已关闭 1 个'), true)
+})
+// ---- check timer ----
+
+function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1']) {
+  const home = mkdtempSync(join(tmpdir(), 'im-push-timer-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const checks = join(home, 'im-push', 'checks')
+  mkdirSync(checks, { recursive: true })
+  const script = join(checks, 'check.sh')
+  let i = 0
+  const write = () => writeFileSync(script, `#!/bin/sh\necho ${scriptOut[Math.min(i++, scriptOut.length - 1)]}\n`, { mode: 0o700 })
+  write()
+  let clock = 1_700_000_000_000
+  const events: any[] = []
+  const creates: any[] = []
+  let failCreate = false
+  const deps = {
+    jobs: { version: 1, nextN: 2, jobs: [] as Job[] } as JobsFile,
+    checksDir: checks,
+    now: () => clock,
+    wakePending: new Set<number>(),
+    save: () => {},
+    emit: (r: any) => events.push(r),
+    schedule: {
+      create: async (r: any) => {
+        creates.push(r)
+        if (failCreate) throw new Error('target Session "s" does not exist.')
+        return { id: 'w' + creates.length, status: 'active' }
+      },
+    },
+  }
+  const job = (over: Partial<Job> = {}): Job => ({
+    n: 1, status: 'active', origin: { chat: 'c', messageKey: 'm', at: 0, text: '盯' }, watch: 'X', everyMinutes: 5,
+    check: { kind: 'script', path: 'check.sh' }, end: { kind: 'count', max: 2, done: 0 },
+    sessionId: 'session-1', scheduleId: 'sched-1', nextCheckAt: clock, ...over,
+  })
+  return { deps, events, creates, job, write, advance: (ms: number) => (clock += ms), fail: () => (failCreate = true), script }
+}
+
+test('an unchanged script only moves nextCheckAt: no wake, no count, nothing told', async (t) => {
+  const h = timerHost(t)
+  const j = h.job({ baseline: 'unset' })
+  h.deps.jobs.jobs.push(j)
+  await runDueChecks(h.deps) // first run: baseline
+  assert.equal(h.creates.length, 1, 'first observation counts as a change')
+  assert.equal(j.end.kind === 'count' && j.end.done, 1)
+  assert.equal(j.baseline !== undefined && j.baseline.length, 16)
+  await runDueChecks(h.deps)
+  assert.equal(h.creates.length, 1, 'same digest: nothing new')
+  assert.equal(j.nextCheckAt, h.deps.now() + 5 * 60_000)
+  assert.equal(j.end.kind === 'count' && j.end.done, 1)
+})
+
+test('a changed script wakes the job session with the follow prompt and counts one report', async (t) => {
+  const h = timerHost(t, ['v1', 'v2'])
+  const j = h.job({ end: { kind: 'result' } })
+  h.deps.jobs.jobs.push(j)
+  await runDueChecks(h.deps)
+  h.write()
+  h.deps.jobs.jobs[0] = { ...j, nextCheckAt: h.deps.now() }
+  await runDueChecks(h.deps)
+  assert.equal(h.creates.length, 2)
+  const [c] = h.creates.slice(1)
+  assert.deepEqual(c.target, { kind: 'session', sessionId: 'session-1' })
+  assert.equal(c.timing.kind, 'at')
+  assert.ok(c.prompt.includes('这是跟进任务 #1：X'))
+  assert.ok(c.prompt.includes('只输出一个句号'))
+  assert.equal(h.deps.wakePending.has(1), true)
+  assert.deepEqual(h.events.filter((e) => e.event === 'follow-wake').map((e) => [e.outcome, e.reason]), [
+    ['result', 'baseline'],
+    ['result', 'changed'],
+  ])
+})
+
+test('a failed wake keeps the old baseline and counters so the next check tries again', async (t) => {
+  const h = timerHost(t)
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
+  h.deps.jobs.jobs.push(j)
+  h.fail()
+  await runDueChecks(h.deps)
+  assert.equal(j.baseline, 'aaaaaaaaaaaaaaaa')
+  assert.equal(j.end.kind === 'count' && j.end.done, 0)
+  assert.equal(h.deps.wakePending.size, 0)
+  assert.equal(h.events.at(-1).outcome, 'failed')
+  assert.equal(h.events.at(-1).level, 'error')
+})
+
+test('a spent job closes on its next change without a model turn', async (t) => {
+  const h = timerHost(t)
+  const j = h.job({ end: { kind: 'count', max: 2, done: 2 }, baseline: 'aaaaaaaaaaaaaaaa' })
+  h.deps.jobs.jobs.push(j)
+  await runDueChecks(h.deps)
+  assert.equal(j.status, 'closed')
+  assert.equal(j.nextCheckAt, undefined)
+  assert.equal(h.creates.length, 0)
+  assert.equal(h.events.at(-1).event, 'follow-close')
+})
+
+test('the timer fires at the earliest nextCheckAt and stops cleanly', async (t) => {
+  const h = timerHost(t, ['a', 'b'])
+  h.deps.now = () => Date.now()
+  const start = Date.now()
+  const j = h.job({ nextCheckAt: start + 40, baseline: 'aaaaaaaaaaaaaaaa' })
+  h.deps.jobs.jobs.push(j)
+  const stop = startCheckTimer(h.deps)
+  t.after(stop)
+  const deadline = Date.now() + 3_000
+  while (h.creates.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+  stop()
+  assert.equal(h.creates.length, 1)
+  assert.ok(j.nextCheckAt! - start >= 5 * 60_000 && j.nextCheckAt! - start < 5 * 60_000 + 1_000, `next check one interval after the tick: ${j.nextCheckAt! - start}`)
 })
