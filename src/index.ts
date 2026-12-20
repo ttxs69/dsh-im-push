@@ -7,7 +7,8 @@ import { isQuietText } from './gate.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
 import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
 import { inQuiet, nextLocalMidnight, nextQuietEnd, parseQuietHours } from './quiet.ts'
-import { ANSWER_MAX, backoffMs, checksDirOf, failWake, ensureChecksDir, exhausted, jobForSession, loadJobs, fmtLocal, MAX_BACKOFF_MS, parseFeedback, saveJobs, type Job, type JobsFile } from './jobs.ts'
+import {
+  type FeedbackKind, ANSWER_MAX, backoffMs, checksDirOf, failWake, ensureChecksDir, exhausted, jobForSession, loadJobs, fmtLocal, MAX_BACKOFF_MS, parseFeedback, saveJobs, type Job, type JobsFile } from './jobs.ts'
 import { removeScript } from './script.ts'
 import { HELD_MAX, heldByOther, hostStartedAt, loadState, rollover, saveState } from './state.ts'
 import { TurnTracker } from './turn.ts'
@@ -46,11 +47,11 @@ export const checksDir = (env?: Record<string, string | undefined>) => checksDir
 
 export type PauseReason = 'budget' | 'circuit'
 
-/** Does this schedule task feed the managed preset? new/new_once declare it; session targets are matched by id. */
-export function targetsPreset(task: any, preset: string, sessions: readonly string[]): boolean {
+/** Does this schedule task feed a managed preset (the dispatch one or the task one)? new/new_once declare it; session targets are matched by id. */
+export function targetsPreset(task: any, presets: readonly string[], sessions: readonly string[]): boolean {
   const t = task?.target
   if (!t) return false
-  if (t.kind === 'new' || t.kind === 'new_once') return t.create?.agentPreset === preset
+  if (t.kind === 'new' || t.kind === 'new_once') return presets.includes(t.create?.agentPreset)
   return t.kind === 'session' && sessions.includes(String(t.sessionId))
 }
 
@@ -70,7 +71,7 @@ async function listAll(schedule: any): Promise<any[]> {
 }
 
 /** The host calls this with the plugin's scope. All registration goes through ctx.effect. */
-export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => void; wakeFirst: (n: number) => void } | undefined {
+export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => void } | undefined {
   const config = resolveConfig(raw)
   if (!config.enabled) return
   const statePath = stateFile()
@@ -171,30 +172,13 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       emit({ ts: now(), event: 'error', reason: `jobs-save: ${redact(String((e as Error)?.message ?? e)).slice(0, 120)}`, level: 'error' })
     }
   }
-  // Active rows that never got a session come from a crash or reload mid-create: nothing can wake them.
-  // Exception: a model check created inside quiet hours waits for its first report without a session (DESIGN-v2 §3).
-  for (const job of jobs.jobs) {
-    if (job.status !== 'active' || job.sessionId !== undefined) continue
-    if (job.check.kind === 'model' && job.firstReport?.status === 'pending' && (job.firstReport.attempts ?? 0) === 0) continue
-    job.status = 'closed'
-    job.nextCheckAt = undefined
-    delete job.pendingWake
-    if (checks) {
-      try {
-        removeScript(checks, job.n)
-      } catch {
-        /* gone either way */
-      }
-    }
-    emit({ ts: now(), event: 'follow-drop', job: job.n, reason: 'half-created', level: 'warn' })
-  }
   saveJobsNow()
   const tracker = new TurnTracker(config.preset, (id) => jobForSession(jobs, id) !== undefined)
   // The model's handle on follow jobs. Registered in the plugin's own scope.
   let pokeTimer: (() => void) | undefined
   if (ctx.tools?.register) {
     registerFollowTools(ctx as any, {
-     jobs, preset: config.preset, checksDir: checks, now, schedule: ctx.get('schedule'),
+     jobs, checksDir: checks, now, schedule: ctx.get('schedule'),
       config, state,
       jobAdded: () => pokeTimer?.(),
       timerRunning: () => timerRunning(),
@@ -378,7 +362,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         }
         // Job sessions count too: their wake-ups would otherwise keep running past an exhausted budget.
         const jobSessions = jobs.jobs.filter((j) => j.status === 'active' && j.sessionId !== undefined).map((j) => j.sessionId as string)
-        const ids = tasks.filter((task: any) => targetsPreset(task, config.preset, [...state.sessions, ...jobSessions])).map((task: any) => String(task.id))
+        const ids = tasks.filter((task: any) => targetsPreset(task, [config.preset, config.taskPreset], [...state.sessions, ...jobSessions])).map((task: any) => String(task.id))
         const missed = await editTasks(ids, { active: false }, `paused:${why}`)
         // Only tasks the host really paused are ours to resume; the misses are reported and left alone.
         state.paused[why] = [...new Set([...state.paused[why], ...ids.filter((id) => !missed.includes(id))])]
@@ -586,6 +570,20 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     emit({ ts: now(), event: 'follow-wake', job: job.n, session: outcome.sessionId, turn: outcome.turn, outcome: 'failed', reason, failures: job.failures, next: job.nextCheckAt, level: 'error' })
   }
 
+  /** Close a job the owner is done with, whatever the close reason: its script goes the same way. */
+  const closeByFeedback = (job: Job, feedback: { kind: FeedbackKind }, messageKey: string): void => {
+    job.feedback = { kind: feedback.kind, at: now(), messageKey }
+    job.status = 'closed'
+    job.nextCheckAt = undefined
+    delete job.pendingWake
+    try {
+      removeScript(checks, job.n)
+    } catch (e) {
+      emit({ ts: now(), event: 'error', job: job.n, reason: `feedback-remove-script: ${redact(String((e as Error)?.message ?? e))}`, level: 'warn' })
+    }
+    saveJobsNow()
+  }
+
   ctx.effect(() => {
     const offEvent = ctx.on('session/event', (session: any, event: any) => {
       try {
@@ -627,38 +625,28 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         state.boundTo = key
         if (typeof message.key === 'string') state.inbound = { key: message.key, at: now() }
         if (typeof message.text === 'string') inboundText = message.text.slice(0, 500)
-        // "做了 n" / "没用 n": close an active or reported job and confirm through the gate; unknown or closed numbers get a quoted reply too.
-        const feedback = typeof message.text === 'string' ? parseFeedback(message.text) : undefined
-        // im/stored fires before the im/message waterfall; the waterfall waits for the receipt and settles the message only if it went out.
-        const job = feedback && jobs.jobs.find((j) => j.n === feedback.n && j.status !== 'closed')
-        const closed = feedback && jobs.jobs.find((j) => j.n === feedback.n && j.status === 'closed')
+        // 「做了 n」 / 「没用 n」 / 「停 n」 close that job and answer through the gate. 「停」 / 「别盯了」 without a number
+        // (DESIGN-v3 §2.3) closes the only watched job; with several the reply names them; with none it says so.
+        const parsed = typeof message.text === 'string' ? parseFeedback(message.text) : undefined
+        const watching = jobs.jobs.filter((j) => j.status === 'active')
+        const feedback = parsed && parsed.n === undefined && watching.length === 1 ? { ...parsed, n: watching[0]!.n } : parsed
+        const job = feedback?.n === undefined ? undefined : jobs.jobs.find((j) => j.n === feedback.n && j.status !== 'closed')
+        const closed = feedback?.n === undefined ? undefined : jobs.jobs.find((j) => j.n === feedback.n && j.status === 'closed')
         const quote = typeof message.key === 'string' && message.key !== '' ? message.key : undefined
         if (feedback && quote) {
           if (feedbackAck) void feedbackAck.ack
           // The operation id carries the time: a second feedback on the same job must not replay or conflict with the first receipt.
-          const op = `feedback:${feedback.n}:${now()}`
-          if (!job) {
-            emit({ ts: now(), event: 'follow-feedback', job: feedback.n, outcome: closed ? 'closed' : 'unknown', level: 'warn' })
-            feedbackAck = { key: message.key, ack: send(op, closed ? `#${feedback.n} 已经关闭了` : `没有 #${feedback.n}`, undefined, undefined, quote, feedback.n) }
-          } else {
-          job.feedback = { kind: feedback.kind, at: now(), messageKey: message.key }
-          job.status = 'closed'
-          job.nextCheckAt = undefined
-          delete job.pendingWake
-          // The owner is done with this job: its script goes the same way, whatever the close reason.
-          try {
-            removeScript(checks, job.n)
-          } catch (e) {
-            emit({ ts: now(), event: 'error', job: job.n, reason: `feedback-remove-script: ${redact(String((e as Error)?.message ?? e))}`, level: 'warn' })
-          }
-          saveJobsNow()
-          emit({ ts: now(), event: 'follow-feedback', job: job.n, outcome: feedback.kind })
-            const receipt = feedback.kind === 'done' ? `已记下：跟进任务 #${job.n} 做完了` : feedback.kind === 'useless' ? `已记下：跟进任务 #${job.n} 的结果没用` : `已停掉：跟进任务 #${job.n}`
-            feedbackAck = { key: message.key, ack: send(op, receipt, undefined, undefined, quote, job.n) }
-            feedbackAck.ack.then((ok) =>
-              emit({ ts: now(), event: 'follow-feedback-ack', job: job.n, outcome: ok ? 'confirmed' : 'failed', level: ok ? 'info' : 'error' }),
-            )
-          }
+          const op = `feedback:${feedback.n ?? 'all'}:${now()}`
+          let receipt: string
+          if (job) {
+            closeByFeedback(job, feedback, message.key)
+            receipt = feedback.kind === 'done' ? `已记下：跟进任务 #${job.n} 做完了` : feedback.kind === 'useless' ? `已记下：跟进任务 #${job.n} 的结果没用` : `已停 #${job.n}`
+          } else if (feedback.n === undefined) {
+            receipt = watching.length > 1 ? `在盯的有 ${watching.map((j) => '#' + j.n).join(' ')}，回「停 ${watching[0]!.n}」` : '现在没有在盯的任务'
+          } else receipt = closed ? `#${feedback.n} 已经关闭了` : `没有 #${feedback.n}`
+          emit({ ts: now(), event: 'follow-feedback', job: job?.n ?? feedback.n, outcome: job ? feedback.kind : feedback.n === undefined ? 'unnumbered' : closed ? 'closed' : 'unknown', level: job ? 'info' : 'warn' })
+          feedbackAck = { key: message.key, ack: send(op, receipt, undefined, undefined, quote, job?.n) }
+          feedbackAck.ack.then((ok) => emit({ ts: now(), event: 'follow-feedback-ack', job: job?.n, outcome: ok ? 'confirmed' : 'failed', level: ok ? 'info' : 'error' }))
         }
         onRollover()
         if (state.circuitOpenAt === undefined) {
@@ -699,7 +687,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     // Checks run on the plugin's own clock: every minute, and once at the earliest nextCheckAt.
     if (checks) {
       const stopTimer = startCheckTimer({
-        jobs, checksDir: checks, now, schedule: ctx.get('schedule'), save: saveJobsNow, emit, notify: closeNotify, preset: config.preset, timeZone: config.timeZone,
+        jobs, checksDir: checks, now, schedule: ctx.get('schedule'), save: saveJobsNow, emit, notify: closeNotify, preset: config.taskPreset, timeZone: config.timeZone,
         quiet: () => inQuiet(now(), quietRange, config.timeZone),
         quietEnd: () => nextQuietEnd(now(), quietRange, config.timeZone),
         // Nothing the session says can leave today once the push limit is spent: do not spend a turn finding out.
@@ -744,11 +732,6 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     wake: (n: number) => {
       const job = jobs.jobs.find((j) => j.n === n)
       if (job) job.pendingWake = { at: now(), reason: 'changed', prevBaseline: job.baseline }
-    },
-    /** Test seam: owes job n its first report, as a fresh wake. */
-    wakeFirst: (n: number) => {
-      const job = jobs.jobs.find((j) => j.n === n)
-      if (job) job.pendingWake = { at: now(), reason: 'first' }
     },
   }
 }

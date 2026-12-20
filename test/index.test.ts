@@ -42,12 +42,12 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
         if (createFails) throw new Error('boom')
         return { id: 'sched-' + creates.length, title: r.title, prompt: r.prompt, timing: r.timing, target: { kind: 'new_once', sessionId: 'session-' + creates.length, create: r.target.create }, status: 'active' }
       },
-      edit: async (r: any) => { edits.push(r); if (editThrows) throw new Error('target Session "x" does not exist'); if (missAll) return { id: r.id, code: 'schedule_not_found' }; const ok = tasks.some((x) => x.id === r.id && x.target.create?.agentPreset === 'p'); return ok ? { ...r, status: 'paused' } : { id: r.id, code: 'schedule_not_found' } },
+      edit: async (r: any) => { edits.push(r); if (editThrows) throw new Error('target Session "x" does not exist'); if (missAll) return { id: r.id, code: 'schedule_not_found' }; const ok = tasks.some((x) => x.id === r.id && ['p', 'im-push-task'].includes(x.target.create?.agentPreset ?? '')); return ok ? { ...r, status: 'paused' } : { id: r.id, code: 'schedule_not_found' } },
     } : undefined,
     tools: { register: (d: any) => { tools.set(d.name, d); return () => tools.delete(d.name) } },
     on: (e: string, h: (...a: any[]) => void) => { handlers.set(e, h); return () => handlers.delete(e) },
     effect: (body: () => () => void) => { dispose = body(); return dispose },
-    config: { bot: 'stub:1', ownerOpenId: 'owner', preset: 'p', timeZone: 'UTC', ...config },
+    config: { bot: 'stub:1', ownerOpenId: 'owner', preset: 'p', taskPreset: 'im-push-task', timeZone: 'UTC', ...config },
   }
   beforeApply?.(home)
   const seam = apply(ctx, ctx.config)!
@@ -122,11 +122,12 @@ test('over budget pauses new_once and known session targets of the preset', asyn
     { id: 'a', target: { kind: 'new', create: { agentPreset: 'p' } } },
     { id: 'b', target: { kind: 'new_once', create: { agentPreset: 'p' } } },
     { id: 'c', target: { kind: 'session', sessionId: 's1' } },
+    { id: 'e', target: { kind: 'new_once', create: { agentPreset: 'im-push-task' } } },
     { id: 'd', target: { kind: 'session', sessionId: 'stranger' } },
   ])
   h.turn('s1', 'the paid turn goes out even though it hits the cap', 'completed', 'schedule-x')
   await new Promise((r) => setTimeout(r, 10))
-  assert.deepEqual(h.edits.map((e) => e.id).sort(), ['a', 'b', 'c'])
+  assert.deepEqual(h.edits.map((e) => e.id).sort(), ['a', 'b', 'c', 'e'], 'the task preset (job sessions) is paused with the dispatch preset')
   assert.equal(h.sent.length, 0, 'unbound')
   assert.ok(h.log().some((l) => l.event === 'skip' && l.reason === 'unbound'))
 })
@@ -399,21 +400,20 @@ const row = (n: number, extra: Record<string, unknown> = {}) => ({
 })
 const writeJobs = (home: string, jobs: unknown[], nextN = jobs.length + 1) => {
   mkdirSync(join(home, 'im-push'), { recursive: true })
-  writeFileSync(join(home, 'im-push', 'jobs.json'), JSON.stringify({ version: 1, nextN, jobs }))
+  writeFileSync(join(home, 'im-push', 'jobs.json'), JSON.stringify({ version: 2, nextN, jobs }))
 }
 const jobRow = (h: ReturnType<typeof host>, n: number) => JSON.parse(readFileSync(join(process.env.DSH_HOME!, 'im-push', 'jobs.json'), 'utf8')).jobs.find((j: any) => j.n === n)
 const scriptCheck = { kind: 'script', path: 'job-1.run', sha256: 'x', interpreter: '/bin/sh' }
 
-test('a half-created row (active, no session) is closed at load and its script removed', (t) => {
+test('a session-less active row is a job that has not been woken yet: it stays, script and all', (t) => {
   const h = host(t, {}, [], (home) => {
     writeJobs(home, [row(1, { sessionId: undefined, nextCheckAt: undefined }), row(2)], 3)
     mkdirSync(join(home, 'im-push', 'checks'), { recursive: true })
     writeFileSync(join(home, 'im-push', 'checks', 'job-1.run'), '#!/bin/sh\n', { mode: 0o700 })
   })
-  assert.equal(jobRow(h, 1).status, 'closed')
-  assert.equal(jobRow(h, 2).status, 'active', 'a row with its session is left alone')
-  assert.ok(h.log().some((l: any) => l.event === 'follow-drop' && l.reason === 'half-created' && l.job === 1))
-  assert.throws(() => statSync(join(process.env.DSH_HOME!, 'im-push', 'checks', 'job-1.run')))
+  assert.deepEqual([jobRow(h, 1).status, jobRow(h, 1).sessionId, jobRow(h, 2).status], ['active', undefined, 'active'])
+  assert.equal(h.log().some((l: any) => l.event === 'follow-drop'), false)
+  assert.ok(statSync(join(process.env.DSH_HOME!, 'im-push', 'checks', 'job-1.run')))
 })
 
 test('invariant 1: job session text never reaches the owner without follow_report; a failed wake restores the baseline and backs off', async (t) => {
@@ -466,13 +466,45 @@ test('a wake turn that ends in a full stop clears the wake and pushes nothing; a
   assert.deepEqual([h.log().at(-1)?.event, h.log().at(-1)?.reason, h.log().at(-1)?.job], ['skip', 'follow-not-wake', 1])
 })
 
-test('a cancel feedback closes the job, drops the wake and answers 「已停掉」', async (t) => {
+test('a cancel feedback closes the job, drops the wake and answers 「已停 #n」', async (t) => {
   const h = host(t, {}, [], (home) => writeJobs(home, [row(1, { pendingWake: { at: Date.now(), reason: 'changed' } })]))
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-stop', text: '别盯了 1' })
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(jobRow(h, 1).status, 'closed')
   assert.equal(jobRow(h, 1).pendingWake, undefined)
-  assert.equal(h.sent.at(-1)?.text, '已停掉：跟进任务 #1')
+  assert.equal(h.sent.at(-1)?.text, '已停 #1')
+})
+
+test('a stop without a number closes the only watched job; with several watched it asks which; with none it says so', async (t) => {
+  const one = host(t, {}, [], (home) => writeJobs(home, [row(1)]))
+  one.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-a', text: '停' })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual([jobRow(one, 1).status, one.sent.at(-1)?.text], ['closed', '已停 #1'])
+  const h = host(t, {}, [], (home) => writeJobs(home, [row(1), row(2)]))
+  const owner = (key: string, text: string) => ({ chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key, text })
+  const waterfall = h.handlers.get('im/message')!
+  const through = () => Promise.resolve({ kind: 'ignored' })
+  h.emit('im/stored', owner('m-b', '别盯了'))
+  assert.deepEqual(await waterfall({ message: owner('m-b', '别盯了') }, through), { kind: 'handled', by: 'im-push' })
+  assert.deepEqual([h.sent.at(-1)?.text, jobRow(h, 1).status, jobRow(h, 2).status], ['在盯的有 #1 #2，回「停 1」', 'active', 'active'], 'two watched: nothing closes')
+  for (const [text, receipt] of [['停 2', '已停 #2'], ['不盯了 1', '已停 #1'], ['不要盯了 1', '#1 已经关闭了'], ['停 1', '#1 已经关闭了'], ['别盯了 2', '#2 已经关闭了']] as [string, string][]) {
+    h.emit('im/stored', owner('m-' + text, text))
+    assert.deepEqual(await waterfall({ message: owner('m-' + text, text) }, through), { kind: 'handled', by: 'im-push' }, text)
+    assert.equal(h.sent.at(-1)?.text, receipt, text)
+  }
+  assert.deepEqual([jobRow(h, 1).status, jobRow(h, 2).status], ['closed', 'closed'])
+  const live = host(t, {}, [], (home) => writeJobs(home, [row(1), row(2)]))
+  for (const [text, receipt] of [['做了 1', '已记下：跟进任务 #1 做完了'], ['没用 2', '已记下：跟进任务 #2 的结果没用']] as [string, string][]) {
+    live.emit('im/stored', owner('m-' + text, text))
+    assert.equal(live.sent.at(-1)?.text, receipt, text)
+  }
+  const gone = host(t, {}, [], (home) => writeJobs(home, [row(1, { status: 'closed' })]))
+  gone.emit('im/stored', owner('m-c', '停 1'))
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(gone.sent.at(-1)?.text, '#1 已经关闭了')
+  gone.emit('im/stored', owner('m-d', '停'))
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(gone.sent.at(-1)?.text, '现在没有在盯的任务')
 })
 
 /** w2-tools lands follow_report and the first-report tick; until then these two sit out. */
@@ -485,47 +517,34 @@ const needsW2 = (h: ReturnType<typeof host>, t: { skip(reason: string): void }) 
   return h.tools.get('follow_report')
 }
 
-test('invariant 3: a first report still pending is woken again once its backoff is over; a spent or delivered one is not', { timeout: 4_000 }, async (t) => {
-  const h = host(t, { quietHours: '00:00-00:01' }, [], (home) => writeJobs(home, [row(1, { firstReport: { status: 'pending', attempts: 1, lastSkip: 'daily-limit' }, nextCheckAt: 1 }), row(2, { firstReport: { status: 'pending', attempts: 3 } }), row(3, { firstReport: { status: 'delivered', attempts: 1 } })], 4))
-  if (!needsW2(h, t)) return
-  await new Promise((r) => setTimeout(r, 400))
-  assert.deepEqual(h.creates.map((c: any) => c.target.sessionId), ['job-1'], 'only the row that still owes a report, and only while attempts < 3')
-  assert.equal(jobRow(h, 1).firstReport.attempts, 2)
-  assert.ok(h.log().some((l: any) => l.event === 'follow-wake' && l.reason === 'first' && l.job === 1 && l.session === 'job-1' && l.op))
-})
-
-test('invariant 2: a first report is committed only once the send settled', async (t) => {
-  const h = host(t, { cooldownMinutes: 0 }, [], (home) => writeJobs(home, [row(1, { firstReport: { status: 'pending', attempts: 0 }, pendingWake: { at: Date.now(), reason: 'first' } })]))
+test('a rule report is committed only once the send settled; nothing is counted or closed before', async (t) => {
+  const h = host(t, { cooldownMinutes: 0 }, [], (home) => writeJobs(home, [row(1, { end: { kind: 'count', max: 5, done: 0 }, pendingWake: { at: Date.now(), reason: 'changed' } })]))
   const tool = needsW2(h, t)
   if (!tool) return
   ownerSays(h)
-  const call = () => tool.execute({ n: 1, first: true, text: '仓库干净，没有未提交的改动' }, { agent: { session: { id: 'job-1' } } })
+  const call = () => tool.execute({ n: 1, rule: 1, text: 'CI 连续红了 3 次' }, { agent: { session: { id: 'job-1' } } })
   h.sendFails('failed')
   const firstCall = await call()
   assert.equal(firstCall.ok, true, 'handed to the send chain: ' + JSON.stringify(firstCall))
   await new Promise((r) => setTimeout(r, 700))
   let r1 = jobRow(h, 1)
-  assert.equal(r1.firstReport.status, 'pending', 'a send that did not reach the chat commits nothing')
-  assert.equal(r1.status, 'active')
+  assert.deepEqual([r1.status, r1.pushes.count], ['active', 0], 'a send that did not reach the chat commits nothing')
   assert.ok(h.log().some((l: any) => l.event === 'follow-report' && l.outcome === 'failed' && l.job === 1))
   assert.ok(h.sent.every((s: any) => String(s.op).startsWith('follow-report:1:')), 'op is unique per report')
-  // The report has been used up by that wake: a second call in the same wake is refused until the tick wakes the job again.
   const twice = await call()
   assert.equal(twice.ok, false, 'the same wake reports once: ' + JSON.stringify(twice))
-  h.seam.wakeFirst(1)
+  h.seam.wake(1)
   h.sendFails('confirmed')
   assert.equal((await call()).ok, true)
   await new Promise((r) => setTimeout(r, 50))
   r1 = jobRow(h, 1)
-  assert.equal(r1.firstReport.status, 'delivered')
-  assert.equal(r1.pushes.count, 0, 'the first report does not count against the job cap')
-  assert.equal(h.sent.at(-1)?.text, '#1 仓库干净，没有未提交的改动')
-  // The wake turn ends after the tool: its own text is dropped.
+  assert.deepEqual([r1.status, r1.pushes.count, r1.end.done], ['active', 1, 1])
+  assert.equal(h.sent.at(-1)?.text, '#1 CI 连续红了 3 次', 'no rule suffix (§2.2)')
+  assert.ok(h.log().some((l: any) => l.event === 'follow-report' && l.op === 'rule=1'), 'the rule is in the event log')
   h.turn('job-1', 'and here is my long final answer', 'completed', 'sched-wake')
   assert.equal(h.sent.length, 2)
   assert.ok(h.log().some((l: any) => l.event === 'skip' && l.reason === 'follow-tool-reported' && l.job === 1))
   assert.equal(jobRow(h, 1).pendingWake, undefined)
-  // A rejected call is not a report: the wake fails with the last code and the baseline comes back.
   const row1 = jobRow(h, 1)
   row1.pendingWake = { at: 1, reason: 'changed', prevBaseline: 'bbbb' }
   writeJobs(process.env.DSH_HOME!, [row1], 2)
@@ -584,7 +603,7 @@ test('closing a job by feedback removes its check script; a script that will not
   assert.ok(h.log().some((l: any) => l.event === 'follow-feedback' && l.job === 2 && l.outcome === 'cancel'), 'the close itself is not disturbed')
 })
 
-test('follow_create tells the owner itself: job number, what is watched, how to change or stop; the model only gets 「不要再复述」', async (t) => {
+test('follow_create tells the owner itself in one message: what is watched, what the first check said, how to stop; no session, no turn', async (t) => {
   const h = host(t, {})
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-1', text: '盯一下 CI' })
   const readEvents = async () => [{ type: 'user/message', data: { source: { kind: 'im' }, content: [{ type: 'text', text: '<im-chat key="stub:1|user:owner" source="stub" type="direct" />\n<im-message>盯一下 CI</im-message>' }] } }]
@@ -593,8 +612,9 @@ test('follow_create tells the owner itself: job number, what is watched, how to 
   const c = h.sent.at(-1)!
   assert.ok(String(c.op).startsWith('follow-create:1:'), 'its own operation id, not a push of the first report')
   assert.deepEqual([c.key, c.quote], ['stub:1|user:owner', 'm-1'], 'a passive reply to the request')
-  assert.deepEqual(String(c.text).split('\n'), ['#1 已建，盯着：CI。每 30 分钟看一次，有结果即止。', '会推给你的：', '1. CI 连续红了 3 次', '其他情况不打扰，现状马上发你。', '想改频率或规则直接告诉我；不想盯了回「别盯了 1」。'])
-  assert.equal(jobRow(h, 1).firstReport.status, 'pending', 'the confirmation is not the first report')
+  assert.deepEqual(String(c.text).split('\n'), ['在盯：CI', '现在：还没有可报的', '有动静会告诉你。回「停」或「别盯了 1」结束。'], '§2.1 read-back')
+  assert.equal(h.creates.length, 0, 'no session is made at create time: the first wake makes it')
+  assert.equal(jobRow(h, 1).sessionId, undefined)
 })
 
 const endsByItself = async (t: Parameters<typeof host>[0], extra: Record<string, unknown>, waitMs = 0) => {
@@ -621,18 +641,18 @@ test('reaching the until time ends the job at the next tick; the message carries
   assert.equal(jobRow(h, 1).status, 'closed', JSON.stringify(h.log().slice(-3)))
   assert.deepEqual([h.sent.at(-1)?.text, [...new Set(h.log().filter((l: any) => l.event === 'follow-close').map((l: any) => l.reason))]], [`#1 到了 ${stamp}，停止盯：w`, ['until']], JSON.stringify(h.log().slice(-6)))
 })
-test('a result job ends with the report itself, and the report names the rule it hit', async (t) => {
+test('a result job ends with the report itself; the push carries no rule suffix', async (t) => {
   const h = host(t, {}, [], (home) => writeJobs(home, [row(1, { pendingWake: { at: Date.now(), reason: 'changed' } })]))
   ownerSays(h)
   const out = await h.tools.get('follow_report')!.execute({ n: 1, rule: 1, text: 'CI 连续红了 3 次' }, { agent: { session: { id: 'job-1' } } })
   assert.equal(out.ok, true, JSON.stringify(out))
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(jobRow(h, 1).status, 'reported')
-  assert.equal(h.sent.at(-1)?.text, '#1 CI 连续红了 3 次 → 命中：CI 红了')
+  assert.equal(h.sent.at(-1)?.text, '#1 CI 连续红了 3 次', 'the rule is the event log\'s, not the message\'s')
 })
 
 test("a self-ended job notice waits for the digest when the day quota is gone", async (t) => {
-  const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Hong_Kong' }).format(new Date())
+  const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'UTC' }).format(new Date())
   const h = host(t, {}, [], (home) => {
     writeJobs(home, [row(1, { pendingWake: { at: Date.now(), reason: 'changed' }, end: { kind: 'count', max: 3, done: 3 } })])
     writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, day: { date, count: 6, recent: [], inputTokens: 0, turns: 0, refusedStreak: 0 }, held: [], paused: { budget: [], circuit: [] }, sessions: [], scanned: { budget: '', circuit: '' } }))
