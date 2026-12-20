@@ -276,6 +276,20 @@ test('a feedback message pumped again after a reload is recognised by the job it
   assert.equal(next, 1)
 })
 
+test('a spent push limit blocks the check timer itself: no script run, no wake', async (t) => {
+  const h = host(t, { dailyLimit: 1, quietHours: '00:00-00:01' }, [], (home) => {
+    mkdirSync(join(home, 'im-push', 'checks'), { recursive: true })
+    writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, day: { date: '2026-12-20', count: 1, recent: [], inputTokens: 0, turns: 0, refusedStreak: 0 }, held: [], paused: { budget: [], circuit: [] }, sessions: [], scanned: { budget: '', circuit: '' } }))
+    writeFileSync(join(home, 'im-push', 'jobs.json'), JSON.stringify({ version: 1, nextN: 4, jobs: [{ n: 3, status: 'active', origin: { chat: 'stub:1|user:owner', messageKey: 'm-3', text: 'x', at: 0 }, watch: 'w', check: { kind: 'script', path: 'never-runs.sh' }, everyMinutes: 5, end: { kind: 'result' }, createdAt: 0, sessionId: 's3', nextCheckAt: Date.now() - 1_000 }] }))
+    writeFileSync(join(home, 'im-push', 'checks', 'never-runs.sh'), '#!/bin/sh\necho ran\n', { mode: 0o755 })
+  })
+  const dir = join(process.env.DSH_HOME!, 'im-push')
+  await new Promise((r) => setTimeout(r, 300))
+  const jobs = JSON.parse(readFileSync(join(dir, 'jobs.json'), 'utf8')).jobs
+  assert.equal(jobs[0].baseline, undefined, 'the script never ran while the push limit was spent')
+  assert.ok(h.log().some((l: any) => l.event === 'follow-check' && l.reason === 'skipped:limit'), 'skipped:limit is logged: ' + JSON.stringify(h.log().map((l: any) => l.event + (l.reason ? ':' + String(l.reason).slice(0, 60) : ''))))
+  assert.equal(h.log().filter((l: any) => l.event === 'follow-check').length, 1, 'one line, not one per spin')
+})
 test('when held is full the oldest item is dropped and the newest kept', (t) => {
   const h = host(t, { quietHours: '00:00-23:59' })
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
