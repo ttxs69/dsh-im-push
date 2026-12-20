@@ -24,7 +24,7 @@
 | 预算暂停每次超预算轮都重新扫描 schedule（同一时刻每种原因只扫一次，id 去重），不再每天一次 | 可用 | src/index.ts pauseAll | test/index.test.ts |
 | Job 会话的轮次结束：只有 wakePending 里有编号的 active Job 轮次才算唤醒轮；非句号的回复前加「#n 」过 gate，send 或 hold 才改 reported 并存 result，skip 保持 active 下次再查；句号不推；已耗尽则关闭。非唤醒轮（holder 轮、关闭后的迟到轮）丢弃并记 skip:follow-not-wake / follow-closed | 可用 | src/index.ts handle / dispatch | test/follow.test.ts |
 | 任务结束（count 用满或 until 到期，含无变化分支）推一条「#n 已停止盯：<watch>」，走 deliver（gate、operationId、事件） | 可用 | src/index.ts closeNotify，src/follow.ts notify | test/follow.test.ts |
-| 反馈：owner 回「做了 n」/「没用 n」匹配 reported 的 Job，写 feedback 改 closed，quote 原消息回一句确认；无 key 或无匹配不发 | 可用 | src/index.ts im/stored | test/follow.test.ts |
+| 反馈：owner 回「做了 n」/「没用 n」匹配 active 或 reported 的 Job，写 feedback 改 closed 并清掉在途唤醒，确认走 deliver（过门控、operationId feedback:n、quote 原消息、记 follow-feedback-ack）；编号不存在回「没有 #n」，已关闭回「#n 已经关闭了」，都带 quote；无 key 不发 | 可用 | src/index.ts im/stored | test/follow.test.ts |
 | inject [im, schedule, tools]：插件只在带 dsh-schedule 的宿主加载；cordis 要求访问 ctx.tools 必须先 inject | 可用 | src/index.ts inject，README 跟进任务 | 隔离宿主 2026-12-20（没 inject tools 时加载失败） |
 | 静默回复：空、"."、"。" 都算「不值得说」，不推送不标记 | 可用 | src/gate.ts isQuietText | test/follow.test.ts，隔离宿主 holder 轮回「。」未推送 |
 | 建任务后立刻重挂早到定时器，新 Job 按自己的 nextCheckAt 检查 | 可用 | src/follow.ts startCheckTimer poke，src/index.ts jobAdded | test/follow.test.ts，隔离宿主 follow-wake 落在 nextCheckAt+200ms |

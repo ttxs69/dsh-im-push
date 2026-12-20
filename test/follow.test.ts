@@ -20,12 +20,12 @@ function host(t: { after(f: () => void): void }, extra: Record<string, unknown> 
   const creates: any[] = []
   const tools = new Map<string, any>()
   let createFails = false
-  const sent: { text: unknown; quote?: string }[] = []
+  const sent: { text: unknown; quote?: string; op?: string }[] = []
   const ctx: any = {
     im: {
       chat: (key: string) => (key === 'stub:1|user:owner' ? { key } : undefined),
       send: async (_key: string, content: unknown, options: any) => {
-        sent.push({ text: content, quote: options?.quote })
+        sent.push({ text: content, quote: options?.quote, op: options?.operationId })
         return { status: 'confirmed' }
       },
     },
@@ -505,12 +505,10 @@ test('a silent wake-up turn on a job whose until has passed closes it and pushes
 })
 // ---- feedback ----
 
-test('"做了 1" closes the reported job, records the feedback and confirms with a quote', async (t) => {
+test('"做了 1" closes the reported job, records the feedback and confirms through the gate with a quote', async (t) => {
   const h = host(t)
   h.owner('盯着构建')
   await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'fb-too-early', text: '做了 1' })
-  assert.equal(h.sent.length, 0, 'not reported yet: nothing to confirm')
   h.wake(1)
   h.turn('session-1', '构建失败了')
   await new Promise((r) => setTimeout(r, 30))
@@ -520,11 +518,28 @@ test('"做了 1" closes the reported job, records the feedback and confirms with
   const ack = h.sent.at(-1)!
   assert.equal(ack.quote, 'fb-1')
   assert.equal(ack.text, '已记下：跟进任务 #1 做完了')
+  assert.equal(ack.op, 'feedback:1')
+  assert.equal(h.log().filter((e) => e.event === 'follow-feedback-ack').at(-1)!.outcome, 'confirmed')
   const [job] = h.jobs().jobs
   assert.deepEqual([job.status, job.feedback?.kind, job.feedback?.messageKey], ['closed', 'done', 'fb-1'])
 })
 
-test('"没用 1" records useless; an unknown number or no message key sends nothing', async (t) => {
+test('"做了 n" closes an active job too; a late wake for it is dropped', async (t) => {
+  const h = host(t)
+  h.owner('盯着构建')
+  await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })
+  h.wake(1)
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'fb-a', text: '做了 1' })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(h.jobs().jobs[0].status, 'closed')
+  assert.equal(h.sent.at(-1)!.text, '已记下：跟进任务 #1 做完了')
+  h.turn('session-1', '构建失败了')
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(h.sent.length, 1, 'closed job: the push is not sent')
+  assert.equal(h.jobs().jobs[0].status, 'closed')
+})
+
+test('"没用 1" records useless; an unknown number gets a quoted 「没有 #n」; no message key sends nothing', async (t) => {
   const h = host(t)
   h.owner('盯着')
   await h.call('follow_create', { watch: 'a', check: { kind: 'model', question: 'q' }, everyMinutes: 30 })
@@ -533,11 +548,17 @@ test('"没用 1" records useless; an unknown number or no message key sends noth
   h.turn('session-2', '结果')
   await new Promise((r) => setTimeout(r, 30))
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'x', text: '做了 9' })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.deepEqual([h.sent.at(-1)!.text, h.sent.at(-1)!.quote], ['没有 #9', 'x'])
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, text: '没用 2' })
   assert.equal(h.jobs().jobs[1].status, 'reported', 'no message key: no feedback')
+  assert.equal(h.sent.length, 2, 'push + 没有 #9 only')
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'fb-2', text: '没用 2' })
   await new Promise((r) => setTimeout(r, 30))
   assert.equal(h.sent.at(-1)!.text, '已记下：跟进任务 #2 的结果没用')
   assert.deepEqual([h.jobs().jobs[1].status, h.jobs().jobs[1].feedback?.kind], ['closed', 'useless'])
   assert.equal(h.jobs().jobs[0].status, 'active')
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'fb-again', text: '做了 2' })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(h.sent.at(-1)!.text, '#2 已经关闭了')
 })
