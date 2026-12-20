@@ -606,24 +606,28 @@ export const TOLD = '已告知用户，不要再复述'
 /** Characters of the first check's output that go into the read-back. */
 export const READBACK_OUTPUT_MAX = 300
 const head = (s: string): string => {
-  const room = s.slice(0, READBACK_OUTPUT_MAX)
+  const cut = s.length > READBACK_OUTPUT_MAX
+  const room = s.slice(0, cut ? READBACK_OUTPUT_MAX - 1 : READBACK_OUTPUT_MAX)
   // Never leave half a surrogate pair at the cut.
   return /[\uD800-\uDBFF]/.test(room.at(-1) ?? '') && s.length > room.length ? room.slice(0, -1) : room
 }
 
+/** `${n} 分钟` or `${n} 小时` when the interval divides the hour. */
+export const everyText = (everyMinutes: number): string => (everyMinutes % 60 === 0 ? `${everyMinutes / 60} 小时` : `${everyMinutes} 分钟`)
+
 /** What the plugin sends the owner itself when a job stands (DESIGN-v3 §2.1): what is watched, what the first check saw, how it is stopped. */
-export function readbackText(n: number, a: { watch: string; check: { kind: string; emptyNote?: string }; replaces?: number }, run: FirstRun, quiet: boolean): string {
-  const now = run.status === 'output' ? head(run.output).replace(/\s*\n\s*/g, ' / ') : run.status === 'empty' ? a.check.emptyNote?.trim() || '还没有可报的' : `第一次检查没跑成：${run.failed}，会按间隔重试`
+export function readbackText(n: number, a: { watch: string; check: { kind: string; emptyNote?: string }; everyMinutes: number; replaces?: number }, run: FirstRun, quiet: boolean): string {
+  const now = run.status === 'output' ? head(run.output).replace(/\s*\n\s*/g, ' / ') : run.status === 'empty' ? a.check.emptyNote?.trim() || '还没有可报的' : `第一次检查没跑成：${failureText(run.failed)}，会按间隔重试`
   return [
-    `在盯：${a.watch}${a.replaces ? `（接替 #${a.replaces}）` : ''}`,
+    `在盯：${a.watch}${a.replaces ? `（接替 #${a.replaces}）` : ''}，每 ${everyText(a.everyMinutes)}${a.check.kind === 'model' ? '看' : '查'}一次`,
     `现在：${now}${quiet ? '（现在是静默期，命中也等静默期结束一起发）' : ''}`,
-    `有动静会告诉你。回「停」或「别盯了 ${n}」结束。`,
+    `有动静会以「#${n}」开头发你。回「停」结束。`,
   ].join('\n')
 }
 
 /** The user is told by the plugin; the model gets one sentence, or the read-back to relay when the send failed. */
 async function created(deps: FollowDeps, job: Job, run: FirstRun, quiet: boolean, replaces?: number): Promise<{ ok: true; n: number; text: string }> {
-  const text = readbackText(job.n, { watch: job.watch, replaces, check: job.check.kind === 'script' ? { kind: 'script', emptyNote: job.check.emptyNote } : { kind: 'model' } }, run, quiet)
+  const text = readbackText(job.n, { watch: job.watch, everyMinutes: job.everyMinutes, replaces, check: job.check.kind === 'script' ? { kind: 'script', emptyNote: job.check.emptyNote } : { kind: 'model' } }, run, quiet)
   const told = deps.tellUser === undefined ? false : await deps.tellUser(text, job.n)
   return { ok: true, n: job.n, text: told ? TOLD : text + '\n（这条确认没有发出去，请原样转告用户）' }
 }
@@ -631,7 +635,7 @@ async function created(deps: FollowDeps, job: Job, run: FirstRun, quiet: boolean
 /** The user-facing text of one job in follow_list (x3 M3): three lines, local time, no internal counters unless something is wrong. */
 export function describeJob(job: Job, opts: { timeZone?: string; today?: string } = {}): string {
   const t = (ms: number) => fmtLocal(ms, opts.timeZone)
-  const every = job.everyMinutes % 60 === 0 ? `${job.everyMinutes / 60} 小时` : `${job.everyMinutes} 分钟`
+  const every = everyText(job.everyMinutes)
   const l1 = `#${job.n} ${job.status === 'reported' ? '已出结果，已结束。' : ''}盯着：${job.watch}`
   const next = job.status !== 'active' || job.nextCheckAt === undefined ? '' : `，下次 ${t(job.nextCheckAt)}`
   const end = job.end.kind === 'count' ? `（最多推 ${job.end.max} 次）` : job.end.kind === 'until' ? `（盯到 ${t(job.end.at)}）` : ''

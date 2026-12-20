@@ -612,7 +612,7 @@ test('follow_create tells the owner itself in one message: what is watched, what
   const c = h.sent.at(-1)!
   assert.ok(String(c.op).startsWith('follow-create:1:'), 'its own operation id, not a push of the first report')
   assert.deepEqual([c.key, c.quote], ['stub:1|user:owner', 'm-1'], 'a passive reply to the request')
-  assert.deepEqual(String(c.text).split('\n'), ['在盯：CI', '现在：还没有可报的', '有动静会告诉你。回「停」或「别盯了 1」结束。'], '§2.1 read-back')
+  assert.deepEqual(String(c.text).split('\n'), ['在盯：CI，每 30 分钟看一次', '现在：还没有可报的', '有动静会以「#1」开头发你。回「停」结束。'], '§2.1 read-back')
   assert.equal(h.creates.length, 0, 'no session is made at create time: the first wake makes it')
   assert.equal(jobRow(h, 1).sessionId, undefined)
 })

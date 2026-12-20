@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { ACTIVE_MAX, REPORT_TEXT_HARD_MAX, clipReport, type FollowDeps, type ReportPush, type ReportReject, registerFollowTools, runDueChecks, startCheckTimer, type TimerDeps, describeJob, wakePrompt, NOT_INSTRUCTION, readbackText, TOLD } from '../src/follow.ts'
+import { ACTIVE_MAX, REPORT_TEXT_HARD_MAX, clipReport, type FollowDeps, type ReportPush, type ReportReject, registerFollowTools, runDueChecks, startCheckTimer, type TimerDeps, describeJob, wakePrompt, NOT_INSTRUCTION, readbackText, TOLD, failureText, type FailureKind } from '../src/follow.ts'
+import { jobForSession } from '../src/jobs.ts'
 import { type Check, JOB_PUSH_PER_DAY, type Job, type JobsFile, REPORT_TEXT_MAX, WAKE_TTL_MS } from '../src/jobs.ts'
 import { scriptFile } from '../src/script.ts'
 import { emptyState } from '../src/state.ts'
@@ -97,7 +98,7 @@ test('follow_create runs the check once, tells the owner itself, creates no sess
   assert.equal(h.events.filter((e) => e.event === 'follow-wake').length, 0)
   assert.equal(h.pushes.length, 0, 'nothing reaches the user without follow_report')
   assert.equal(h.render('follow_create', createArgs, out), TOLD, 'the read-back is not the model\'s to relay any more')
-  assert.deepEqual(h.told, [{ n: 1, text: '在盯：构建有没有失败\n现在：还没有可报的\n有动静会告诉你。回「停」或「别盯了 1」结束。' }])
+  assert.deepEqual(h.told, [{ n: 1, text: '在盯：构建有没有失败，每 30 分钟看一次\n现在：还没有可报的\n有动静会以「#1」开头发你。回「停」结束。' }])
 })
 
 test('a script check is landed and run once; its output, its empty note, or its failure is the read-back', async (t) => {
@@ -108,14 +109,15 @@ test('a script check is landed and run once; its output, its empty note, or its 
   const job = h.jobs.jobs[0]
   const sc = job.check as Extract<Check, { kind: 'script' }>
   assert.deepEqual([sc.kind, sc.args, sc.cwd, sc.emptyNote, job.failures, job.baseline?.length], ['script', ['-a'], '/tmp', '没有新提交', 0, 16])
-  assert.equal(h.told[0].text, '在盯：构建有没有失败\n现在：v1\n有动静会告诉你。回「停」或「别盯了 1」结束。')
+  assert.equal(h.told[0].text, '在盯：构建有没有失败，每 5 分钟查一次\n现在：v1\n有动静会以「#1」开头发你。回「停」结束。')
   await h.create({ watch: 'e', check: { kind: 'script', source: '#!/bin/sh\n# empty: 还没发布\n' }, everyMinutes: 5 })
   assert.ok(h.told[1].text.includes('现在：还没发布\n'), h.told[1].text)
   await h.create({ watch: 'f', check: { kind: 'script', source: '#!/bin/sh\nexit 3\n' }, everyMinutes: 5 })
-  assert.equal(h.told[2].text, '在盯：f\n现在：第一次检查没跑成：退出码非零，会按间隔重试\n有动静会告诉你。回「停」或「别盯了 3」结束。')
+  assert.equal(h.told[2].text, '在盯：f，每 5 分钟查一次\n现在：第一次检查没跑成：脚本报错（退出码非零），会按间隔重试\n有动静会以「#3」开头发你。回「停」结束。')
   assert.deepEqual([h.jobs.jobs[2].failures, h.jobs.jobs[2].baseline, existsSync(join(h.checksDir, scriptFile(3)))], [1, undefined, true], 'a failed first run still gets its job')
-  assert.equal(readbackText(4, { watch: 'w', replaces: 2, check: { kind: 'script' } }, { status: 'output', output: 'x'.repeat(299) + '👍' }, true), '在盯：w（接替 #2）\n现在：' + 'x'.repeat(299) + '（现在是静默期，命中也等静默期结束一起发）\n有动静会告诉你。回「停」或「别盯了 4」结束。', 'first 300 characters, cut on a character boundary')
-  assert.equal(readbackText(4, { watch: 'w', check: { kind: 'script' } }, { status: 'output', output: 'a\nb' }, false).split('\n')[1], '现在：a / b')
+  assert.equal(readbackText(4, { watch: 'w', replaces: 2, check: { kind: 'script' }, everyMinutes: 5 }, { status: 'output', output: 'x'.repeat(299) + '👍' }, true), '在盯：w（接替 #2），每 5 分钟查一次\n现在：' + 'x'.repeat(299) + '…（现在是静默期，命中也等静默期结束一起发）\n有动静会以「#4」开头发你。回「停」结束。', 'first 299 characters on a character boundary, then an ellipsis because something was cut')
+  assert.equal(readbackText(4, { watch: 'w', check: { kind: 'script' }, everyMinutes: 120 }, { status: 'output', output: 'x'.repeat(300) }, false).split('\n')[0], '在盯：w，每 2 小时查一次', 'exactly the limit: nothing cut, no ellipsis; hours when the interval divides the hour')
+  assert.equal(readbackText(4, { watch: 'w', check: { kind: 'script' }, everyMinutes: 5 }, { status: 'output', output: 'a\nb' }, false).split('\n')[1], '现在：a / b')
 })
 
 test('bad arguments fail the creation with the model-facing message and store nothing', async (t) => {
@@ -199,10 +201,10 @@ test('a model job created in quiet hours is created the same way; the read-back 
   assert.equal(h.creates.length, 0)
   assert.equal(h.jobs.jobs[0].sessionId, undefined)
   assert.equal(h.render('follow_create', createArgs, out), TOLD)
-  assert.equal(h.told[0].text, '在盯：构建有没有失败\n现在：还没有可报的（现在是静默期，命中也等静默期结束一起发）\n有动静会告诉你。回「停」或「别盯了 1」结束。')
+  assert.equal(h.told[0].text, '在盯：构建有没有失败，每 30 分钟看一次\n现在：还没有可报的（现在是静默期，命中也等静默期结束一起发）\n有动静会以「#1」开头发你。回「停」结束。')
   h.setQuiet(false)
   const second = await h.create({ watch: 'b', replaces: 1 })
-  assert.ok(h.told[1].text.startsWith('在盯：b（接替 #1）\n'), h.told[1].text)
+  assert.ok(h.told[1].text.startsWith('在盯：b（接替 #1），'), h.told[1].text)
   assert.equal(h.jobs.jobs[0].status, 'closed')
   assert.equal(second.n, 2)
 })
