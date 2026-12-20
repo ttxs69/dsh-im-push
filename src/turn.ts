@@ -67,6 +67,13 @@ export class TurnTracker {
     return this.turns.has(sessionId)
   }
 
+  /** Input tokens charged so far in the session's running turn: the largest value seen per step, summed. */
+  inputSoFar(sessionId: string): number {
+    let sum = 0
+    for (const n of this.turns.get(sessionId)?.steps.values() ?? []) sum += n
+    return sum
+  }
+
   forget(sessionId: string): void {
     this.turns.delete(sessionId)
   }

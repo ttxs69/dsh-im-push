@@ -7,7 +7,7 @@ import { isQuietText } from './gate.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
 import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
 import { inQuiet, nextLocalMidnight, nextQuietEnd, parseQuietHours } from './quiet.ts'
-import { backoffMs, checksDirOf, ensureChecksDir, exhausted, jobForSession, loadJobs, MAX_BACKOFF_MS, parseFeedback, saveJobs, type Job, type JobsFile } from './jobs.ts'
+import { ANSWER_MAX, backoffMs, checksDirOf, failWake, ensureChecksDir, exhausted, jobForSession, loadJobs, MAX_BACKOFF_MS, parseFeedback, saveJobs, type Job, type JobsFile } from './jobs.ts'
 import { removeScript } from './script.ts'
 import { HELD_MAX, heldByOther, hostStartedAt, loadState, rollover, saveState } from './state.ts'
 import { TurnTracker } from './turn.ts'
@@ -70,7 +70,7 @@ async function listAll(schedule: any): Promise<any[]> {
 }
 
 /** The host calls this with the plugin's scope. All registration goes through ctx.effect. */
-export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => void } | undefined {
+export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => void; wakeFirst: (n: number) => void } | undefined {
   const config = resolveConfig(raw)
   if (!config.enabled) return
   const statePath = stateFile()
@@ -201,8 +201,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       timeZone: config.timeZone,
       quiet: () => inQuiet(now(), parseQuietHours(config.quietHours), config.timeZone),
       quietEnd: () => nextQuietEnd(now(), parseQuietHours(config.quietHours), config.timeZone),
-      // TODO(w3-host): the tracker sums a turn's input only at turn/end; until it exposes the running sum this is 0.
-      turnInput: () => 0,
+      // What this turn has spent so far, from the steps the tracker has already seen (0 before the first usage block).
+      turnInput: (sessionId: string) => tracker.inputSoFar(sessionId),
       pushReport: (job: Job, text: string) => pushReport(job, text),
       reportRejected: (sessionId: string, _job: Job, code: string) => {
         lastReject.set(sessionId, code)
@@ -404,6 +404,13 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   const onRollover = (): void => {
     if (!rollover(state, now(), config.timeZone)) return
     emit({ ts: now(), event: 'rollover', reason: state.day.date })
+    // One line per job with checks yesterday: what the day cost, before the counters start over.
+    for (const j of jobs.jobs) {
+      if (j.day === undefined || j.status === 'closed') continue
+      emit({ ts: now(), event: 'follow-check', job: j.n, reason: `day checks=${j.day.checks} changed=${j.day.changed} failed=${j.day.failed}` })
+      delete j.day
+    }
+    saveJobsNow()
     resumeAll('budget')
     releaseHeld()
     save()
@@ -501,6 +508,13 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       pauseAll('budget')
     }
     if (!outcome.completed) {
+      // A wake turn that ended without completing (cancelled, interrupted) is over: a report that was pushed counts, anything else is a failed wake.
+      const pending = jobForSession(jobs, outcome.sessionId)
+      if (pending?.pendingWake) {
+        if (reported.delete(outcome.sessionId)) delete pending.pendingWake
+        else failWake(pending, now())
+        saveJobsNow()
+      }
       save()
       return
     }
@@ -530,6 +544,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: job.status === 'active' ? 'follow-not-wake' : 'follow-closed', job: job.n })
       return
     }
+    if (job.check.kind === 'model' && !isQuietText(outcome.text.trim())) job.lastAnswer = { at: now(), text: outcome.text.slice(0, ANSWER_MAX) }
     if (toolReported) {
       delete job.pendingWake
       saveJobsNow()
@@ -545,11 +560,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     }
     // No call and text: the preset does not see the tool (no-tool-call) or ignored it (no-rule-cited).
     const reason = reject !== undefined ? `tool-rejected:${reject}` : job.reportCalled ? 'no-rule-cited' : 'no-tool-call'
-    job.failures = (job.failures ?? 0) + 1
-    const interval = job.everyMinutes * 60_000
-    job.nextCheckAt = now() + (job.check.kind === 'model' ? Math.min(2 * interval, MAX_BACKOFF_MS) : backoffMs(job))
-    job.baseline = wake.prevBaseline
-    delete job.pendingWake
+    failWake(job, now())
     saveJobsNow()
     emit({ ts: now(), event: 'follow-wake', job: job.n, session: outcome.sessionId, turn: outcome.turn, outcome: 'failed', reason, failures: job.failures, next: job.nextCheckAt, level: 'error' })
   }
@@ -613,6 +624,12 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
           job.status = 'closed'
           job.nextCheckAt = undefined
           delete job.pendingWake
+          // The owner is done with this job: its script goes the same way, whatever the close reason.
+          try {
+            removeScript(checks, job.n)
+          } catch (e) {
+            emit({ ts: now(), event: 'error', job: job.n, reason: `feedback-remove-script: ${redact(String((e as Error)?.message ?? e))}`, level: 'warn' })
+          }
           saveJobsNow()
           emit({ ts: now(), event: 'follow-feedback', job: job.n, outcome: feedback.kind })
             const receipt = feedback.kind === 'done' ? `已记下：跟进任务 #${job.n} 做完了` : feedback.kind === 'useless' ? `已记下：跟进任务 #${job.n} 的结果没用` : `已停掉：跟进任务 #${job.n}`
@@ -661,7 +678,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     // Checks run on the plugin's own clock: every minute, and once at the earliest nextCheckAt.
     if (checks) {
       const stopTimer = startCheckTimer({
-        jobs, checksDir: checks, now, schedule: ctx.get('schedule'), save: saveJobsNow, emit, notify: closeNotify, preset: config.preset,
+        jobs, checksDir: checks, now, schedule: ctx.get('schedule'), save: saveJobsNow, emit, notify: closeNotify, preset: config.preset, timeZone: config.timeZone,
         quiet: () => inQuiet(now(), quietRange, config.timeZone),
         quietEnd: () => nextQuietEnd(now(), quietRange, config.timeZone),
         // Nothing the session says can leave today once the push limit is spent: do not spend a turn finding out.
@@ -706,6 +723,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     wake: (n: number) => {
       const job = jobs.jobs.find((j) => j.n === n)
       if (job) job.pendingWake = { at: now(), reason: 'changed', prevBaseline: job.baseline }
+    },
+    /** Test seam: owes job n its first report, as a fresh wake. */
+    wakeFirst: (n: number) => {
+      const job = jobs.jobs.find((j) => j.n === n)
+      if (job) job.pendingWake = { at: now(), reason: 'first' }
     },
   }
 }

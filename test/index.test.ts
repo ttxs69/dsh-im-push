@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -467,7 +467,7 @@ test('a wake turn that ends in a full stop clears the wake and pushes nothing; a
 })
 
 test('a cancel feedback closes the job, drops the wake and answers 「已停掉」', async (t) => {
-  const h = host(t, {}, [], (home) => writeJobs(home, [row(1, { pendingWake: { at: 1, reason: 'changed' } })]))
+  const h = host(t, {}, [], (home) => writeJobs(home, [row(1, { pendingWake: { at: Date.now(), reason: 'changed' } })]))
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-stop', text: '别盯了 1' })
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(jobRow(h, 1).status, 'closed')
@@ -485,8 +485,8 @@ const needsW2 = (h: ReturnType<typeof host>, t: { skip(reason: string): void }) 
   return h.tools.get('follow_report')
 }
 
-test('invariant 3: a first report still pending is woken again whatever nextCheckAt says', { timeout: 4_000 }, async (t) => {
-  const h = host(t, { quietHours: '00:00-00:01' }, [], (home) => writeJobs(home, [row(1, { firstReport: { status: 'pending', attempts: 1, lastSkip: 'daily-limit' } }), row(2, { firstReport: { status: 'pending', attempts: 3 } }), row(3, { firstReport: { status: 'delivered', attempts: 1 } })], 4))
+test('invariant 3: a first report still pending is woken again once its backoff is over; a spent or delivered one is not', { timeout: 4_000 }, async (t) => {
+  const h = host(t, { quietHours: '00:00-00:01' }, [], (home) => writeJobs(home, [row(1, { firstReport: { status: 'pending', attempts: 1, lastSkip: 'daily-limit' }, nextCheckAt: 1 }), row(2, { firstReport: { status: 'pending', attempts: 3 } }), row(3, { firstReport: { status: 'delivered', attempts: 1 } })], 4))
   if (!needsW2(h, t)) return
   await new Promise((r) => setTimeout(r, 400))
   assert.deepEqual(h.creates.map((c: any) => c.target.sessionId), ['job-1'], 'only the row that still owes a report, and only while attempts < 3')
@@ -495,19 +495,24 @@ test('invariant 3: a first report still pending is woken again whatever nextChec
 })
 
 test('invariant 2: a first report is committed only once the send settled', async (t) => {
-  const h = host(t, { cooldownMinutes: 0 }, [], (home) => writeJobs(home, [row(1, { firstReport: { status: 'pending', attempts: 0 }, pendingWake: { at: 1, reason: 'first' } })]))
+  const h = host(t, { cooldownMinutes: 0 }, [], (home) => writeJobs(home, [row(1, { firstReport: { status: 'pending', attempts: 0 }, pendingWake: { at: Date.now(), reason: 'first' } })]))
   const tool = needsW2(h, t)
   if (!tool) return
   ownerSays(h)
   const call = () => tool.execute({ n: 1, first: true, text: '仓库干净，没有未提交的改动' }, { agent: { session: { id: 'job-1' } } })
   h.sendFails('failed')
-  assert.equal((await call()).ok, true, 'handed to the send chain')
+  const firstCall = await call()
+  assert.equal(firstCall.ok, true, 'handed to the send chain: ' + JSON.stringify(firstCall))
   await new Promise((r) => setTimeout(r, 700))
   let r1 = jobRow(h, 1)
   assert.equal(r1.firstReport.status, 'pending', 'a send that did not reach the chat commits nothing')
   assert.equal(r1.status, 'active')
   assert.ok(h.log().some((l: any) => l.event === 'follow-report' && l.outcome === 'failed' && l.job === 1))
   assert.ok(h.sent.every((s: any) => String(s.op).startsWith('follow-report:1:')), 'op is unique per report')
+  // The report has been used up by that wake: a second call in the same wake is refused until the tick wakes the job again.
+  const twice = await call()
+  assert.equal(twice.ok, false, 'the same wake reports once: ' + JSON.stringify(twice))
+  h.seam.wakeFirst(1)
   h.sendFails('confirmed')
   assert.equal((await call()).ok, true)
   await new Promise((r) => setTimeout(r, 50))
@@ -531,4 +536,50 @@ test('invariant 2: a first report is committed only once the send settled', asyn
   const failed = h.log().filter((l: any) => l.event === 'follow-wake' && l.outcome === 'failed').at(-1)
   assert.match(String(failed.reason), /^tool-rejected:rule-zero-not-failed/)
   assert.equal(jobRow(h, 1).pendingWake, undefined)
+})
+
+// ---- review fixes ----
+
+test('a model wake turn that answers keeps its text as lastAnswer for the next prompt; a quiet turn writes nothing', (t) => {
+  const h = host(t, {}, [], (home) => writeJobs(home, [row(1), row(2)]))
+  ownerSays(h)
+  h.seam.wake(1)
+  h.seam.wake(2)
+  h.turn('job-1', 'CI 还是红的，main 上两个用例挂了', 'completed', 'sched-wake')
+  const a = jobRow(h, 1).lastAnswer
+  assert.deepEqual([typeof a?.at, a?.text], ['number', 'CI 还是红的，main 上两个用例挂了'])
+  h.turn('job-2', '.', 'completed', 'sched-wake')
+  assert.equal(jobRow(h, 2).lastAnswer, undefined)
+})
+
+test('a new day logs one follow-check line per job with what yesterday cost, then forgets the day', async (t) => {
+  const h = host(t, {}, [], (home) => {
+    mkdirSync(join(home, 'im-push'), { recursive: true })
+    writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, day: { date: '2000-01-01' }, held: [], paused: { budget: [], circuit: [] }, sessions: [] }))
+    writeJobs(home, [row(1, { day: { date: '2000-01-01', checks: 3, changed: 1, failed: 2 } }), row(2), row(3, { status: 'closed', day: { date: '2000-01-01', checks: 9, changed: 0, failed: 0 } })], 4)
+  })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-x', text: '早' })
+  await new Promise((r) => setTimeout(r, 20))
+  const days = h.log().filter((l: any) => l.event === 'follow-check')
+  assert.deepEqual(days.map((l: any) => [l.job, l.reason]), [[1, 'day checks=3 changed=1 failed=2']])
+  assert.ok(h.log().some((l: any) => l.event === 'rollover'))
+  assert.equal(jobRow(h, 1).day, undefined)
+})
+
+test('closing a job by feedback removes its check script; a script that will not go is logged, not thrown', async (t) => {
+  const script = { kind: 'script', path: 'job-1.run', sha256: '', interpreter: '/bin/sh' }
+  const h = host(t, {}, [], (home) => {
+    writeJobs(home, [row(1, { check: script }), row(2, { check: { ...script, path: 'job-2.run' } })], 3)
+    mkdirSync(join(home, 'im-push', 'checks'), { recursive: true })
+    writeFileSync(join(home, 'im-push', 'checks', 'job-1.run'), '#!/bin/sh\n', { mode: 0o700 })
+    // A directory where the script should be: unlink refuses it.
+    mkdirSync(join(home, 'im-push', 'checks', 'job-2.run'))
+  })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-done', text: '做了 1' })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-stop', text: '别盯了 2' })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual([jobRow(h, 1).status, jobRow(h, 2).status], ['closed', 'closed'])
+  assert.throws(() => statSync(join(process.env.DSH_HOME!, 'im-push', 'checks', 'job-1.run')))
+  assert.ok(h.log().some((l: any) => l.event === 'error' && l.job === 2 && String(l.reason).startsWith('feedback-remove-script:')), 'the refusal is logged')
+  assert.ok(h.log().some((l: any) => l.event === 'follow-feedback' && l.job === 2 && l.outcome === 'cancel'), 'the close itself is not disturbed')
 })

@@ -9,7 +9,7 @@ test('credentials in a URL go with the scheme; host and path stay', () => {
   assert.deepEqual(scrubReport('https://u:p@h.io/x').hits, ['url-credentials'])
 })
 
-test('known token prefixes, PEM blocks, long hex or base64 and long digit runs are hidden', () => {
+test('known token prefixes, PEM blocks, long hex or base64 are hidden; long digit runs stay', () => {
   for (const s of ['ghp_' + 'a'.repeat(30), 'github_pat_' + 'b'.repeat(30), 'sk-' + 'c'.repeat(30), 'xoxb-123456789012-abcdef', 'AKIA' + 'Q'.repeat(16), 'AIza' + 'd'.repeat(30), 'eyJ' + 'e'.repeat(12) + '.' + 'f'.repeat(12)]) {
     assert.equal(scrub('key ' + s + ' end'), 'key <已隐去> end', s)
   }
@@ -17,7 +17,8 @@ test('known token prefixes, PEM blocks, long hex or base64 and long digit runs a
   assert.equal(scrub('before\n' + pem + '\nafter'), 'before\n<已隐去>\nafter')
   assert.equal(scrub('sha ' + '0123456789abcdef'.repeat(3)), 'sha <已隐去>')
   assert.equal(scrub('id ' + 'a'.repeat(31) + ' ' + 'z'.repeat(40) + '== x'), 'id ' + 'a'.repeat(31) + ' <已隐去> x')
-  assert.equal(scrub('at 1734690000123 by 2026'), 'at <已隐去> by 2026')
+  assert.equal(scrub('at 1734690000123 by 2026'), 'at 1734690000123 by 2026', 'a timestamp is not a secret')
+  assert.equal(scrub('issue #12345678901 build 20261220.1'), 'issue #12345678901 build 20261220.1')
   assert.equal(scrub('v1.2.3 build 42'), 'v1.2.3 build 42', 'ordinary numbers stay')
 })
 
@@ -34,4 +35,17 @@ test('the home directory becomes ~, assignments of secrets lose their value, a c
 test('clean text is returned as is with no hits', () => {
   assert.deepEqual(scrubReport('main 2026-12-20 3 commits ahead'), { text: 'main 2026-12-20 3 commits ahead', hits: [] })
   assert.equal(scrub(''), '')
+})
+
+test('headers, empty-user database URLs, key words and live keys are hidden; ordinary text with the same words stays', () => {
+  assert.equal(scrub('Authorization: Bearer abc.def.ghi\n> cookie: sid=xyz; a=1\nSet-Cookie: s=t; Path=/'), '<已隐去>\n> <已隐去>\n<已隐去>')
+  assert.equal(scrub('redis://:s3cretpw@redis.internal:6379/0 and mongodb+srv://:pw123@cluster.mongodb.net/x'), 'redis.internal:6379/0 and cluster.mongodb.net/x')
+  assert.equal(scrub('PASSWD=hunter2 ok'), 'PASSWD=<已隐去> ok')
+  assert.equal(scrub('set password to hunter2 now'), 'set password to <已隐去> now')
+  assert.equal(scrub('the password hunter2 leaked'), 'the password <已隐去> leaked')
+  assert.equal(scrub('sk-live-abc123 charged'), '<已隐去> charged')
+  assert.equal(scrub('{"private_key": "MIIEvQIBADANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxyz"}'), '{"private_key": "<已隐去>"}')
+  assert.equal(scrub('before\n-----BEGIN PRIVATE KEY-----\nMIIEvQ'), 'before\n<已隐去>', 'a PEM header without its END line hides to the end of the text')
+  assert.deepEqual(scrubReport('password hunter2').hits, ['bare-assignment'])
+  assert.equal(scrub('email: a@b.com, tokens: 3, authorization: none needed to read'), 'email: a@b.com, tokens: 3, <已隐去>', 'authorization is a header word whatever follows')
 })

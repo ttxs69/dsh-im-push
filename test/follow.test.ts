@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { ACTIVE_MAX, type FollowDeps, type ReportPush, type ReportReject, registerFollowTools, runDueChecks, startCheckTimer, type TimerDeps, describeJob, firstReportPrompt, wakePrompt, NOT_INSTRUCTION } from '../src/follow.ts'
-import { type Check, JOB_PUSH_PER_DAY, type Job, type JobsFile } from '../src/jobs.ts'
+import { type Check, JOB_PUSH_PER_DAY, type Job, type JobsFile , WAKE_TTL_MS } from '../src/jobs.ts'
 import { scriptFile } from '../src/script.ts'
 import { emptyState } from '../src/state.ts'
 import type { EventRecord, PushConfig, PushState } from '../src/types.ts'
@@ -411,7 +411,7 @@ function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1
     check: { kind: 'script', path: 'check.sh' }, end: { kind: 'count', max: 2, done: 0 }, notify: { rules: [{ text: '输出变了' }] }, firstReport: { status: 'delivered', attempts: 1 }, pushes: { date: '', count: 0 },
     sessionId: 'session-1', scheduleId: 'sched-1', nextCheckAt: clock, ...over,
   } as Job)
-  return { deps, events, creates, job, write, advance: (ms: number) => (clock += ms), fail: () => (failCreate = true), script, notified, now: () => clock }
+  return { deps, events, creates, job, write, advance: (ms: number) => (clock += ms), fail: (on = true) => (failCreate = on), script, notified, now: () => clock }
 }
 
 test('an unchanged script only moves nextCheckAt: no wake, no count, nothing told', async (t) => {
@@ -527,7 +527,7 @@ test('a wake that is still pending is not stacked; a disposed plugin schedules n
   assert.equal(h.creates.length, 1, 'no second wake while the first has not run')
   assert.equal(h.events.at(-1).outcome, 'held')
   assert.equal(h.events.at(-1).reason, 'wake-pending')
-  assert.equal(j.end.kind === 'count' && j.end.done, 1)
+  assert.equal(j.end.kind === 'count' && j.end.done, 0, 'a wake is not a report: count is by delivered reports')
   delete j.pendingWake
   let disposed = true
   h.deps.disposed = () => disposed
@@ -535,17 +535,21 @@ test('a wake that is still pending is not stacked; a disposed plugin schedules n
   j.nextCheckAt = h.now()
   await runDueChecks(h.deps)
   assert.equal(h.creates.length, 1, 'disposed: schedule.create is not called')
-  assert.equal(h.events.at(-1).reason, 'disposed', JSON.stringify(h.events.slice(-2)))
+  assert.equal((h.events.at(-1) as { reason?: string }).reason, 'disposed', JSON.stringify(h.events.slice(-2)))
   assert.equal(j.failures, 1)
   disposed = false
 })
 
-test('an owed first report wakes before nextCheckAt, gets a session when the job has none, is retried with a note, and is dropped after three attempts', async (t) => {
+test('an owed first report waits for nextCheckAt, gets a session when the job has none, spends no attempt while the schedule is down, and is dropped after three attempts', async (t) => {
   const h = timerHost(t)
   const j = h.job({ firstReport: { status: 'pending', attempts: 0 }, sessionId: undefined, scheduleId: undefined, nextCheckAt: h.now() + 10 * 60_000, check: { kind: 'model', question: '今天发布了吗' }, end: { kind: 'result' } })
   h.deps.jobs.jobs.push(j)
   await runDueChecks(h.deps)
-  assert.equal(h.creates.length, 1, 'owed first report beats nextCheckAt')
+  await runDueChecks(h.deps)
+  assert.equal(h.creates.length, 0, 'an owed first report respects nextCheckAt: a failed wake backs off')
+  j.nextCheckAt = h.now()
+  await runDueChecks(h.deps)
+  assert.equal(h.creates.length, 1)
   const [c] = h.creates
   assert.deepEqual([c.target.kind, c.target.create, c.timing.kind], ['new_once', { agentPreset: undefined }, 'at'])
   assert.ok(c.prompt.includes('请回答——今天发布了吗。先答，再报告。'))
@@ -555,14 +559,27 @@ test('an owed first report wakes before nextCheckAt, gets a session when the job
   h.fail()
   j.nextCheckAt = h.now()
   await runDueChecks(h.deps)
-  assert.equal(h.creates.length, 2, 'a retry goes to the existing session')
-  assert.ok(h.creates[1].prompt.includes('上次的首报没送到，这次补上。'))
-  assert.deepEqual([h.creates[1].target, j.firstReport.attempts, j.pendingWake], [{ kind: 'session', sessionId: 'new-session' }, 2, undefined])
+  assert.deepEqual([j.firstReport.attempts, j.pendingWake, j.nextCheckAt], [1, undefined, h.now() + 5 * 60_000], 'a schedule that is down spends no attempt and backs off one interval')
   assert.equal(h.events.at(-1).outcome, 'failed', 'the failed wake is logged')
   await runDueChecks(h.deps)
-  assert.equal(j.firstReport.attempts, 3)
+  assert.equal(h.creates.length, 2, 'before nextCheckAt the tick is silent')
+  j.nextCheckAt = h.now()
+  h.fail(false)
   await runDueChecks(h.deps)
-  assert.deepEqual([h.creates.length, j.firstReport.status], [3, 'dropped'])
+  assert.equal(h.creates.length, 3, 'a retry goes to the existing session')
+  assert.ok(h.creates[2].prompt.includes('上次的首报没送到，这次补上。'))
+  assert.deepEqual([h.creates[2].target, j.firstReport.attempts, (j.pendingWake as { reason?: string } | undefined)?.reason], [{ kind: 'session', sessionId: 'new-session' }, 2, 'first'])
+  assert.equal((h.events.at(-1) as { outcome: string }).outcome, 'first 2/3 retry')
+  for (const attempts of [3]) {
+    delete j.pendingWake
+    j.nextCheckAt = h.now()
+    await runDueChecks(h.deps)
+    assert.equal(j.firstReport.attempts, attempts)
+  }
+  delete j.pendingWake
+  j.nextCheckAt = h.now()
+  await runDueChecks(h.deps)
+  assert.deepEqual([h.creates.length, j.firstReport.status], [4, 'dropped'])
   assert.equal(h.events.find((e) => e.outcome === 'first-dropped')?.event, 'follow-report')
 })
 
@@ -655,4 +672,103 @@ test('a job created after the timer started is checked at its own nextCheckAt, n
   while (h.creates.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
   assert.equal(h.creates.length, 1, 'the early timer fired for the late job')
   assert.ok(Date.now() - start < 2_000)
+})
+test('a wake older than WAKE_TTL is closed as a failed wake: failures grow, the baseline comes back, nothing is stacked', async (t) => {
+  const h = timerHost(t, ['a', 'b'])
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
+  h.deps.jobs.jobs.push(j)
+  h.write()
+  await runDueChecks(h.deps)
+  assert.equal(h.creates.length, 1)
+  const fresh = j.baseline
+  assert.notEqual(fresh, 'aaaaaaaaaaaaaaaa', 'the new output is the baseline while the wake is owed')
+  assert.ok(j.pendingWake)
+  h.advance(1000)
+  j.nextCheckAt = h.now()
+  await runDueChecks(h.deps)
+  assert.equal(h.creates.length, 1, 'still held inside the TTL')
+  h.advance(WAKE_TTL_MS + 1)
+  await runDueChecks(h.deps)
+  assert.equal(h.creates.length, 1)
+  assert.deepEqual([j.failures, j.pendingWake, j.baseline, j.nextCheckAt, j.end.kind === 'count' && j.end.done], [1, undefined, 'aaaaaaaaaaaaaaaa', h.now() + 5 * 60_000, 0])
+  assert.equal(h.events.at(-1).outcome, 'failed')
+  assert.equal(h.events.at(-1).outcome, 'failed')
+  assert.equal((h.events.at(-1) as { reason?: string }).reason, 'wake-timeout')
+})
+
+test('a wake whose schedule fails leaves the job as it was: no pending wake, the old baseline, the backoff wait', async (t) => {
+  const h = timerHost(t, ['a', 'b'])
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
+  h.deps.jobs.jobs.push(j)
+  h.write()
+  h.fail()
+  await runDueChecks(h.deps)
+  assert.equal(h.creates.length, 1, 'schedule.create was called once')
+  assert.deepEqual([j.pendingWake, j.baseline, j.failures, j.nextCheckAt], [undefined, 'aaaaaaaaaaaaaaaa', 1, h.now() + 5 * 60_000])
+  assert.equal(j.end.kind === 'count' && j.end.done, 0)
+  assert.equal(h.events.at(-1).outcome, 'failed')
+})
+
+// ---- review fixes ----
+
+test('end=count counts reports that reached the plugin, not wakes: a quiet turn or a failed send adds nothing', async (t) => {
+  const h = host(t)
+  const j = h.woken({ check: scriptCheck(1), baseline: 'new', end: { kind: 'count', max: 3, done: 0 }, pendingWake: { at: h.now(), reason: 'changed', prevBaseline: 'old' } })
+  const count = () => (j.end as { done: number }).done
+  assert.equal(count(), 0, 'the wake itself is not a report')
+  h.pushNext({ kind: 'hold', reached: true })
+  assert.equal((await h.call('follow_report', { n: 1, rule: 1, text: '构建失败了' })).ok, true)
+  assert.equal(count(), 1, 'a held report reached the plugin and is owed to the digest: it counts')
+  j.status = 'active'
+  j.pendingWake = { at: h.now(), reason: 'changed', prevBaseline: 'old' }
+  h.pushNext({ kind: 'send', reached: false })
+  await h.call('follow_report', { n: 1, rule: 1, text: '构建失败了' })
+  assert.equal(count(), 1, 'a send that did not reach the chat is not a report')
+  const quiet = await h.call('follow_report', { n: 1, text: '.' })
+  assert.equal(quiet.ok, false, 'a quiet turn never calls the tool with a rule; the host clears that wake itself')
+  assert.equal(count(), 1)
+  j.pendingWake = { at: h.now(), reason: 'changed', prevBaseline: 'old' }
+  const sent = await h.call('follow_report', { n: 1, rule: 1, text: '构建失败了' })
+  assert.equal(sent.ok, true, sent.text)
+  assert.equal(count(), 2)
+})
+
+test('a replace whose schedule.create fails leaves the old job as it was', async (t) => {
+  const h = host(t)
+  const first = await h.create()
+  assert.equal(first.ok, true, first.text)
+  const old = h.jobs.jobs[0]
+  const before = JSON.stringify(old)
+  h.failCreate('ECONNREFUSED')
+  const second = await h.create({ replaces: 1, watch: '另一个' })
+  assert.equal(second.ok, false)
+  assert.match(second.text, /schedule|ECONNREFUSED/)
+  assert.equal(JSON.stringify(old), before, 'the old job is untouched: still active, same session and schedule')
+  assert.equal(h.jobs.jobs.length, 1, 'no new row')
+  h.clearFail()
+  const third = await h.create({ replaces: 1, watch: '另一个' })
+  assert.equal(third.ok, true, third.text)
+  assert.equal(old.status, 'closed')
+})
+
+test('one turn left is not enough to create a job: the first report needs two', async (t) => {
+  const h = host(t)
+  h.state.day.turns = h.config.maxTurnsPerDay - 1
+  const out = await h.create()
+  assert.equal(out.ok, false)
+  assert.match(out.text, /剩余 1 轮/)
+  assert.equal(h.creates.length, 0)
+  assert.equal(h.jobs.jobs.length, 0)
+})
+
+test('follow_list and follow_cancel need the owner IM as caller', async (t) => {
+  const h = host(t)
+  await h.create()
+  const list = await h.call('follow_list', {}, 'web-session')
+  assert.equal(list.ok, false)
+  assert.match(list.text, /owner/)
+  const cancel = await h.call('follow_cancel', { n: 1 }, 'web-session')
+  assert.equal(cancel.ok, false)
+  assert.equal(h.jobs.jobs[0].status, 'active')
+  assert.equal((await h.call('follow_cancel', { n: 1 })).text, '跟进任务 #1 已关闭')
 })

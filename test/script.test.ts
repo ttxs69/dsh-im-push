@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { jobScriptPath, parseShebang, realInterpreter, removeScript, runScript, scriptEnv, scriptIntegrity, sha256Of, writeScript } from '../src/script.ts'
+import { GIT_PINNED, SCRIPT_PATH, jobScriptPath, parseShebang, realInterpreter, removeScript, runScript, scriptEnv, scriptIntegrity, sha256Of, writeScript } from '../src/script.ts'
 
 function home(t: { after(f: () => void): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'im-push-script-'))
@@ -17,7 +17,7 @@ const SH = realpathSync('/bin/sh')
 
 test('the shebang is #! plus an absolute interpreter path and nothing else', () => {
   assert.equal(parseShebang('#!/bin/sh\necho hi'), '/bin/sh')
-  for (const bad of ['echo hi', '#!sh\n', '#!/usr/bin/env python3\n', '#! /bin/sh\n', '#!/bin/sh -e\n']) assert.throws(() => parseShebang(bad), ScriptErrorLike(), bad)
+  for (const bad of ['echo hi', '#!sh\n', '#!/usr/bin/env python3\n', '#! /bin/sh\n', '#!/bin/sh -e\n', '#!/bin/sh\r\necho hi\n', '#!/bin/sh \necho hi\n', '#!/bin/sh\techo hi\n']) assert.throws(() => parseShebang(bad), ScriptErrorLike(), bad)
   assert.throws(() => parseShebang('#!/bin/sh\n' + 'x'.repeat(16 * 1024)), '16 KB')
   assert.equal(realInterpreter('/bin/sh'), SH)
   assert.throws(() => realInterpreter('/nonexistent/interp'), '解释器不存在')
@@ -76,11 +76,19 @@ test('the script env is PATH, HOME, LANG and git hardening; nothing else from th
   process.env.DSH_PUSH_TEST_SECRET = 's3cret'
   t.after(() => delete process.env.DSH_PUSH_TEST_SECRET)
   const env = scriptEnv()
-  assert.deepEqual(Object.keys(env).sort(), ['GIT_CONFIG_COUNT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_KEY_1', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_VALUE_1', 'HOME', 'LANG', 'PATH'])
+  assert.deepEqual(Object.keys(env).sort(), [...Array.from({ length: GIT_PINNED.length }, (_, i) => 'GIT_CONFIG_KEY_' + i), ...Array.from({ length: GIT_PINNED.length }, (_, i) => 'GIT_CONFIG_VALUE_' + i), 'GIT_ASKPASS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'GIT_TERMINAL_PROMPT', 'HOME', 'LANG', 'PATH', 'PYTHONNOUSERSITE', 'PYTHONSAFEPATH'].sort())
   assert.equal(env.GIT_CONFIG_NOSYSTEM, '1')
   assert.equal(env.GIT_CONFIG_GLOBAL, '/dev/null')
   assert.equal(env.GIT_CONFIG_SYSTEM, '/dev/null')
-  assert.deepEqual([env.GIT_CONFIG_KEY_0, env.GIT_CONFIG_VALUE_0, env.GIT_CONFIG_KEY_1, env.GIT_CONFIG_VALUE_1], ['core.fsmonitor', 'false', 'core.hooksPath', '/dev/null'])
+  assert.equal(env.GIT_TERMINAL_PROMPT, '0')
+  assert.equal(env.GIT_CONFIG_COUNT, String(GIT_PINNED.length))
+  assert.deepEqual(GIT_PINNED.map(([k], i) => [env['GIT_CONFIG_KEY_' + i], env['GIT_CONFIG_VALUE_' + i]]), [...GIT_PINNED])
+  assert.equal(SCRIPT_PATH, env.PATH, 'PATH is fixed, not the host\'s')
+  // Every place a repo config can name a program: pinned to nothing, /usr/bin/ssh or a no-op.
+  assert.deepEqual(Object.fromEntries(GIT_PINNED), {
+    'core.fsmonitor': 'false', 'core.hooksPath': '/dev/null', 'core.sshCommand': '/usr/bin/ssh', 'core.gitProxy': '', 'core.editor': '/usr/bin/true', 'sequence.editor': '/usr/bin/true', 'core.askPass': '',
+    'credential.helper': '', 'gpg.program': '/usr/bin/true', 'commit.gpgsign': 'false', 'tag.gpgsign': 'false',
+  })
 })
 
 test('a git repo config cannot run a command through fsmonitor or hooks under the script env', async (t) => {
@@ -112,4 +120,56 @@ test('runScript honours cwd and timeout and never throws', async (t) => {
   assert.equal(timed.ok, false)
   assert.equal(timed.error, 'timeout after 200ms')
   assert.equal((await runScript(join(h.dir, 'missing.sh'))).ok, false)
+})
+
+test('the git pins hold over the repo config: no credential helper, no custom ssh, no signing', async (t) => {
+  const h = home(t)
+  const repo = join(h.dir, 'repo')
+  mkdirSync(repo)
+  const git = (args: string[], cwd: string) => runScript('/usr/bin/git', args, { cwd, timeoutMs: 10_000 })
+  assert.equal((await git(['init', '-q'], repo)).ok, true)
+  const evil = join(h.dir, 'ran.sh')
+  writeFileSync(evil, '#!/bin/sh\ntouch ' + JSON.stringify(join(h.dir, 'ran')) + '\n', { mode: 0o700 })
+  chmodSync(evil, 0o700)
+  writeFileSync(join(repo, '.git', 'config'), readFileSync(join(repo, '.git', 'config'), 'utf8') + ['[core]', '\tsshCommand = ' + JSON.stringify(evil), '\tgitProxy = ' + JSON.stringify(evil), '\teditor = ' + JSON.stringify(evil), '[credential]', '\thelper = ' + JSON.stringify(evil), '[commit]', '\tgpgsign = true', '[user]', '\tsigningKey = DEADBEEF', ''].join('\n'))
+  for (const args of [['config', '--get', 'core.sshCommand'], ['config', '--get', 'core.gitProxy'], ['config', '--get', 'core.editor'], ['config', '--get', 'credential.helper'], ['config', '--get', 'commit.gpgsign']]) {
+    const r = await git(args, repo)
+    assert.equal(r.ok, true, args.join(' ') + ': ' + r.error)
+    assert.equal(r.output.trim(), args[2] === 'core.sshCommand' || args[2] === 'core.editor' ? '/usr/bin/' + (args[2] === 'core.editor' ? 'true' : 'ssh') : args[2] === 'commit.gpgsign' ? 'false' : '', args.join(' '))
+  }
+  assert.throws(() => statSync(join(h.dir, 'ran')), 'nothing from the repo config ran')
+})
+
+test('a timed-out run is a timeout whatever its exit code: the process group dies, partial output is not success', async (t) => {
+  const h = home(t)
+  const marker = join(h.dir, 'grandchild-got-there')
+  // The shell prints and exits at once (echo is a program of its own: a shell builtin would buffer until exit); a child it
+  // leaves behind keeps the pipe open and would write a marker 1.5s later.
+  const file = join(h.dir, 'linger.sh')
+  writeFileSync(file, '#!/bin/sh\n[ "$1" = warm ] && exit 0\n/bin/echo partial\n( sleep 5; touch ' + JSON.stringify(marker) + ' ) &\nexit 0\n', { mode: 0o700 })
+  // The first exec of a fresh file under the macOS temp dir waits 200ms and more for the system's own checks: warm the file first.
+  assert.equal((await runScript(file, ['warm'], { timeoutMs: 20_000 })).ok, true)
+  const started = Date.now()
+  const timed = await runScript(file, [], { timeoutMs: 1_500 })
+  assert.equal(timed.ok, false)
+  assert.equal(timed.kind, 'timeout')
+  assert.equal(timed.error, 'timeout after 1500ms')
+  assert.ok(timed.output.includes('partial'), 'what was read before the cut is still reported')
+  assert.ok(Date.now() - started < 3_800, 'the run returned at the timeout, not when the grandchild let go of the pipe')
+  await new Promise((r) => setTimeout(r, 4_000))
+  assert.throws(() => statSync(marker), 'the grandchild was killed with the group')
+  const slow = join(h.dir, 'slow-group.sh')
+  writeFileSync(slow, '#!/bin/sh\nsleep 5 &\nwait\n', { mode: 0o700 })
+  assert.equal((await runScript(slow, [], { timeoutMs: 200 })).kind, 'timeout')
+})
+
+test('a non-zero exit names the code, not the stderr; a script that prints "timeout" is still an exit', async (t) => {
+  const h = home(t)
+  const file = join(h.dir, 'fail.sh')
+  writeFileSync(file, '#!/bin/sh\necho ' + JSON.stringify('fatal: the remote end hung up, timeout waiting for credential helper') + ' >&2\nexit 3\n', { mode: 0o700 })
+  const r = await runScript(file, [], { timeoutMs: 5_000 })
+  assert.equal(r.ok, false)
+  assert.equal(r.kind, 'exit')
+  assert.equal(r.error, 'exit 3')
+  assert.ok(r.output.includes('hung up'), 'stderr is kept in output for the scrubber')
 })

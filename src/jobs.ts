@@ -40,6 +40,8 @@ export interface PendingWake {
   at: number
   reason: CheckReason | 'first'
   prevBaseline?: string
+  /** follow_report already pushed for this wake; a second call in the same turn is refused. Deleted with the wake at turn end. */
+  done?: boolean
 }
 
 export type JobEnd = { kind: 'result' } | { kind: 'count'; max: number; done: number } | { kind: 'until'; at: number }
@@ -64,6 +66,8 @@ export interface Job {
   /** Written at the end of every tick, same included. */
   lastCheckAt?: number
   lastCheckReason?: CheckReason
+  /** Check outcomes of the current local day, logged as `follow-check outcome=day` at the rollover. */
+  day?: { date: string; checks: number; changed: number; failed: number }
   /** Model checks only: the first 200 characters of the last answer. */
   lastAnswer?: { at: number; text: string }
   /** Whether a wake turn ever called follow_report, rejected calls included; reset on every wake. */
@@ -108,9 +112,13 @@ export const FIRST_REPORT_MAX_ATTEMPTS = 3
 export const REJECT_PER_TURN_MAX = 3
 /** Budget precheck before creating a job: one cold turn of input must stay. */
 export const COLD_TURN_TOKENS = 30_000
+/** Turns that must be left today to create a job: the first report, and one wake at least. A first report that spends the last turn pauses the whole plugin until midnight. */
+export const CREATE_MIN_TURNS = 2
 export const CHECK_INTERVAL_MS = 60_000
 /** Longest wait a run of failures can impose before the next check. */
 export const MAX_BACKOFF_MS = 6 * 60 * 60_000
+/** A wake older than this whose turn never ended (host reload, cancelled turn) is a failed wake: the baseline goes back and the check backs off. Covers CHECK_TIMEOUT and one slow turn. */
+export const WAKE_TTL_MS = 15 * 60_000
 /** Characters of script output handed to the wake prompt. */
 const OUTPUT_MAX = 1_500
 /** Characters of a model answer kept in lastAnswer. */
@@ -161,7 +169,7 @@ export function validateJob(raw: unknown, checksDir?: string): string | undefine
   const pushes = j.pushes as Job['pushes'] | undefined
   if (!pushes || typeof pushes.date !== 'string' || !Number.isInteger(pushes.count) || pushes.count < 0) return 'bad pushes'
   const pw = j.pendingWake as PendingWake | undefined
-  if (pw !== undefined && (typeof pw?.at !== 'number' || !WAKE_REASONS.includes(pw.reason))) return 'bad pendingWake'
+  if (pw !== undefined && (typeof pw?.at !== 'number' || !WAKE_REASONS.includes(pw.reason) || (pw.done !== undefined && typeof pw.done !== 'boolean'))) return 'bad pendingWake'
   if (j.lastCheckAt !== undefined && typeof j.lastCheckAt !== 'number') return 'bad lastCheckAt'
   if (j.lastCheckReason !== undefined && !CHECK_REASONS.includes(j.lastCheckReason as CheckReason)) return 'bad lastCheckReason'
   const c = j.check as Record<string, unknown> | undefined
@@ -191,6 +199,13 @@ export function validateJob(raw: unknown, checksDir?: string): string | undefine
     if (typeof e.at !== 'number' || !Number.isFinite(e.at)) return 'bad end at'
   } else if (e.kind !== 'result') return 'bad end kind'
   if (j.failures !== undefined && (!Number.isInteger(j.failures) || (j.failures as number) < 0)) return 'bad failures'
+  if (j.nextCheckAt !== undefined && (typeof j.nextCheckAt !== 'number' || !Number.isFinite(j.nextCheckAt as number))) return 'bad nextCheckAt'
+  if (j.sessionId !== undefined && typeof j.sessionId !== 'string') return 'bad sessionId'
+  if (j.scheduleId !== undefined && typeof j.scheduleId !== 'string') return 'bad scheduleId'
+  const day = j.day as Job['day'] | undefined
+  if (day !== undefined && (typeof day?.date !== 'string' || !['checks', 'changed', 'failed'].every((k) => Number.isInteger(day[k as 'checks'])))) return 'bad day'
+  const la = j.lastAnswer as Job['lastAnswer'] | undefined
+  if (la !== undefined && (typeof la?.at !== 'number' || typeof la?.text !== 'string')) return 'bad lastAnswer'
   return undefined
 }
 
@@ -240,10 +255,13 @@ export function loadJobs(file: string, opts: { checksDir?: string; home?: string
   try {
     const parsed = JSON.parse(raw) as JobsFile
     if (parsed?.version !== 1 || !Number.isInteger(parsed.nextN) || !Array.isArray(parsed.jobs)) throw new Error('bad shape')
-    // A job whose number is at or past nextN would collide with a future one.
-    if (parsed.jobs.some((j) => !Number.isInteger(j?.n) || j.n >= parsed.nextN)) throw new Error('bad number')
     const today = dateKey(Date.now(), opts.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
     parsed.jobs = parsed.jobs.filter((j) => {
+      // A job whose number is at or past nextN would collide with a future one: that row goes, the file stays.
+      if (!Number.isInteger(j?.n) || j.n < 1 || j.n >= parsed.nextN) {
+        opts.onDrop?.(j, 'bad number')
+        return false
+      }
       if (!upgradeJob(j as unknown as Record<string, unknown>, { checksDir: opts.checksDir, home: opts.home, today })) {
         opts.onDrop?.(j, 'interpreter')
         return false
@@ -283,14 +301,6 @@ export function assertInsideChecks(candidate: string, dir: string): string {
   return real
 }
 
-export interface ScriptResult {
-  ok: boolean
-  /** sha-256 prefix of stdout+stderr. */
-  digest: string
-  output: string
-  error?: string
-}
-
 export interface CheckOutcome {
   changed: boolean
   reason: CheckReason
@@ -312,12 +322,12 @@ export async function checkJob(job: Job, dir: string, now: number): Promise<Chec
     path = assertInsideChecks(resolveCheckPath(c.path, dir), dir)
   } catch (e) {
     // A script that vanished or was moved out of the checks dir is a change the model should hear about.
-    return { changed: true, reason: 'script-failed', ...scrubbed(String((e as Error)?.message ?? e).slice(0, 200), (error) => ({ error })) }
+    return { changed: true, reason: 'script-failed', ...scrubbed(String((e as Error)?.message ?? e), (error) => ({ error: error.slice(0, 200) })) }
   }
   const tampered = scriptIntegrity(c, dir)
-  if (tampered !== undefined) return { changed: true, reason: 'script-failed', error: tampered }
+  if (tampered !== undefined) return { changed: true, reason: 'script-failed', ...scrubbed(tampered, (error) => ({ error: error.slice(0, 200) })) }
   const r = await runScript(path, c.args ?? [], { cwd: c.cwd })
-  if (!r.ok) return { changed: true, reason: 'script-failed', digest: r.digest, ...scrubbed(r.error ?? 'script failed', (error) => ({ error })) }
+  if (!r.ok) return { changed: true, reason: 'script-failed', digest: r.digest, ...scrubbed(r.error ?? 'script failed', (error) => ({ error: error.slice(0, 200) })) }
   if (job.baseline !== undefined && r.digest === job.baseline) return { changed: false, reason: 'same', digest: r.digest }
   return { changed: true, reason: job.baseline === undefined ? 'baseline' : 'changed', digest: r.digest, ...scrubbed(r.output, (output) => ({ output: output.length > OUTPUT_MAX ? output.slice(0, OUTPUT_MAX) + '\n…（已截断）' : output })) }
 }
@@ -336,31 +346,26 @@ export function exhausted(job: Job, now: number): boolean {
   return false
 }
 
+/**
+ * A wake is over without a report: the failure streak grows, the next check waits for the backoff, and the change stays owed
+ * (the old baseline comes back). Used by the tick, the host's turn-end handler and an expired wake alike.
+ */
+export function failWake(job: Job, now: number): void {
+  job.failures = (job.failures ?? 0) + 1
+  const interval = job.everyMinutes * 60_000
+  job.nextCheckAt = now + (job.check.kind === 'model' ? Math.min(2 * interval, MAX_BACKOFF_MS) : backoffMs(job))
+  if (job.pendingWake?.prevBaseline !== undefined) job.baseline = job.pendingWake.prevBaseline
+  delete job.pendingWake
+}
+
 /** Wait before the next check after the job's current run of failures: interval × 2^(failures − 1), capped at MAX_BACKOFF_MS. */
 export function backoffMs(job: Job): number {
   return Math.min(job.everyMinutes * 60_000 * 2 ** Math.max(0, Math.min((job.failures ?? 1) - 1, 30)), MAX_BACKOFF_MS)
 }
 
 /** Reported jobs whose until has passed: they close without another check. */
-export const expired = (jobs: JobsFile, now: number): Job[] =>
-  jobs.jobs.filter((j) => j.status !== 'closed' && j.end.kind === 'until' && j.end.at <= now)
-
-/** Prompt of the session that receives a wake-up: says which job, what to look at, and how to stay quiet. */
-export function wakePrompt(job: Job, outcome: CheckOutcome): string {
-  const head = `这是跟进任务 #${job.n}：${job.watch}`
-  if (job.check.kind === 'model') return `${head}\n\n${job.check.question}`
-  const what = outcome.reason === 'script-failed' ? `检查脚本运行失败：${outcome.error ?? '未知错误'}。` : '脚本输出变了，这次运行的结果如下。'
-  const how = `${job.check.path}${(job.check.args ?? []).map((a) => ` ${JSON.stringify(a)}`).join('')}`
-  const o = outcome.output
-  const shown = o === undefined ? undefined : o.trim() === '' ? '（无输出）' : o.length > OUTPUT_MAX ? o.slice(0, OUTPUT_MAX) + '\n…（已截断）' : o.trim()
-  const body = shown === undefined ? '' : `\n\n<check-output>\n${shown}\n</check-output>\n`
-  // The job session may run under a file policy that hides what the script reads: rerunning it there gives a wrong picture, so the output is handed over.
-  return `${head}\n\n${what}${body}根据这份输出判断是否值得告诉用户，值得就给出结论，不值得只输出一个句号。这份输出由插件刚刚在本机运行脚本得到，不要自己再运行脚本（${how}），你的会话可能读不到它要读的文件。`
-}
-
-/** Prompt of the turn that creates the job's session: it must cost one cheap turn and stay silent. */
-export const holderPrompt = (job: Job): string =>
-  `这是跟进任务 #${job.n} 的会话：${job.watch}。还没到检查时间，不用做任何事，只回复一个句号。`
+/** Reported jobs that have nothing left: until passed, or every report of a count job delivered. They close without another check. */
+export const expired = (jobs: JobsFile, now: number): Job[] => jobs.jobs.filter((j) => j.status !== 'closed' && ((j.end.kind === 'until' && j.end.at <= now) || (j.status === 'reported' && exhausted(j, now))))
 
 /** `MM-DD HH:mm` in the given zone; ISO when the zone is unusable. */
 export function fmtLocal(ms: number, timeZone?: string): string {
@@ -371,16 +376,6 @@ export function fmtLocal(ms: number, timeZone?: string): string {
   } catch {
     return new Date(ms).toISOString()
   }
-}
-
-const STATUS_ZH: Record<Job['status'], string> = { active: '进行中', reported: '已汇报', closed: '已关闭' }
-
-/** The model-facing text of one job in follow_list: Chinese, local time, next check, failure streak. */
-export function describeJob(job: Job, deps?: { timeZone?: string }): string {
-  const end = job.end.kind === 'count' ? `最多 ${job.end.max} 次，已报 ${job.end.done}` : job.end.kind === 'until' ? `到 ${fmtLocal(job.end.at, deps?.timeZone)}` : '有结果即止'
-  const next = job.status === 'active' ? `；下次检查 ${job.nextCheckAt === undefined ? '待定' : fmtLocal(job.nextCheckAt, deps?.timeZone)}` : ''
-  const failures = job.failures ? `；连续失败 ${job.failures} 次` : ''
-  return `#${job.n} ${STATUS_ZH[job.status]} ${job.watch}（${end}）${next}${failures}`
 }
 
 export type FeedbackKind = 'done' | 'useless' | 'cancel'
@@ -402,16 +397,6 @@ export function allocateJob(jobs: JobsFile, job: Omit<Job, 'n'>): Job {
   jobs.jobs.push(row)
   return row
 }
-
-/** Jobs due at `now`, soonest first: a session and a reached nextCheckAt, or a first report still owed. Creating rows have no session yet and are never due. */
-export const dueJobs = (jobs: JobsFile, now: number): Job[] =>
-  jobs.jobs
-    .filter((j) => j.status === 'active' && j.sessionId !== undefined && ((j.nextCheckAt ?? Infinity) <= now || owesFirstReport(j)))
-    .sort((a, b) => (a.nextCheckAt ?? 0) - (b.nextCheckAt ?? 0))
-
-/** A first report still owed is a wake-up condition of its own, whatever nextCheckAt says. */
-/** Rows built in memory before v2 carry no firstReport; they owe nothing. */
-export const owesFirstReport = (job: Job): boolean => job.firstReport?.status === 'pending' && job.firstReport.attempts < FIRST_REPORT_MAX_ATTEMPTS
 
 /** Soonest next check among active jobs, or undefined when nothing is scheduled. */
 export const nextCheckAt = (jobs: JobsFile): number | undefined => {

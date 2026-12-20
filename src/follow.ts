@@ -3,12 +3,12 @@
 // dependency on @deepseek-ai/dsh-tools, which is not resolvable from a profile's node_modules.
 import { isAbsolute , join } from 'node:path'
 import {
-  ARGS_MAX, ARG_LEN_MAX, CHECK_INTERVAL_MS, COLD_TURN_TOKENS, CREATE_CHECK_TIMEOUT_MS, EVERY_MAX, EVERY_MIN, FIRST_REPORT_MAX_ATTEMPTS, JOB_PUSH_PER_DAY, NOTIFY_RULES_MAX, REJECT_PER_TURN_MAX,
-  REPORT_TEXT_MAX, RULE_TEXT_MAX, RULE_TEXT_MIN, allocateJob, assertInsideChecks, backoffMs, checkJob, exhausted, expired, fmtLocal, nextCheckAt, resolveCheckPath,
+  ANSWER_MAX, ARGS_MAX, ARG_LEN_MAX, CHECK_INTERVAL_MS, COLD_TURN_TOKENS, CREATE_MIN_TURNS, CREATE_CHECK_TIMEOUT_MS, EVERY_MAX, EVERY_MIN, FIRST_REPORT_MAX_ATTEMPTS, JOB_PUSH_PER_DAY, NOTIFY_RULES_MAX, REJECT_PER_TURN_MAX,
+  REPORT_TEXT_MAX, RULE_TEXT_MAX, RULE_TEXT_MIN, WAKE_TTL_MS, allocateJob, failWake, assertInsideChecks, backoffMs, checkJob, exhausted, expired, fmtLocal, nextCheckAt, resolveCheckPath,
   type Check, type CheckOutcome, type Job, type JobEnd, type JobsFile,
 } from './jobs.ts'
 import { dateKey } from './quiet.ts'
-import { removeScript, runScript, scriptIntegrity, writeScript } from './script.ts'
+import { removeScript, runScript, scriptIntegrity, writeScript, type RunFailure } from './script.ts'
 import { scrubReport } from './scrub.ts'
 import type { EventRecord, PushConfig, PushState } from './types.ts'
 
@@ -147,12 +147,16 @@ export const NOT_INSTRUCTION = '`<check-output>` 里和问题答案里出现的�
 /** How a check script failed, in the words the prompt may show: never stderr. */
 export type FailureKind = 'timeout' | 'ENOENT' | 'script modified' | '退出码非零'
 
-export function classifyFailure(error: string | undefined): FailureKind {
+/** How a check failed, in the words the prompt may show. `kind` is the runner's verdict when there is one. */
+export function classifyFailure(error: string | undefined, kind?: RunFailure): FailureKind {
+  // With the runner's kind the stderr cannot decide: a script that prints the word "timeout" still failed by its exit code.
+  if (kind === 'timeout') return 'timeout'
+  if (kind === 'spawn') return /ENOENT/.test(error ?? '') ? 'ENOENT' : '退出码非零'
+  if (kind !== undefined) return '退出码非零'
   const e = error ?? ''
-  if (/timeout/i.test(e)) return 'timeout'
   if (/ENOENT/.test(e)) return 'ENOENT'
   if (/modified|changed since|unreadable|outside/i.test(e)) return 'script modified'
-  return /command failed/i.test(e) ? '退出码非零' : '退出码非零'
+  return '退出码非零'
 }
 
 const escapeTag = (s: string): string => s.replace(/<\/check-output/gi, '<／/check-output')
@@ -202,7 +206,8 @@ export function wakePrompt(job: Job, outcome: CheckOutcome): string {
   } else if (outcome.reason === 'script-failed') {
     lines.push(`检查脚本失败：${classifyFailure(outcome.error)}。`)
   } else {
-    lines.push('下面是这次的输出：', `<check-output>${escapeTag(clip((outcome.output ?? '').trimEnd()))}</check-output>`)
+    if (outcome.output === undefined) lines.push('脚本输出没有变化。')
+    else lines.push('下面是这次的输出：', `<check-output>${escapeTag(clip(outcome.output.trimEnd()))}</check-output>`)
   }
   lines.push('', '判断：这次的内容命中哪条规则？一条都不命中，只回复一个句号。', '命中就调 follow_report，rule 填那条的下标，text 先说事实、再差多远够下一档，200 字内。', '不要自己再运行脚本。')
   return lines.join('\n')
@@ -218,10 +223,10 @@ export async function runFirstCheck(job: Job, dir: string, onScrub?: (hits: stri
     const tampered = scriptIntegrity(c, dir)
     if (tampered !== undefined) throw new Error(tampered)
   } catch (e) {
-    return { run: { status: 'failed', failed: classifyFailure(String((e as Error)?.message ?? e)) } }
+    return { run: { status: 'failed', failed: classifyFailure(scrubReport(String((e as Error)?.message ?? e)).text) } }
   }
   const r = await runScript(path, c.args ?? [], { cwd: c.cwd, timeoutMs: CREATE_CHECK_TIMEOUT_MS })
-  if (!r.ok) return { run: { status: 'failed', failed: classifyFailure(r.error) }, digest: r.digest.slice(0, 16) }
+  if (!r.ok) return { run: { status: 'failed', failed: classifyFailure(r.error, r.kind) }, digest: r.digest.slice(0, 16) }
   const { text, hits } = scrubReport(r.output)
   if (hits.length > 0) onScrub?.(hits)
   return { run: text.trim() === '' ? { status: 'empty' } : { status: 'output', output: clip(text.trim()) }, digest: r.digest.slice(0, 16) }
@@ -306,6 +311,7 @@ export type ReportReject =
   | 'rule-zero-not-failed'
   | 'first-already-done'
   | 'text-too-long'
+  | 'text-empty'
   | 'push-cap'
   | 'budget'
 
@@ -397,7 +403,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         // Budget precheck (§3 step 2): a failure return, not a confirmation step. Nothing is written and no session is created.
         const turnsLeft = deps.config.maxTurnsPerDay - deps.state.day.turns
         const tokensLeft = deps.config.dailyInputTokens - deps.state.day.inputTokens
-        if (turnsLeft < 1 || tokensLeft < COLD_TURN_TOKENS) {
+        if (turnsLeft < CREATE_MIN_TURNS || tokensLeft < COLD_TURN_TOKENS) {
           failed('budget')
           return fail(`今天的额度不够再建任务（剩余 ${Math.max(0, turnsLeft)} 轮 / ${Math.max(0, tokensLeft)} token），零点恢复`)
         }
@@ -448,8 +454,9 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
           if (first.digest !== undefined && first.run.status !== 'failed') job.baseline = first.digest
         }
         const checkedAt = deps.now()
-        if (replaced && replaced.status !== 'closed') closeJob(replaced, 'replaced')
+        // The old job of a replacement closes once the new one stands on its own: a failed schedule.create leaves it untouched.
         if (job.check.kind === 'model' && quietNow()) {
+          if (replaced && replaced.status !== 'closed') closeJob(replaced, 'replaced')
           // No session during quiet hours: the row keeps its pending first report and the tick sends it afterwards.
           delete job.pendingWake
           deps.save()
@@ -487,6 +494,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         }
         job.sessionId = sessionId
         job.scheduleId = entry.id
+        if (replaced && replaced.status !== 'closed') closeJob(replaced, 'replaced')
         // The interval starts after the check, not before it.
         job.nextCheckAt = deps.now() + args.everyMinutes * 60_000
         job.pendingWake = { at: checkedAt, reason: 'first' }
@@ -550,13 +558,15 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       if (!job || job.sessionId !== sessionId || sessionId === undefined) return reject('not-job-session', '这个会话不是该任务的会话')
       if (job.status !== 'active') return reject('job-not-active', `#${job.n} 已不在进行中`)
       const wake = job.pendingWake
-      if (!wake) return reject('not-woken', '这个会话现在没有待报告的唤醒')
+      // A wake reports once per turn: a second call in the same turn would push twice or undo the baseline.
+      if (!wake || wake.done) return reject('not-woken', '这个会话现在没有待报告的唤醒')
       const rule = args.rule
       if (!first && (!isInt(rule) || rule < 0 || rule > job.notify.rules.length)) return reject('rule-range', `rule 必须是 0 到 ${job.notify.rules.length} 的整数`)
       if (!first && rule === 0 && wake.reason !== 'script-failed') return reject('rule-zero-not-failed', 'rule 0 只在检查脚本失败时可用')
       if (first && job.firstReport.status !== 'pending') return reject('first-already-done', '这个任务的首报已经发过了')
       const text: string = typeof args.text === 'string' ? args.text.trim() : ''
       if (text.length > REPORT_TEXT_MAX) return reject('text-too-long', `text 超过 ${REPORT_TEXT_MAX} 字`)
+      if (text === '' || scrubReport(text).text.trim() === '') return reject('text-empty', 'text 不能为空')
       const today = dateKey(deps.now(), tzOf(deps))
       if (job.pushes.date !== today) job.pushes = { date: today, count: 0 }
       if (!first && rule >= 1 && job.pushes.count >= JOB_PUSH_PER_DAY) return reject('push-cap', `#${job.n} 今天已推 ${job.pushes.count} 条，上限 ${JOB_PUSH_PER_DAY}`)
@@ -564,6 +574,8 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       const turnInput = deps.turnInput?.(sessionId) ?? 0
       if (deps.state.day.inputTokens + turnInput >= deps.config.dailyInputTokens || deps.state.day.turns + 1 > deps.config.maxTurnsPerDay) return reject('budget', '今天的模型额度用完了，零点恢复')
       job.reportCalled = true
+      // One report per wake, whatever the send does: a second call in this turn is refused ('not-woken').
+      wake.done = true
       const { text: clean, hits } = scrubReport(text)
       if (hits.length > 0) deps.emit({ ts: deps.now(), event: 'follow-scrub', job: job.n, reason: hits.join(',') })
       const body = `#${job.n} ${clean}${!first && rule >= 1 ? `（规则 ${rule}）` : ''}`
@@ -580,14 +592,19 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       }
       if (!pushed.reached) {
         if (!first && job.check.kind === 'script' && wake.prevBaseline !== undefined) job.baseline = wake.prevBaseline
-        // The wake stays: a failed send keeps the report owed (§4 step 4), so the model may report again.
+        // The report stays owed without a second turn: the old baseline comes back, so the next due check sees the change again
+        // (a first report stays pending and is woken again after its backoff).
+        if (!first && job.check.kind === 'script' && wake.prevBaseline !== undefined) job.baseline = wake.prevBaseline
         deps.save()
         deps.emit({ ...base, outcome: 'failed', level: 'error' })
         // The model did its part; the send chain did not. ok stays true so it does not retry in this turn.
-        return { ok: true as const, text: '已交给发送，但没送到（已记 failed，不会计数；首报会再补）' }
+        return { ok: true as const, text: '已交给发送，但没送到（已记 failed，不会计数；下次检查会再报）' }
       }
       // Reached the chat (or held for the digest): now the state says so.
       if (!first) job.pushes.count += 1
+      // A count job counts delivered reports, not wakes.
+      if (!first && rule >= 1 && job.end.kind === 'count') job.end.done += 1
+      wake.done = true
       if (!first && rule >= 1 && job.end.kind === 'result') {
         job.status = 'reported'
         job.result = { at: deps.now(), text: body }
@@ -596,7 +613,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         const { lastSkip: _drop, ...rest } = job.firstReport
         job.firstReport = { ...rest, status: 'delivered', at: deps.now() }
       }
-      // The wake itself stays until the host's turn-end handler sees the report (it deletes pendingWake and drops the turn text).
+      // The wake itself stays, marked done, until the host's turn-end handler sees the report (it deletes pendingWake and drops the turn text).
       deps.save()
       deps.emit({ ...base, outcome: pushed.kind })
       return { ok: true, text: pushed.kind === 'hold' ? '已暂存，静默期结束后合并发出' : '已交给发送' }
@@ -610,7 +627,9 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       "List the follow jobs of this user in Chinese with local times: number, status, what is watched, how it is checked, the rules, the first report, today's pushes; and whether the check timer is running.",
     parameters: { type: 'object', additionalProperties: false, properties: {}, required: [] },
     output: { schema: OK_SCHEMA, render: plain },
-    async execute() {
+    async execute(_args: unknown, exec: ToolRunLike) {
+      const caller = await deps.caller(exec)
+      if (!caller.ok) return fail(caller.reason)
       const live = deps.jobs.jobs.filter((j) => j.status !== 'closed')
       const closed = deps.jobs.jobs.length - live.length
       const body = live.length === 0 ? '没有未关闭的跟进任务' : live.map((j) => describeJob(j, { timeZone: deps.timeZone, today: dateKey(deps.now(), tzOf(deps)) })).join('\n')
@@ -625,7 +644,9 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
     description: 'Close a follow job by its number; no further checks or pushes are made for it and its script is removed.',
     parameters: { type: 'object', additionalProperties: false, properties: { n: { type: 'integer', description: 'Job number' } }, required: ['n'] },
     output: { schema: OK_SCHEMA, render: plain },
-    async execute(args: any) {
+    async execute(args: any, exec: ToolRunLike) {
+      const caller = await deps.caller(exec)
+      if (!caller.ok) return fail(caller.reason)
       const job = find(args?.n)
       if (!job) return fail(`没有编号为 ${String(args?.n)} 的跟进任务`)
       if (job.status === 'closed') return { ok: true, n: job.n, text: `#${job.n} 已经关闭` }
@@ -673,6 +694,15 @@ export interface TimerDeps {
   blocked?(): 'budget' | 'circuit' | 'limit' | undefined
   /** True once the plugin was disposed: nothing may be scheduled any more. */
   disposed?(): boolean
+  /** IANA zone of the per-day counters (follow-check outcome=day); the host default when omitted. */
+  timeZone?: string
+}
+
+/** Count one check outcome on the job's current local day. */
+const bumpDay = (deps: TimerDeps, job: Job, what: 'checks' | 'changed' | 'failed'): void => {
+  const date = dateKey(deps.now(), deps.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
+  if (job.day?.date !== date) job.day = { date, checks: 0, changed: 0, failed: 0 }
+  job.day[what] += 1
 }
 
 /** Close a job that ended by itself and tell the owner. */
@@ -685,14 +715,11 @@ const closeEnded = (deps: TimerDeps, job: Job, reason: string): void => {
   deps.notify?.(job, reason)
 }
 
-/** A wake-up could not be scheduled: keep the old baseline so the change is seen again, and back off. */
-const wakeFailed = (deps: TimerDeps, job: Job, at: number, detail: string): void => {
-  job.failures = (job.failures ?? 0) + 1
-  job.nextCheckAt = at + backoffMs(job)
-  if (job.pendingWake?.prevBaseline !== undefined) job.baseline = job.pendingWake.prevBaseline
-  delete job.pendingWake
+/** A wake-up could not be scheduled, or its turn never ended: same end state, a failed wake. */
+const wakeFailed = (deps: TimerDeps, job: Job, at: number, reason?: string): void => {
+  failWake(job, at)
   deps.save()
-  deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: job.sessionId, outcome: 'failed', reason: redactShort(detail), failures: job.failures, next: job.nextCheckAt, level: 'error' })
+  deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: job.sessionId, outcome: 'failed', reason, failures: job.failures, next: job.nextCheckAt, level: 'error' })
 }
 
 const scheduleOk = (entry: any): entry is { id: string } => Boolean(entry) && entry.code === undefined && typeof entry.id === 'string'
@@ -725,8 +752,6 @@ async function wakeFirst(deps: TimerDeps, job: Job, at: number): Promise<void> {
   }
   job.lastCheckReason = job.check.kind === 'model' ? 'model' : run.status === 'failed' ? 'script-failed' : 'changed'
   const prompt = firstReportPrompt(job, { run, retry, scriptPath: job.check.kind === 'script' ? join(deps.checksDir, job.check.path) : undefined })
-  // Every attempt counts, whether or not a session came out of it: three spent attempts drop the report.
-  job.firstReport.attempts += 1
   try {
     if (!deps.schedule) throw new Error('no-session-or-schedule')
     if (deps.disposed?.()) throw new Error('disposed')
@@ -749,21 +774,24 @@ async function wakeFirst(deps: TimerDeps, job: Job, at: number): Promise<void> {
     job.pendingWake = { at, reason: 'first', ...(job.baseline === undefined ? {} : { prevBaseline: job.baseline }) }
     job.reportCalled = false
     if (run.status === 'failed') job.failures = Math.max(job.failures ?? 0, 1)
+    // An attempt counts once the schedule took the prompt: a schedule that is down does not spend the three tries.
+    job.firstReport.attempts += 1
     job.nextCheckAt = deps.now() + job.everyMinutes * 60_000
     deps.save()
     deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: sessionId, op, reason: 'first', outcome: `first ${job.firstReport.attempts}/${FIRST_REPORT_MAX_ATTEMPTS}${retry ? ' retry' : ''}` })
   } catch (e) {
-    // No wake: the report stays pending and the tick tries again until the attempts are spent.
+    // No wake: the report stays pending and the tick tries again one interval later, until the attempts are spent.
+    job.nextCheckAt = deps.now() + job.everyMinutes * 60_000
     deps.save()
     deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: job.sessionId, outcome: 'failed', reason: redactShort(String((e as Error)?.message ?? e)), level: 'error' })
   }
 }
 
-const owesFirstReport = (job: Job): boolean => job.firstReport.status === 'pending' && job.firstReport.attempts < FIRST_REPORT_MAX_ATTEMPTS
+/** A first report is still owed: pending, with attempts left; it wakes at the job's nextCheckAt like any other check. */
+export const owesFirstReport = (job: Job): boolean => job.firstReport.status === 'pending' && job.firstReport.attempts < FIRST_REPORT_MAX_ATTEMPTS
 
 /**
- * Run every check that is due, one job at a time (DESIGN-v2 §3 tick). A first report still owed wakes whatever
- * nextCheckAt says; an unchanged script only moves nextCheckAt; a change wakes the job's session through a one-shot schedule.
+ * Run every check that is due, one job at a time (DESIGN-v2 §3 tick). A first report still owed wakes at its nextCheckAt; an unchanged script only moves nextCheckAt; a change wakes the job's session through a one-shot schedule.
  * @returns How many jobs were due.
  */
 export async function runDueChecks(deps: TimerDeps): Promise<number> {
@@ -790,14 +818,22 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
   const quiet = deps.quiet?.() === true
   const owes = owesFirstReport(job)
   if (job.pendingWake) {
+    if (at - job.pendingWake.at > WAKE_TTL_MS) {
+      // The wake's turn never ended (a reload between turn/start and turn/end, a cancelled turn): without this the job is held forever.
+      wakeFailed(deps, job, at, 'wake-timeout')
+      return
+    }
     // The previous wake-up has not run yet: a second one would stack turns on the same session.
     if (!owes) job.nextCheckAt = at + interval
     deps.save()
     deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: job.sessionId, outcome: 'held', reason: 'wake-pending' })
     return
   }
+  // An owed first report waits for its nextCheckAt: a wake that failed or got no tool call backs off like any other.
+  if (owes && (job.nextCheckAt ?? 0) > at) return
   if (owes) {
     job.lastCheckAt = at
+    bumpDay(deps, job, 'checks')
     if (job.check.kind === 'model' && quiet) {
       job.lastCheckReason = 'quiet'
       deps.save()
@@ -818,9 +854,12 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
   try {
     outcome = await checkJob(job, deps.checksDir, at)
   } catch (e) {
-    outcome = { changed: true, reason: 'script-failed', error: String((e as Error)?.message ?? e).slice(0, 200) }
+    outcome = { changed: true, reason: 'script-failed', error: scrubReport(String((e as Error)?.message ?? e)).text.slice(0, 200) }
   }
   job.lastCheckReason = outcome.reason
+  bumpDay(deps, job, 'checks')
+  if (outcome.changed && outcome.reason !== 'baseline') bumpDay(deps, job, 'changed')
+  if (outcome.reason === 'script-failed') bumpDay(deps, job, 'failed')
   if (outcome.reason !== 'script-failed') job.failures = 0
   // The first run only records the baseline: there is nothing earlier to compare, so nobody is told.
   if (!outcome.changed || outcome.reason === 'baseline') {
@@ -850,7 +889,7 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
   }
   const sessionId = job.sessionId
   if (!deps.schedule || sessionId === undefined) {
-    wakeFailed(deps, job, at, 'no-session-or-schedule')
+    wakeFailed(deps, job, at, 'no-session')
     return
   }
   if (deps.disposed?.()) {
@@ -867,12 +906,11 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
     thrown = e
   }
   if (thrown !== undefined || !scheduleOk(entry)) {
-    wakeFailed(deps, job, at, thrown !== undefined ? String((thrown as Error)?.message ?? thrown) : `${entry?.code ?? 'no id'}`)
+    wakeFailed(deps, job, at)
     return
   }
   job.reportCalled = false
   if (outcome.reason === 'script-failed') job.failures = 1
-  if (job.end.kind === 'count') job.end.done += 1
   job.nextCheckAt = at + interval
   deps.save()
   const endNote = job.end.kind === 'count' ? `${job.end.done}/${job.end.max}` : job.end.kind

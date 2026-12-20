@@ -23,6 +23,8 @@ test('completed turn yields last non-interrupted text and summed input tokens', 
   assert.equal(tr.observe(s, { type: 'assistant/message', data: { interrupted: true, message: { content: [{ type: 'text', text: 'ignore' }] }, usage: { inputTokens: 999 } } }), undefined)
   assert.equal(tr.observe(s, { type: 'assistant/message', data: { step: 1, message: { content: [{ type: 'text', text: 'first' }, { type: 'tool', name: 'x' }] }, usage: { inputTokens: 10 } } }), undefined)
   assert.equal(tr.observe(s, { type: 'assistant/message', data: { step: 2, message: { content: [{ type: 'text', text: 'final' }] }, usage: { inputTokens: 20 } } }), undefined)
+  assert.equal(tr.inputSoFar('s1'), 30, 'while the turn runs the steps observed so far are what it has spent')
+  assert.equal(tr.inputSoFar('s2'), 0, 'a session that is not tracked has spent nothing')
   const out = tr.observe(s, { type: 'turn/end', data: { turn: 7, reason: { kind: 'completed' } } })
   assert.ok(out)
   assert.equal(out.text, 'final')

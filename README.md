@@ -70,7 +70,7 @@ owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `foll
 - `operationId` 是 `push:<session>:<turn>`，宿主按它幂等；同 id 不同内容返回 conflict。
 - 发送结果只看宿主的英文句：拒收（`does not allow active messages` / `rejected messages from this bot` / …）、超长（`exceeds the platform length limit`）、限额（`quota exceeded` / `frequency limit exceeded` / `quota or frequency limit` / `rate limiting this bot`）。数字码（40034105 等）只出现在错误句内部，不作匹配依据。
 - 普通失败或限额：60 秒后重试一次（`…:r1`）；超长：截半重试一次。dropped / partial / uncertain 不重试。
-- 合并消息在这几个时刻发出：静默期结束、冷却结束、当天额度在本地零点重置、owner 自己发来消息（此时作为被动回复，不看静默期）。合并发送失败或结果不确定时，内容放回队列等下一次，不会丢；合并队列最多 5 条，满了丢最旧的。
+- 合并消息在这几个时刻发出：静默期结束、冷却结束、当天额度在本地零点重置、owner 自己发来消息（此时作为被动回复，不看静默期）。合并发送失败或结果不确定时，内容放回队列等下一次，不会丢；合并队列最多 25 条（活跃任务上限 20 + 5），满了丢最旧的。
 - 连续两次拒收开熔断，直到 owner 再发一条消息进来；熔断解除后的合并以那条消息为引用（`quote`）发出，走被动回复。
 - owner 发消息后 55 分钟内的发送都带 `quote`，走 QQ 被动回复窗口（60 分钟 / 4 条）；其余是主动消息，需要用户没关「主动消息」开关。
 

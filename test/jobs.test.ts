@@ -3,8 +3,9 @@ import { chmodSync, linkSync, realpathSync, mkdirSync, mkdtempSync, readFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { allocateJob, assertInsideChecks, checkJob, describeJob, dueJobs, exhausted, fmtLocal, jobForSession, loadJobs, nextCheckAt, owesFirstReport, parseFeedback, resolveCheckPath, saveJobs, wakePrompt, type Check, type Job, type JobsFile } from '../src/jobs.ts'
-import { describeSource, runScript, sha256Of, writeScript } from '../src/script.ts'
+import { allocateJob, assertInsideChecks, checkJob, exhausted, fmtLocal, jobForSession, loadJobs, nextCheckAt, parseFeedback, resolveCheckPath, saveJobs, type Check, type Job, type JobsFile } from '../src/jobs.ts'
+import { describeJob, owesFirstReport, wakePrompt } from '../src/follow.ts'
+import { describeSource, GIT_PINNED, runScript, sha256Of, writeScript } from '../src/script.ts'
 
 function home(t: { after(f: () => void): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'im-push-jobs-'))
@@ -53,7 +54,10 @@ test('an unreadable or malformed jobs file is an error, not an empty list', (t) 
   writeFileSync(h.file, JSON.stringify({ version: 2, nextN: 1, jobs: [] }))
   assert.throws(() => loadJobs(h.file))
   writeFileSync(h.file, JSON.stringify({ version: 1, nextN: 1, jobs: [job()] }))
-  assert.throws(() => loadJobs(h.file), 'a job number at or past nextN would collide')
+  // One bad row goes and is reported; the other rows still load.
+  const dropped: string[] = []
+  assert.deepEqual(loadJobs(h.file, { onDrop: (_j, why) => dropped.push(why) }).jobs, [])
+  assert.deepEqual(dropped, ['bad number'])
   chmodSync(h.file, 0o000)
   assert.throws(() => loadJobs(h.file), 'unreadable')
 })
@@ -73,7 +77,7 @@ test('job rows that break the field rules are dropped one by one and reported', 
     [{ firstReport: { status: 'pending', attempts: -1 } }, 'bad firstReport'],
     [{ pushes: { date: 1, count: 0 } } as any, 'bad pushes'],
     [{ pushes: { date: 'd', count: -1 } }, 'bad pushes'],
-    [{ pendingWake: { at: 1, reason: 'whenever' } } as any, 'bad pendingWake'],
+    [{ pendingWake: { at: Date.now(), reason: 'whenever' } } as any, 'bad pendingWake'],
     [{ lastCheckAt: 'now' } as any, 'bad lastCheckAt'],
     [{ lastCheckReason: 'nap' } as any, 'bad lastCheckReason'],
     [{ status: 'paused' as any }, 'bad status'],
@@ -115,7 +119,7 @@ test('a check script sees only PATH, HOME and LANG, never the host\'s other vari
   assert.equal(out.ok, true, out.error)
   assert.ok(out.output.includes('secret=[]'), out.output)
   const keys = out.output.split('\n').filter((l: string) => l !== '' && l !== 'secret=[]' && !['PWD', 'SHLVL', '_'].includes(l))
-  assert.deepEqual(keys, ['GIT_CONFIG_COUNT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_KEY_1', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_VALUE_1', 'HOME', 'LANG', 'PATH'])
+  assert.deepEqual(keys, [...Array.from({ length: GIT_PINNED.length }, (_, i) => 'GIT_CONFIG_KEY_' + i), ...Array.from({ length: GIT_PINNED.length }, (_, i) => 'GIT_CONFIG_VALUE_' + i), 'GIT_ASKPASS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'GIT_TERMINAL_PROMPT', 'HOME', 'LANG', 'PATH', 'PYTHONNOUSERSITE', 'PYTHONSAFEPATH'].sort())
   assert.equal(out.output.includes('DSH_PUSH_TEST_SECRET'), false)
 })
 
@@ -156,20 +160,23 @@ test('prompts name the job and tell the model to stay quiet when nothing is wort
   assert.ok(m.includes('这是跟进任务 #1：X'))
   assert.ok(m.includes('?'))
   const s = wakePrompt(job({ check: sh({ path: 'c.sh', args: ['a b'] }) }), { changed: true, reason: 'same' })
-  assert.ok(s.includes('脚本输出变了') && s.includes('判断是否值得告诉用户，值得就给出结论，不值得只输出一个句号'))
-  assert.ok(s.includes('c.sh "a b"'))
-  assert.ok(!s.includes('<check-output>'), 'an unchanged script hands over nothing')
+  assert.ok(s.includes('脚本输出没有变化') && s.includes('一条都不命中，只回复一个句号'), s)
+  assert.ok(!s.includes('<check-output>\n'), 'a same output hands over nothing')
   const c = wakePrompt(job({ check: sh({ path: 'c.sh' }) }), { changed: true, reason: 'changed', output: 'r1 未提交 2\n' })
-  assert.ok(c.includes('<check-output>\nr1 未提交 2\n</check-output>'))
+  assert.ok(c.includes('<check-output>r1 未提交 2</check-output>'))
   assert.ok(c.includes('不要自己再运行脚本'), 'the job session may be sandboxed away from what the script reads')
   const big = wakePrompt(job({ check: sh({ path: 'c.sh' }) }), { changed: true, reason: 'changed', output: 'x'.repeat(1_600) })
   assert.ok(big.includes('…（已截断）') && !big.includes('x'.repeat(1_600)))
   const f = wakePrompt(job({ check: sh({ path: 'c.sh' }) }), { changed: true, reason: 'script-failed', error: 'exit 1' })
-  assert.ok(f.includes('检查脚本运行失败：exit 1'))
-  assert.equal(describeJob(job({ end: { kind: 'count', max: 3, done: 1 } })), '#1 进行中 X（最多 3 次，已报 1）；下次检查 待定')
+  assert.ok(f.includes('检查脚本失败：退出码非零'), f)
+  const head = (j: ReturnType<typeof job>, deps?: Parameters<typeof describeJob>[1]) => describeJob(j, deps).split('\n')
+  assert.equal(head(job({ end: { kind: 'count', max: 3, done: 1 } }))[0], '#1 进行中 盯着 X（最多 3 次，已报 1）；下次检查 待定')
   const until = job({ end: { kind: 'until', at: Date.UTC(2026, 11, 21, 16, 5) }, nextCheckAt: Date.UTC(2026, 11, 21, 8, 0), failures: 2 })
-  assert.equal(describeJob(until, { timeZone: 'Asia/Shanghai' }), '#1 进行中 X（到 12-22 00:05）；下次检查 12-21 16:00；连续失败 2 次')
-  assert.equal(describeJob({ ...until, status: 'reported' }, { timeZone: 'Asia/Shanghai' }), '#1 已汇报 X（到 12-22 00:05）；连续失败 2 次')
+  const u = head(until, { timeZone: 'Asia/Shanghai' })
+  assert.equal(u[0], '#1 进行中 盯着 X（盯到 12-22 00:05）；下次检查 12-21 16:00')
+  assert.ok(u[1].endsWith('连续失败 2'), u[1])
+  assert.equal(u[2], '规则：1. CI 红了')
+  assert.ok(head({ ...until, status: 'reported' }, { timeZone: 'Asia/Shanghai' })[0].startsWith('#1 已汇报 盯着 X（盯到 12-22 00:05）'))
   assert.equal(fmtLocal(Date.UTC(2026, 0, 2, 3, 4), 'Not/AZone'), '2026-01-02T03:04:00.000Z')
 })
 
@@ -179,13 +186,12 @@ test('feedback is only the exact 「做了 n」 or 「没用 n」', () => {
   for (const bad of ['做了', '做了 a', '做了 3 谢谢', '', undefined, '做了 -1', '做了3。']) assert.equal(parseFeedback(bad), undefined, String(bad))
 })
 
-test('due and next lookups cover only active jobs; the session lookup knows every job', () => {
+test('next lookup covers only active jobs; the session lookup knows every job', () => {
   const jobs: JobsFile = { version: 1, nextN: 4, jobs: [
     job({ n: 1, nextCheckAt: 20 }),
     job({ n: 2, nextCheckAt: 10, sessionId: 's2' }),
     job({ n: 3, status: 'reported', nextCheckAt: 0 }),
   ] }
-  assert.deepEqual(dueJobs(jobs, 15).map((j) => j.n), [2])
   assert.equal(nextCheckAt(jobs), 10)
   assert.equal(jobForSession(jobs, 'nope'), undefined)
   jobs.jobs[2].sessionId = 's3'
@@ -215,8 +221,22 @@ test('checkJob scrubs script output and error text before truncating and names t
   const failing = job({ check: h.landed('fail.sh', 'echo token=abcdefgh12345678 >&2; exit 3') })
   const err = await checkJob(failing, h.checks, 0)
   assert.equal(err.reason, 'script-failed')
-  assert.ok(!String(err.error).includes('abcdefgh12345678'), err.error)
-  assert.ok(err.scrubbed?.includes('assignment'), JSON.stringify(err.scrubbed))
+  assert.equal(err.error, 'exit 3', 'the error is the runner\'s verdict, never stderr')
+  assert.equal(err.scrubbed, undefined)
+  // The tampered branch scrubs too: the message carries the home path.
+  const tamperedJob = job({ check: h.landed('t.sh', 'echo one') })
+  assert.equal((await checkJob(tamperedJob, h.checks, 0)).reason, 'baseline')
+  writeFileSync(join(h.checks, 't.sh'), '#!/bin/sh\necho two')
+  const tampered = await checkJob(tamperedJob, h.checks, 0)
+  assert.equal(tampered.reason, 'script-failed')
+  assert.ok(!String(tampered.error).includes(process.env.HOME ?? '/no/home'), tampered.error)
+  assert.equal(tampered.scrubbed, undefined, 'a message without a secret has no hit')
+  // The thrown branch (a path that cannot resolve) scrubs too: the message carries the path.
+  const secretPath = job({ check: { ...tamperedJob.check, path: 'token=abcdefgh12345678' } as typeof tamperedJob.check })
+  const thrown = await checkJob(secretPath, h.checks, 0)
+  assert.equal(thrown.reason, 'script-failed')
+  assert.ok(!String(thrown.error).includes('abcdefgh12345678'), thrown.error)
+  assert.ok(thrown.scrubbed?.includes('assignment'), JSON.stringify(thrown.scrubbed))
   const big = job({ check: h.landed('big.sh', 'i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo "commit $i is red on main, tests failed in ci"; done; echo https://a:b@x.io/') })
   const o = await checkJob(big, h.checks, 0)
   assert.ok(o.output?.endsWith('…（已截断）') && (o.output?.length ?? 0) < 1_520 && !o.output.includes('a:b@'), o.output)
@@ -261,16 +281,9 @@ test('feedback: the three stop words are a cancel; done and useless unchanged', 
   for (const bad of ['别看了 3', '取消', '别盯了 -1', '别盯了 3 吧']) assert.equal(parseFeedback(bad), undefined, bad)
 })
 
-test('a first report still owed makes a job due whatever nextCheckAt says; a creating row without a session is never due', () => {
-  const jobs: JobsFile = { version: 1, nextN: 6, jobs: [
-    job({ n: 1, nextCheckAt: 20, sessionId: 's' }),
-    job({ n: 2, nextCheckAt: 10, firstReport: { status: 'pending', attempts: 0 } }),
-    job({ n: 3, nextCheckAt: 0 }),
-    job({ n: 4, nextCheckAt: 99, firstReport: { status: 'pending', attempts: 3 }, sessionId: 's' }),
-    job({ n: 6, nextCheckAt: 99, firstReport: { status: 'pending', attempts: 2 }, sessionId: 's' }),
-    job({ n: 5, nextCheckAt: 0, firstReport: { status: 'delivered', attempts: 1 }, sessionId: 's' }),
-  ] }
-  assert.deepEqual(dueJobs(jobs, 15).map((j) => j.n), [5, 6], 'a pending first report without a session is not due; attempts spent is not due; a pending one is due before nextCheckAt')
-  assert.equal(owesFirstReport(jobs.jobs[1]!), true)
-  assert.equal(nextCheckAt(jobs), 0)
+test('a first report still owed is a job whose report is pending with attempts left; a spent or delivered one owes nothing', () => {
+  const pending = job({ n: 2, firstReport: { status: 'pending', attempts: 0 } })
+  assert.equal(owesFirstReport(pending), true)
+  assert.equal(owesFirstReport(job({ n: 4, firstReport: { status: 'pending', attempts: 3 } })), false)
+  assert.equal(owesFirstReport(job({ n: 5, firstReport: { status: 'delivered', attempts: 1 } })), false)
 })
