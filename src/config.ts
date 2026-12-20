@@ -6,6 +6,7 @@ export interface RawConfig {
   bot?: string
   ownerOpenId?: string
   preset?: string
+  taskPreset?: string
   quietHours?: string
   timeZone?: string
   dailyLimit?: number
@@ -17,6 +18,7 @@ export interface RawConfig {
 
 export const DEFAULTS = {
   enabled: true,
+  taskPreset: 'im-push-task',
   timeZone: 'Asia/Hong_Kong',
   dailyLimit: 6,
   cooldownMinutes: 30,
@@ -53,6 +55,7 @@ export function resolveConfig(raw: RawConfig | undefined): PushConfig {
     bot: (r.bot as string).trim(),
     ownerOpenId: (r.ownerOpenId as string).trim(),
     preset: (r.preset as string).trim(),
+    taskPreset: (r.taskPreset ?? DEFAULTS.taskPreset).trim(),
     quietHours: r.quietHours,
     timeZone: r.timeZone ?? DEFAULTS.timeZone,
     dailyLimit: num(r.dailyLimit, DEFAULTS.dailyLimit, 'dailyLimit', 1),

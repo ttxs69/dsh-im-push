@@ -19,6 +19,8 @@ test('defaults and validation', () => {
   assert.equal(c.maxChars, 1500)
   assert.equal(c.dailyInputTokens, 200_000)
   assert.equal(c.maxTurnsPerDay, 12)
+  assert.equal(c.taskPreset, 'im-push-task')
+  assert.equal(resolveConfig({ bot: 'stub:1', ownerOpenId: 'o', preset: 'p', taskPreset: ' tp ' }).taskPreset, 'tp')
   // The connector storage id (bot-…) never matches a dsh-im chat key; refuse it at load.
   assert.throws(() => resolveConfig({ bot: 'bot-a9d68c5881fa', ownerOpenId: 'o', preset: 'p' }), /<platform>:<appId>/)
   assert.throws(() => resolveConfig({ bot: 'stub:1', ownerOpenId: 'o', preset: 'p', quietHours: '25:00-08:00' }), /quietHours/)
