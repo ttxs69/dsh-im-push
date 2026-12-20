@@ -3,6 +3,8 @@ import { dateKey, inQuiet, nextLocalMidnight, nextQuietEnd, parseQuietHours } fr
 import type { Decision, PushConfig, PushState, TurnOutcome } from './types.ts'
 
 export const QUIET_TOKEN = '.'
+/** "Nothing to tell": the ASCII or the full-width stop, which is what a Chinese prompt actually gets back. */
+export const isQuietText = (t: string): boolean => t === '' || t === QUIET_TOKEN || t === '。'
 
 export interface GateInput {
   config: PushConfig
@@ -18,7 +20,7 @@ export interface GateInput {
 /** "No text", "." and whitespace-only are the one silence token. */
 export function isSilent(text: string): boolean {
   const t = text.trim()
-  return t === '' || t === QUIET_TOKEN
+  return isQuietText(t)
 }
 
 export function truncate(text: string, maxChars: number): { text: string; truncated: number } {

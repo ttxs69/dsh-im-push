@@ -238,6 +238,21 @@ test('the timer fires at the earliest nextCheckAt and stops cleanly', async (t) 
   assert.equal(h.creates.length, 1)
   assert.ok(j.nextCheckAt! - start >= 5 * 60_000 && j.nextCheckAt! - start < 5 * 60_000 + 1_000, `next check one interval after the tick: ${j.nextCheckAt! - start}`)
 })
+
+test('a job created after the timer started is checked at its own nextCheckAt, not on the minute grid', async (t) => {
+  const h = timerHost(t, ['a', 'b'])
+  h.deps.now = () => Date.now()
+  const stop = startCheckTimer(h.deps)
+  t.after(stop)
+  await new Promise((r) => setTimeout(r, 30))
+  const start = Date.now()
+  h.deps.jobs.jobs.push(h.job({ nextCheckAt: start + 40, baseline: 'aaaaaaaaaaaaaaaa' }))
+  stop.poke()
+  const deadline = Date.now() + 3_000
+  while (h.creates.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+  assert.equal(h.creates.length, 1, 'the early timer fired for the late job')
+  assert.ok(Date.now() - start < 2_000)
+})
 // ---- push ----
 
 test('a job turn ends with "#n " in front of the text, marks the job reported and stores the result', async (t) => {
@@ -245,8 +260,10 @@ test('a job turn ends with "#n " in front of the text, marks the job reported an
   h.owner('盯着构建')
   await h.call('follow_create', { watch: '构建', check: { kind: 'model', question: '构建失败了吗' }, everyMinutes: 5 })
   await new Promise((r) => setTimeout(r, 10))
+  h.turn('session-1', '。')
+  assert.equal(h.sent.length, 0, 'the holder turn stays silent (full-width stop)')
   h.turn('session-1', '.')
-  assert.equal(h.sent.length, 0, 'the holder turn stays silent')
+  assert.equal(h.sent.length, 0)
   assert.equal(h.jobs().jobs[0].status, 'active')
   h.turn('session-1', '构建失败了，错误在 src/a.ts:12')
   await new Promise((r) => setTimeout(r, 30))

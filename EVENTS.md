@@ -18,3 +18,11 @@
 - dsh-schedule 源码在 /opt/homebrew/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-schedule/src，profile 的 node_modules 里没有。
 - 隔离宿主已有真实 ImService，ctx.provide('im') 会报 service "im" has been registered；e2e 改为在实例上覆盖 chat/send。
 - node --test 下未 unref 的 rollover 定时器让进程挂住。
+- 隔离验证（DSH_HOME=/tmp/im-push-follow，port 3141，spike/follow.patch.yml + spike/follow-stub.ts，假 im 只覆盖 chat/send，真实 schedule 与模型）。四条证据：工具出现在 ptc 会话里并建成 #1（插件日志 im-push.jsonl:3 follow-create ok）；脚本改成 BUILD FAILED 后下一次 tick 唤醒（im-push.jsonl:6 follow-wake reason=changed，nextCheckAt+200ms 的早到定时器生效）；推送文本「#1 构建失败了：…」（stub-sent.jsonl:4）；回「做了 1」后 Job closed、feedback done、quote 回执 confirmed（im-push.jsonl:11-12，jobs.json）。
+- 隔离踩坑 1：插件 inject 没写 tools 时真实宿主报 `cannot get property "tools" without inject`，单测的假 ctx 测不出。inject 改为 [im, schedule, tools]。
+- 隔离踩坑 2：holder 轮模型回的是全角「。」，被当成结果推了「#1 。」。静默判定改为空、"."、"。" 三种（gate.ts isQuietText）。
+- 隔离踩坑 3：早到定时器只在 tick 之后重挂，加载时没有 Job 就永远不再挂，新建 Job 只能等 60 秒网格，第一次检查落到了脚本改动之后。follow_create 建成后调 stop.poke() 重挂；单测补「计时器启动后再建 Job 也在自己的 nextCheckAt 检查」。
+- 未核实项 (a)：插件用 ctx.tools.register 注册的 follow_* 不用改预设就出现在 ptc 会话的工具表里。条件：工具 host 为 independent（不绑机器），插件 inject 了 tools，并且建任务时要能从 exec.agent.session 拿到 owner 消息（插件看过 owner 在本聊天发过话）。
+- 未核实项 (b)：schedule.create 请求字段 title / prompt / timing（{kind:'at', at: ISO} 或 {kind:'after', after_seconds}）/ target（{kind:'new_once', create:{agentPreset, cwd}}、{kind:'session', sessionId}、{kind:'new', create:{…}}），第二、三个参数 actorSessionId 和 signal；返回 {id, title, prompt, timing, target, status}，new_once 的 target 里带 sessionId。隔离宿主上三种目标都跑通。
+- 未核实项 (c)：im/stored 是 emit，在入库时发，早于分派，return 值没人看；分派走的是 `im/message` waterfall（ctx.on('im/message', (event, next) => ImOutcome)）。要让「做了 n」不进分派会话，要在 im/message 监听里匹配到 reported 的 Job 时直接返回 {kind:'handled', by:'im-push'}，不调 next()。隔离 stub 直接 emit im/stored，没有分派器，所以这次没有观测到「做了 1」跑分派轮；生产行为未验证，留给下一步。
+- 隔离观测：推送 quote 的是最近一条 owner 消息（这里是「做了 1」之前的「盯着…」或反馈本身），Job 推送 quote 的是 state.inbound 而不是 Job.origin.messageKey，待定是否改。

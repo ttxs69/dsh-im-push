@@ -23,6 +23,9 @@
 | 计时器：每分钟 tick，加载时按最早 nextCheckAt 恢复；唤醒失败保留旧基线和计数，下次重试 | 可用 | src/follow.ts startCheckTimer | test/follow.test.ts |
 | Job 会话的轮次结束：非句号的回复前加「#n 」推送，状态改 reported 并存 result；句号不推；已耗尽则关闭 | 可用 | src/index.ts handle | test/follow.test.ts |
 | 反馈：owner 回「做了 n」/「没用 n」匹配 reported 的 Job，写 feedback 改 closed，quote 原消息回一句确认；无 key 或无匹配不发 | 可用 | src/index.ts im/stored | test/follow.test.ts |
-| inject [im, schedule]：插件只在带 dsh-schedule 的宿主加载 | 可用 | src/index.ts inject，README 跟进任务 | test/follow.test.ts（假 schedule） |
+| inject [im, schedule, tools]：插件只在带 dsh-schedule 的宿主加载；cordis 要求访问 ctx.tools 必须先 inject | 可用 | src/index.ts inject，README 跟进任务 | 隔离宿主 2026-12-20（没 inject tools 时加载失败） |
+| 静默回复：空、"."、"。" 都算「不值得说」，不推送不标记 | 可用 | src/gate.ts isQuietText | test/follow.test.ts，隔离宿主 holder 轮回「。」未推送 |
+| 建任务后立刻重挂早到定时器，新 Job 按自己的 nextCheckAt 检查 | 可用 | src/follow.ts startCheckTimer poke，src/index.ts jobAdded | test/follow.test.ts，隔离宿主 follow-wake 落在 nextCheckAt+200ms |
+| 隔离验证四步（建任务、脚本变化唤醒、推送「#1 」、做了 1 关闭） | 已验证 2026-12-20 | spike/follow.patch.yml + spike/follow-stub.ts | 插件日志 /tmp/im-push-follow/logs/im-push.jsonl 与 stub-sent.jsonl（目录已删，证据摘录见 EVENTS） |
 | 检查脚本必须在 $DSH_HOME/im-push/checks/ 内（realpath，拒绝 ..、越界绝对路径、符号链接逃逸） | 可用 | src/jobs.ts resolveCheckPath/assertInsideChecks | test/jobs.test.ts |
 | 先脚本后模型：脚本无 shell 运行、30 秒超时，sha-256 前 16 位做 baseline，相同不算变化，失败算变化 | 可用（尚无调用方） | src/jobs.ts checkJob/runScript | test/jobs.test.ts |

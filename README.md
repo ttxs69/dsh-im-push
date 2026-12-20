@@ -36,7 +36,7 @@
 
 ## 跟进任务
 
-插件 `inject` 了 `schedule`，所以只在带 dsh-schedule 的宿主里加载；headless 或没装 schedule 的 profile 不会加载它。
+插件 `inject` 了 `schedule` 和 `tools`，所以只在带 dsh-schedule 的宿主里加载；headless 或没装 schedule 的 profile 不会加载它。cordis 规定访问 ctx.tools 必须先 inject，隔离验证时没 inject 的写法在真实宿主上报 `cannot get property "tools" without inject`，单测的假 ctx 测不出这一点。
 
 owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `follow_create` 建任务：`check` 是 `{ kind: 'script', path, args? }`（脚本必须放在 `$DSH_HOME/im-push/checks/` 里，不接受符号链接逃逸）或 `{ kind: 'model', question }`；`everyMinutes` 1–1440；`end` 是 `{ kind: 'result' }`（默认）、`{ kind: 'count', max }` 或 `{ kind: 'until', at }`。任务存在 `$DSH_HOME/im-push/jobs.json`，编号从 1 递增不复用。
 

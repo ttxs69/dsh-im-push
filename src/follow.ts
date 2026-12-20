@@ -18,6 +18,8 @@ export interface FollowDeps {
   origin(): Job['origin'] | undefined
   save(): void
   emit(rec: EventRecord): void
+  /** Called after a job got its session: lets the check timer aim at the new nextCheckAt. */
+  jobAdded?(): void
 }
 
 export interface ToolRunLike {
@@ -189,6 +191,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         job.sessionId = sessionId
         job.scheduleId = entry.id
         deps.save()
+        deps.jobAdded?.()
         deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'ok', job: job.n, op: entry.id, session: sessionId, reason: `every ${args.everyMinutes}m` })
         return { ok: true, n: job.n, text: `跟进任务 #${job.n} 已建：${job.watch}。每 ${args.everyMinutes} 分钟检查一次；有结果会推给你，做完回复「做了 ${job.n}」。不要替用户复述这句话以外的事。` }
       } catch (e) {
@@ -309,7 +312,9 @@ export async function runDueChecks(deps: TimerDeps): Promise<number> {
 const redactShort = (s: string): string => s.replace(/[A-Za-z0-9_-]{24,}/g, '<id>').slice(0, 160)
 
 /** Every minute, plus one wake at the earliest next check (also after a reload, when that time is already past). */
-export function startCheckTimer(deps: TimerDeps): () => void {
+export type CheckTimer = (() => void) & { poke(): void }
+
+export function startCheckTimer(deps: TimerDeps): CheckTimer {
   let running = false
   let stopped = false
   const tick = async (): Promise<void> => {
@@ -323,7 +328,7 @@ export function startCheckTimer(deps: TimerDeps): () => void {
       running = false
     }
   }
-  const interval = setInterval(() => void tick(), CHECK_INTERVAL_MS)
+  const interval = setInterval(() => void tick().finally(armEarly), CHECK_INTERVAL_MS)
   interval.unref?.()
   let early: ReturnType<typeof setTimeout> | undefined
   const armEarly = (): void => {
@@ -342,9 +347,13 @@ export function startCheckTimer(deps: TimerDeps): () => void {
   }
   armEarly()
   void tick()
-  return () => {
+  const stop = (): void => {
     stopped = true
     clearInterval(interval)
     if (early !== undefined) clearTimeout(early)
   }
+  /** Call after a job was added: the early timer is otherwise only re-armed after a tick. */
+  const timer = stop as CheckTimer
+  timer.poke = armEarly
+  return timer
 }

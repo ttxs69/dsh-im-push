@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { resolveConfig, type RawConfig } from './config.ts'
 import { registerFollowTools, startCheckTimer } from './follow.ts'
-import { QUIET_TOKEN } from './gate.ts'
+import { isQuietText } from './gate.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
 import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
 import { inQuiet, nextLocalMidnight, parseQuietHours } from './quiet.ts'
@@ -14,7 +14,8 @@ import type { EventRecord, PushState, TurnOutcome } from './types.ts'
 
 export const name = 'im-push'
 // schedule is required: follow_create reserves a session through it and the check timer wakes sessions through it.
-export const inject = ['im', 'schedule']
+// tools is what follow_* register with; cordis refuses ctx.tools without it.
+export const inject = ['im', 'schedule', 'tools']
 
 export interface ContextLike {
   im?: {
@@ -163,9 +164,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
   }
   const tracker = new TurnTracker(config.preset, (id) => jobForSession(jobs, id) !== undefined)
   // The model's handle on follow jobs. Registered in the plugin's own scope.
+  let pokeTimer: (() => void) | undefined
   if (ctx.tools?.register) {
     registerFollowTools(ctx as any, {
       jobs, preset: config.preset, checksDir: checks, now, schedule: ctx.get('schedule'),
+      jobAdded: () => pokeTimer?.(),
       origin: () => (state.boundTo === key && state.inbound ? { chat: key, messageKey: state.inbound.key, at: state.inbound.at, text: inboundText } : undefined),
       save: saveJobsNow, emit,
     })
@@ -367,11 +370,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
       return
     }
     // A follow job's turn: a real answer is reported as "#n …" and the job waits for the owner's feedback;
-    // a bare QUIET_TOKEN means "not worth telling" and leaves the job active.
+    // a bare stop ("." or "。") means "not worth telling" and leaves the job active.
     const job = jobForSession(jobs, outcome.sessionId)
     if (job) {
       wakePending.delete(job.n)
-      if (outcome.text.trim() !== '' && outcome.text.trim() !== QUIET_TOKEN) {
+      if (!isQuietText(outcome.text.trim())) {
         outcome = { ...outcome, text: `#${job.n} ${outcome.text.trim()}` }
         job.status = 'reported'
         job.result = { at: now(), text: outcome.text.slice(0, 500) }
@@ -487,7 +490,9 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
     scheduleMidnight()
     // Checks run on the plugin's own clock: every minute, and once at the earliest nextCheckAt.
     if (checks) {
-      cleanup.push(startCheckTimer({ jobs, checksDir: checks, now, schedule: ctx.get('schedule'), wakePending, save: saveJobsNow, emit }))
+      const stopTimer = startCheckTimer({ jobs, checksDir: checks, now, schedule: ctx.get('schedule'), wakePending, save: saveJobsNow, emit })
+      pokeTimer = stopTimer.poke
+      cleanup.push(stopTimer)
     } else {
       emit({ ts: now(), event: 'error', reason: 'check-timer-not-started: no checks directory', level: 'error' })
     }

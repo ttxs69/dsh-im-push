@@ -1,7 +1,7 @@
 // Isolated-host harness for follow jobs: keeps the real ImService and replaces only chat/send at the instance.
 // Owner asks to watch something, a ptc session is told to call follow_create, the check script changes, the owner
 // answers "做了 1". Every step is recorded in $DSH_HOME/stub-sent.jsonl.
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 export const name = 'follow-stub'
 export const inject = ['schedule', 'sessionController', 'im']
@@ -40,6 +40,16 @@ export function apply(ctx: any) {
       .then((r: any) => rec({ event: 'created', id: r?.id ?? r }))
       .catch((e: any) => rec({ event: 'error', step: 'create', error: String(e?.message ?? e) }))
   }, 3000)
-  setTimeout(() => { writeFileSync(script, '#!/bin/sh\necho v2\n', { mode: 0o700 }); rec({ event: 'script-changed', to: 'v2' }) }, 100_000)
-  setTimeout(() => inbound('做了 1'), 175_000)
+  setTimeout(() => { writeFileSync(script, '#!/bin/sh\necho "BUILD FAILED: 3 tests broken in package foo"\n', { mode: 0o700 }); rec({ event: 'script-changed', to: 'failed' }) }, 100_000)
+  // Lines appended to $DSH_HOME/stub-inbound.txt by the operator are delivered as owner messages, so "做了 1"
+  // can be sent after the report has landed instead of on a fixed timer.
+  const inbox = home + '/stub-inbound.txt'
+  let seen = 0
+  const timer = setInterval(() => {
+    if (!existsSync(inbox)) return
+    const lines = readFileSync(inbox, 'utf8').split('\n').filter(Boolean)
+    for (; seen < lines.length; seen++) inbound(lines[seen])
+  }, 2000)
+  timer.unref()
+  ctx.effect(() => () => clearInterval(timer))
 }

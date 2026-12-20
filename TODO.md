@@ -6,4 +6,6 @@
 - [x] 生产 patch 里的包名已改回 dsh-im-push（2026-12-20 10:07）。remove 别名、重新 add tarball、改 patch，宿主热重载成功，没有重启；此前的入口缓存问题是旧的同名 link 包留下的。
 - [x] 2026-12-20 10:10 owner 私聊一条，boundTo 从空变为收件人 key；10:15 一轮推送 confirmed。
 - [ ] send 事件行不带 quote 字段，日志里看不出是否走了被动回复窗口；给 send 事件加 quoted:true/false。
+- [ ] 「做了 n」/「没用 n」在 im/message waterfall 里返回 handled，不进分派会话跑一轮（做法见 EVENTS 未核实项 (c)，ImOutcome {kind:'handled', by:'im-push'}，不调 next）。前置结论：im/stored 的返回值没人看。
+- [ ] Job 推送 quote 的应是 Job.origin.messageKey，现在 quote 的是 state.inbound（最近一条 owner 消息）。
 - [ ] digest 与同一 handle 里的 turn 文本并行发送，冷却对在途发送不生效（j04 Minor），需要串行化。

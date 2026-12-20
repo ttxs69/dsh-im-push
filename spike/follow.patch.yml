@@ -1,4 +1,9 @@
 - insert:
+    - id: ptc-runtime
+      name: '@deepseek-ai/dsh-ptc-runtime-node'
+      config:
+        executionMode: persistent-in-memory
+        scriptPersistence: false
     - id: preset-im-push
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -12,7 +17,7 @@
       inject: [schedule, sessionController, im]
     - id: im-push
       name: /Users/sarace/dev/dsh-im-push/src/index.ts
-      inject: [im, schedule]
+      inject: [im, schedule, tools]
       config:
         bot: stub:1
         ownerOpenId: owner
