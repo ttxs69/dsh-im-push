@@ -1,0 +1,231 @@
+// follow_create / follow_list / follow_cancel: the model's handle on follow jobs.
+// Tool definitions are hand-built (name, description, raw JSON Schema, output, execute): this plugin has no runtime
+// dependency on @deepseek-ai/dsh-tools, which is not resolvable from a profile's node_modules.
+import { assertInsideChecks, allocateJob, describeJob, holderPrompt, resolveCheckPath, type Check, type Job, type JobEnd, type JobsFile } from './jobs.ts'
+import type { EventRecord } from './types.ts'
+
+export interface ScheduleLike {
+  create(request: any, actorSessionId?: string, signal?: AbortSignal): Promise<any>
+}
+
+export interface FollowDeps {
+  jobs: JobsFile
+  preset: string
+  checksDir: string
+  now(): number
+  schedule: ScheduleLike | undefined
+  /** The owner message that led to this call, when the plugin saw one. */
+  origin(): Job['origin'] | undefined
+  save(): void
+  emit(rec: EventRecord): void
+}
+
+export interface ToolRunLike {
+  agent?: { session: { id: string; header?: { cwd?: string } } }
+  signal?: AbortSignal
+}
+
+export interface ToolDefinitionLike {
+  name: string
+  host: 'independent'
+  description: string
+  parameters: Record<string, unknown>
+  output: { schema: Record<string, unknown>; render(args: unknown, value: unknown): unknown[] }
+  execute(args: any, exec: ToolRunLike): Promise<unknown>
+}
+
+const text = (value: unknown): unknown[] => [{ type: 'text', text: JSON.stringify(value) }]
+const str = (description: string) => ({ type: 'string', description })
+
+const CHECK_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  description: 'How to check. script: run a file inside the checks directory and compare its output with the last run; model: ask the question every time.',
+  properties: {
+    kind: { type: 'string', enum: ['script', 'model'], description: 'script or model' },
+    path: { type: 'string', description: 'Script path, relative to the checks directory or absolute inside it' },
+    args: { type: 'array', items: { type: 'string' }, description: 'Arguments passed to the script (no shell)' },
+    question: { type: 'string', description: 'The question asked each time (kind model)' },
+  },
+  required: ['kind'],
+} as const
+
+const END_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  description: 'When the job ends. result: after the first report; count: after max reports; until: at an ISO time.',
+  properties: {
+    kind: { type: 'string', enum: ['result', 'count', 'until'], description: 'result, count or until' },
+    max: { type: 'integer', description: 'Number of reports before the job closes (kind count)' },
+    at: { type: 'string', description: 'ISO time after which the job closes (kind until)' },
+  },
+  required: ['kind'],
+} as const
+
+const OK_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: { ok: { type: 'boolean' }, n: { type: 'integer' }, text: { type: 'string' } },
+  required: ['ok', 'text'],
+} as const
+
+const EVERY_MAX = 24 * 60
+
+/** Argument errors are reported to the model, never thrown. */
+class ArgError extends Error {}
+
+const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v)
+
+function parseCheck(raw: unknown, dir: string): Check {
+  if (!raw || typeof raw !== 'object') throw new ArgError('check is required')
+  const c = raw as Record<string, unknown>
+  if (c.kind === 'model') {
+    if (typeof c.question !== 'string' || c.question.trim() === '') throw new ArgError('check.question is required for kind model')
+    return { kind: 'model', question: c.question.trim() }
+  }
+  if (c.kind === 'script') {
+    if (typeof c.path !== 'string' || c.path.trim() === '') throw new ArgError('check.path is required for kind script')
+    if (c.args !== undefined && !(Array.isArray(c.args) && c.args.every((a) => typeof a === 'string'))) throw new ArgError('check.args must be an array of strings')
+    let path: string
+    // Must exist now and stay inside the checks directory once symlinks are followed.
+    try {
+      path = resolveCheckPath(c.path.trim(), dir)
+      assertInsideChecks(path, dir)
+    } catch (e) {
+      throw new ArgError(`check.path must be an existing file inside the checks directory (${String((e as Error)?.message ?? e).slice(0, 120)})`)
+    }
+    return { kind: 'script', path: c.path.trim(), ...(c.args === undefined ? {} : { args: c.args as string[] }) }
+  }
+  throw new ArgError('check.kind must be script or model')
+}
+
+function parseEnd(raw: unknown, now: number): JobEnd {
+  if (raw === undefined) return { kind: 'result' }
+  if (!raw || typeof raw !== 'object') throw new ArgError('end must be an object')
+  const e = raw as Record<string, unknown>
+  if (e.kind === 'count') {
+    if (!isInt(e.max) || e.max < 1) throw new ArgError('end.max must be a positive integer')
+    return { kind: 'count', max: e.max, done: 0 }
+  }
+  if (e.kind === 'until') {
+    const at = typeof e.at === 'string' ? Date.parse(e.at) : NaN
+    if (!Number.isFinite(at)) throw new ArgError('end.at must be an ISO time')
+    if (at <= now) throw new ArgError('end.at must be in the future')
+    return { kind: 'until', at }
+  }
+  if (e.kind === 'result') return { kind: 'result' }
+  throw new ArgError('end.kind must be result, count or until')
+}
+
+const fail = (message: string) => ({ ok: false, text: message })
+
+/** Title of the creating schedule, within the host's 120-character cap. */
+export const jobTitle = (n: number, watch: string): string => `跟进 #${n}：${watch}`.slice(0, 120)
+
+/** Register the three tools; the caller has checked that ctx.tools exists. */
+export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitionLike): unknown } }, deps: FollowDeps): void {
+  const find = (n: unknown): Job | undefined => (isInt(n) ? deps.jobs.jobs.find((j) => j.n === n) : undefined)
+
+  ctx.tools.register({
+    name: 'follow_create',
+    host: 'independent',
+    description:
+      'Create a follow job when the user asks to watch something and be told when there is a result (「盯着 X，有结果告诉我」). '
+      + 'The plugin runs a cheap check on a timer and only wakes a model session when the check changes; '
+      + 'the result is pushed to the user with the job number, and the user closes it by answering 「做了 n」.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        watch: str('What is being watched, in the user\'s words'),
+        check: CHECK_SCHEMA,
+        everyMinutes: { type: 'integer', description: 'Minutes between checks (1 to 1440)' },
+        end: END_SCHEMA,
+      },
+      required: ['watch', 'check', 'everyMinutes'],
+    },
+    output: { schema: OK_SCHEMA, render: text },
+    async execute(args: any, exec: ToolRunLike) {
+      try {
+        if (typeof args?.watch !== 'string' || args.watch.trim() === '') throw new ArgError('watch is required')
+        if (!isInt(args.everyMinutes) || args.everyMinutes < 1 || args.everyMinutes > EVERY_MAX) throw new ArgError(`everyMinutes must be an integer from 1 to ${EVERY_MAX}`)
+        const now = deps.now()
+        const check = parseCheck(args.check, deps.checksDir)
+        const end = parseEnd(args.end, now)
+        if (!deps.schedule) throw new ArgError('the host has no schedule service; follow jobs need dsh-schedule')
+        const origin = deps.origin()
+        if (!origin) throw new ArgError('the owner has not written to the chat yet; a job needs the message that asked for it')
+        const job = allocateJob(deps.jobs, {
+          status: 'active', origin, watch: args.watch.trim(), check, end,
+          nextCheckAt: now + args.everyMinutes * 60_000,
+        })
+        deps.save()
+        const cwd = exec.agent?.session?.header?.cwd
+        let entry: any
+        try {
+          // The reserve task fires at once: a new_once target only becomes a Session at its first delivery, and
+          // later wake-ups need an existing Session to target.
+          entry = await deps.schedule.create({
+            title: jobTitle(job.n, job.watch),
+            prompt: holderPrompt(job),
+            timing: { kind: 'at', at: new Date(now + 1_000).toISOString() },
+            target: { kind: 'new_once', create: { agentPreset: deps.preset, ...(cwd ? { cwd } : {}) } },
+          }, exec.agent?.session?.id, exec.signal)
+        } catch (e) {
+          entry = undefined
+          // Nothing was shown to the user: give the number back and drop the row.
+          const i = deps.jobs.jobs.indexOf(job)
+          if (i >= 0) deps.jobs.jobs.splice(i, 1)
+          if (deps.jobs.nextN === job.n + 1) deps.jobs.nextN = job.n
+          deps.save()
+          const detail = String((e as Error)?.message ?? e).slice(0, 200)
+          deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'failed', reason: detail, level: 'error' })
+          return fail(`schedule.create failed: ${detail}`)
+        }
+        const sessionId = entry?.target?.sessionId
+        if (typeof sessionId !== 'string' || typeof entry?.id !== 'string') {
+          return fail(`schedule.create returned no session: ${JSON.stringify(entry).slice(0, 200)}`)
+        }
+        job.sessionId = sessionId
+        job.scheduleId = entry.id
+        deps.save()
+        deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'ok', job: job.n, op: entry.id, session: sessionId, reason: `every ${args.everyMinutes}m` })
+        return { ok: true, n: job.n, text: `跟进任务 #${job.n} 已建：${job.watch}。每 ${args.everyMinutes} 分钟检查一次；有结果会推给你，做完回复「做了 ${job.n}」。不要替用户复述这句话以外的事。` }
+      } catch (e) {
+        if (e instanceof ArgError) return fail(e.message)
+        throw e
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'follow_list',
+    host: 'independent',
+    description: 'List the follow jobs of this user: number, status, what is watched, and how each ends.',
+    parameters: { type: 'object', additionalProperties: false, properties: {}, required: [] },
+    output: { schema: OK_SCHEMA, render: text },
+    async execute() {
+      const live = deps.jobs.jobs.filter((j) => j.status !== 'closed')
+      const closed = deps.jobs.jobs.length - live.length
+      const body = live.length === 0 ? '没有进行中的跟进任务' : live.map(describeJob).join('\n')
+      return { ok: true, text: closed === 0 ? body : `${body}\n（已关闭 ${closed} 个）` }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'follow_cancel',
+    host: 'independent',
+    description: 'Close a follow job by its number; no further checks or pushes are made for it.',
+    parameters: { type: 'object', additionalProperties: false, properties: { n: { type: 'integer', description: 'Job number' } }, required: ['n'] },
+    output: { schema: OK_SCHEMA, render: text },
+    async execute(args: any) {
+      const job = find(args?.n)
+      if (!job) return fail(`没有编号为 ${String(args?.n)} 的跟进任务`)
+      if (job.status === 'closed') return { ok: true, n: job.n, text: `#${job.n} 已经关闭` }
+      job.status = 'closed'
+      deps.save()
+      deps.emit({ ts: deps.now(), event: 'follow-cancel', job: job.n, reason: 'by-model' })
+      return { ok: true, n: job.n, text: `跟进任务 #${job.n} 已关闭` }
+    },
+  })
+}

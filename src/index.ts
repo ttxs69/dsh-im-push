@@ -2,9 +2,11 @@ import { chmodSync, closeSync, mkdirSync, openSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { resolveConfig, type RawConfig } from './config.ts'
+import { registerFollowTools } from './follow.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
 import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
 import { inQuiet, nextLocalMidnight, parseQuietHours } from './quiet.ts'
+import { checksDirOf, ensureChecksDir, jobForSession, loadJobs, saveJobs, type Job, type JobsFile } from './jobs.ts'
 import { HELD_MAX, heldByOther, hostStartedAt, loadState, rollover, saveState } from './state.ts'
 import { TurnTracker } from './turn.ts'
 import type { EventRecord, PushState, TurnOutcome } from './types.ts'
@@ -18,6 +20,7 @@ export interface ContextLike {
     chat(key: string): unknown
   }
   get(name: string): any
+  tools?: { register(tool: unknown): unknown }
   on(event: string, handler: (...args: any[]) => void): () => void
   effect(body: () => () => void): unknown
   logger?: { error(...args: unknown[]): void }
@@ -33,6 +36,8 @@ export function dshHome(env: Record<string, string | undefined> = process.env): 
 
 export const logFile = (env?: Record<string, string | undefined>) => join(dshHome(env), 'logs', 'im-push.jsonl')
 export const stateFile = (env?: Record<string, string | undefined>) => join(dshHome(env), 'im-push', 'state.json')
+export const jobsFile = (env?: Record<string, string | undefined>) => join(dshHome(env), 'im-push', 'jobs.json')
+export const checksDir = (env?: Record<string, string | undefined>) => checksDirOf(dshHome(env))
 
 export type PauseReason = 'budget' | 'circuit'
 
@@ -132,9 +137,43 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
       emit({ ts: now(), event: 'error', reason: `save: ${redact(String((e as Error)?.message ?? e))}`, level: 'error' })
     }
   }
-  const tracker = new TurnTracker(config.preset)
+  const jobsPath = jobsFile()
+  let jobs: JobsFile
+  try {
+    jobs = loadJobs(jobsPath)
+  } catch (e) {
+    emit({ ts: now(), event: 'error', reason: redact(String((e as Error)?.message ?? e)).slice(0, 120), level: 'error' })
+    return
+  }
+  let checks = ''
+  try {
+    checks = ensureChecksDir(checksDir())
+  } catch (e) {
+    emit({ ts: now(), event: 'error', reason: `checks-dir: ${redact(String((e as Error)?.message ?? e)).slice(0, 120)}`, level: 'error' })
+  }
+  const saveJobsNow = (): void => {
+    if (disposed) return
+    try {
+      saveJobs(jobsPath, jobs)
+    } catch (e) {
+      emit({ ts: now(), event: 'error', reason: `jobs-save: ${redact(String((e as Error)?.message ?? e)).slice(0, 120)}`, level: 'error' })
+    }
+  }
+  const tracker = new TurnTracker(config.preset, (id) => jobForSession(jobs, id) !== undefined)
+  // The model's handle on follow jobs. Registered in the plugin's own scope.
+  if (ctx.tools?.register) {
+    registerFollowTools(ctx as any, {
+      jobs, preset: config.preset, checksDir: checks, now, schedule: ctx.get('schedule'),
+      origin: () => (state.boundTo === key && state.inbound ? { chat: key, messageKey: state.inbound.key, at: state.inbound.at, text: inboundText } : undefined),
+      save: saveJobsNow, emit,
+    })
+  } else {
+    emit({ ts: now(), event: 'error', reason: 'no-tools-service: follow_* tools not registered', level: 'error' })
+  }
   const quietRange = parseQuietHours(config.quietHours)
   const key = chatKey(config.bot, config.ownerOpenId)
+  /** Text of the owner's last message: the follow tools record it as a job's origin. */
+  let inboundText = ''
 
   /** Passive replies are allowed only inside the platform window after the owner's last message (QQ: 60 min, 4 replies). */
   const PASSIVE_WINDOW_MS = 55 * 60_000
@@ -370,6 +409,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): void {
         if (message?.chat?.key !== key || message?.sender?.self || message?.sender?.id !== config.ownerOpenId) return
         state.boundTo = key
         if (typeof message.key === 'string') state.inbound = { key: message.key, at: now() }
+        if (typeof message.text === 'string') inboundText = message.text.slice(0, 500)
         onRollover()
         if (state.circuitOpenAt === undefined) {
           save()

@@ -20,6 +20,9 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
   let missAll = false
   let editThrows = false
   const edits: any[] = []
+  const creates: any[] = []
+  const tools = new Map<string, any>()
+  let createFails = false
   let dispose: (() => void) | undefined
   let chatExists = true
   let sendStatus = 'confirmed'
@@ -33,8 +36,14 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
     },
     get: (n: string) => n === 'schedule' ? {
       list: async () => ({ items: tasks }),
+      create: async (r: any) => {
+        creates.push(r)
+        if (createFails) throw new Error('boom')
+        return { id: 'sched-' + creates.length, title: r.title, prompt: r.prompt, timing: r.timing, target: { kind: 'new_once', sessionId: 'session-' + creates.length, create: r.target.create }, status: 'active' }
+      },
       edit: async (r: any) => { edits.push(r); if (editThrows) throw new Error('target Session "x" does not exist'); if (missAll) return { id: r.id, code: 'schedule_not_found' }; const ok = tasks.some((x) => x.id === r.id && x.target.create?.agentPreset === 'p'); return ok ? { ...r, status: 'paused' } : { id: r.id, code: 'schedule_not_found' } },
     } : undefined,
+    tools: { register: (d: any) => { tools.set(d.name, d); return () => tools.delete(d.name) } },
     on: (e: string, h: (...a: any[]) => void) => { handlers.set(e, h); return () => handlers.delete(e) },
     effect: (body: () => () => void) => { dispose = body(); return dispose },
     config: { bot: 'stub:1', ownerOpenId: 'owner', preset: 'p', timeZone: 'UTC', ...config },
@@ -51,7 +60,7 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
     emit('session/event', s, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] }, usage: { inputTokens: 500 } } })
     emit('session/event', s, { type: 'turn/end', data: { turn: 1, reason: { kind } } })
   }
-  return { ctx, emit, sent, edits, log, state, turn, handlers, dispose: () => dispose?.(), noChat: () => (chatExists = false), sendFails: (s = 'failed') => (sendStatus = s), missEdits: () => (missAll = true), throwEdits: () => (editThrows = true) }
+  return { ctx, emit, sent, edits, creates, tools, log, state, turn, handlers, dispose: () => dispose?.(), noChat: () => (chatExists = false), sendFails: (s = 'failed') => (sendStatus = s), missEdits: () => (missAll = true), throwEdits: () => (editThrows = true), failCreate: () => (createFails = true) }
 }
 
 test('effect body takes no argument and returns a disposer; nothing sends before the owner is bound', (t) => {

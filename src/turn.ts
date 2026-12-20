@@ -51,14 +51,16 @@ function charge(t: TrackedTurn, step: number | undefined, usage: any): void {
 export class TurnTracker {
   private readonly turns = new Map<string, TrackedTurn>()
   private readonly preset: string
+  private readonly isFollow: (sessionId: string) => boolean
 
-  constructor(preset: string) {
+  constructor(preset: string, isFollow: (sessionId: string) => boolean = () => false) {
     this.preset = preset
+    this.isFollow = isFollow
   }
 
   manages(session: SessionLike | undefined): boolean {
     const h = session?.header
-    return !!h && h.agentPreset === this.preset && h.origin === undefined
+    return (!!h && h.agentPreset === this.preset && h.origin === undefined) || this.isFollow(session?.id ?? '')
   }
 
   isTracked(sessionId: string): boolean {

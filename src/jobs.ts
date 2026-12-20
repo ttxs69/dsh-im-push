@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import { saveState } from './state.ts'
 
 export type Check = { kind: 'script'; path: string; args?: string[] } | { kind: 'model'; question: string }
@@ -36,6 +36,15 @@ export interface JobsFile {
 export const CHECK_TIMEOUT_MS = 30_000
 export const CHECK_INTERVAL_MS = 60_000
 export const BASELINE_CHARS = 16
+
+/** The checks directory under a DSH_HOME. */
+export const checksDirOf = (home: string): string => join(home, 'im-push', 'checks')
+
+/** Create the checks dir (0700) when missing so the user sees where scripts go; returns its real path. */
+export function ensureChecksDir(dir: string): string {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  return realpathSync(dir)
+}
 
 const empty = (): JobsFile => ({ version: 1, nextN: 1, jobs: [] })
 

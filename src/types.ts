@@ -83,6 +83,8 @@ export interface EventRecord {
   ts: number
   event: string
   session?: string
+  /** Follow job number the event is about. */
+  job?: number
   turn?: number
   op?: string
   reason?: string
