@@ -1,7 +1,7 @@
 // follow_create / follow_list / follow_cancel: the model's handle on follow jobs.
 // Tool definitions are hand-built (name, description, raw JSON Schema, output, execute): this plugin has no runtime
 // dependency on @deepseek-ai/dsh-tools, which is not resolvable from a profile's node_modules.
-import { CHECK_INTERVAL_MS, allocateJob, assertInsideChecks, checkJob, describeJob, dueJobs, exhausted, nextCheckAt, holderPrompt, resolveCheckPath, wakePrompt, type Check, type Job, type JobEnd, type JobsFile } from './jobs.ts'
+import { CHECK_INTERVAL_MS, allocateJob, assertInsideChecks, backoffMs, checkJob, describeJob, dueJobs, exhausted, expired, holderPrompt, nextCheckAt, resolveCheckPath, wakePrompt, type Check, type Job, type JobEnd, type JobsFile } from './jobs.ts'
 import type { EventRecord } from './types.ts'
 
 export interface ScheduleLike {
@@ -243,6 +243,28 @@ export interface TimerDeps {
   emit(rec: EventRecord): void
   /** Tells the owner that a job ended by itself (count used up or until passed); the job is already closed. */
   notify?(job: Job, reason: string): void
+  /** Why checks must not run now (budget spent, circuit open), or undefined to run them. */
+  blocked?(): 'budget' | 'circuit' | undefined
+  /** True once the plugin was disposed: nothing may be scheduled any more. */
+  disposed?(): boolean
+}
+
+/** Close a job that ended by itself and tell the owner. */
+const closeEnded = (deps: TimerDeps, job: Job, reason: string): void => {
+  job.status = 'closed'
+  job.nextCheckAt = undefined
+  deps.save()
+  deps.emit({ ts: deps.now(), event: 'follow-close', job: job.n, reason })
+  deps.notify?.(job, reason)
+}
+
+/** A wake-up could not be scheduled: keep the old baseline so the change is seen again, and back off. */
+const wakeFailed = (deps: TimerDeps, job: Job, at: number, prevBaseline: string | undefined, detail: string): void => {
+  job.failures = (job.failures ?? 0) + 1
+  job.nextCheckAt = at + backoffMs(job)
+  job.baseline = prevBaseline
+  deps.save()
+  deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, outcome: 'failed', reason: redactShort(detail), failures: job.failures, next: job.nextCheckAt, level: 'error' })
 }
 
 /**
@@ -251,6 +273,8 @@ export interface TimerDeps {
  * @returns How many jobs were checked.
  */
 export async function runDueChecks(deps: TimerDeps): Promise<number> {
+  // A reported job still ends when its until passes, even with nothing new to look at.
+  for (const job of expired(deps.jobs, deps.now())) closeEnded(deps, job, 'until')
   const due = dueJobs(deps.jobs, deps.now())
   for (const job of due) {
     const at = deps.now()
@@ -261,9 +285,14 @@ export async function runDueChecks(deps: TimerDeps): Promise<number> {
     } catch (e) {
       outcome = { changed: true, reason: 'script-failed' as const, error: String((e as Error)?.message ?? e).slice(0, 200) }
     }
+    if (outcome.reason !== 'script-failed') job.failures = 0
     // The first run only records the baseline: there is nothing earlier to compare, so nobody is told.
     if (!outcome.changed || outcome.reason === 'baseline') {
       if (outcome.digest !== undefined) job.baseline = outcome.digest
+      if (exhausted(job, at)) {
+        closeEnded(deps, job, `exhausted:${outcome.reason}`)
+        continue
+      }
       job.nextCheckAt = at + interval
       deps.save()
       continue
@@ -272,17 +301,31 @@ export async function runDueChecks(deps: TimerDeps): Promise<number> {
     if (outcome.digest !== undefined) job.baseline = outcome.digest
     // Spent (max reports reached, or past until): close it without paying for a model turn.
     if (exhausted(job, at)) {
-      job.status = 'closed'
-      job.nextCheckAt = undefined
+      closeEnded(deps, job, `exhausted:${outcome.reason}`)
+      continue
+    }
+    // A run of script failures wakes the model once; every further failure only doubles the wait.
+    if (outcome.reason === 'script-failed' && (job.failures ?? 0) >= 1) {
+      job.failures = (job.failures ?? 0) + 1
+      job.nextCheckAt = at + backoffMs(job)
       deps.save()
-      deps.emit({ ts: deps.now(), event: 'follow-close', job: job.n, reason: `exhausted:${outcome.reason}` })
-      deps.notify?.(job, `exhausted:${outcome.reason}`)
+      deps.emit({ ts: deps.now(), event: 'follow-check', job: job.n, outcome: 'failed', reason: redactShort(outcome.error ?? 'script failed'), failures: job.failures, next: job.nextCheckAt, level: 'warn' })
       continue
     }
     const sessionId = job.sessionId
     if (!deps.schedule || sessionId === undefined) {
-      deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, outcome: 'failed', reason: 'no-session-or-schedule', level: 'error' })
-      job.baseline = prevBaseline
+      wakeFailed(deps, job, at, prevBaseline, 'no-session-or-schedule')
+      continue
+    }
+    if (deps.wakePending.has(job.n)) {
+      // The previous wake-up has not run yet: a second one would stack turns on the same session.
+      job.nextCheckAt = at + interval
+      deps.save()
+      deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: sessionId, outcome: 'held', reason: 'wake-pending' })
+      continue
+    }
+    if (deps.disposed?.()) {
+      wakeFailed(deps, job, at, prevBaseline, 'disposed')
       continue
     }
     let entry: any
@@ -299,10 +342,10 @@ export async function runDueChecks(deps: TimerDeps): Promise<number> {
     }
     if (thrown !== undefined || !entry || entry.code !== undefined || typeof entry.id !== 'string') {
       const detail = thrown !== undefined ? String((thrown as Error)?.message ?? thrown) : `${entry?.code ?? 'no id'}`
-      deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, outcome: 'failed', reason: redactShort(detail), level: 'error' })
-      job.baseline = prevBaseline
+      wakeFailed(deps, job, at, prevBaseline, detail)
       continue
     }
+    if (outcome.reason === 'script-failed') job.failures = 1
     if (job.end.kind === 'count') job.end.done += 1
     job.nextCheckAt = at + interval
     deps.wakePending.add(job.n)
@@ -320,8 +363,17 @@ export type CheckTimer = (() => void) & { poke(): void }
 export function startCheckTimer(deps: TimerDeps): CheckTimer {
   let running = false
   let stopped = false
+  let lastBlocked: string | undefined
   const tick = async (): Promise<void> => {
     if (running) return
+    const why = deps.blocked?.()
+    if (why) {
+      // No check runs while the budget is spent or the circuit is open; one line per change of state.
+      if (why !== lastBlocked) deps.emit({ ts: deps.now(), event: 'follow-check', reason: `skipped:${why}`, level: 'warn' })
+      lastBlocked = why
+      return
+    }
+    lastBlocked = undefined
     running = true
     try {
       await runDueChecks(deps)

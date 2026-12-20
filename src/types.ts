@@ -95,5 +95,9 @@ export interface EventRecord {
   ts_of?: number
   /** Characters cut from a pushed text. */
   truncated?: number
+  /** Consecutive failed checks or wake-ups of a follow job. */
+  failures?: number
+  /** When the next check of a follow job is due (after a backoff). */
+  next?: number
   level?: 'info' | 'warn' | 'error'
 }

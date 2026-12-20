@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { runDueChecks, startCheckTimer } from '../src/follow.ts'
+import { runDueChecks, startCheckTimer, type TimerDeps } from '../src/follow.ts'
 import { apply, jobsFile } from '../src/index.ts'
 import type { Job, JobsFile } from '../src/jobs.ts'
 
@@ -145,7 +145,7 @@ function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1
   const creates: any[] = []
   let failCreate = false
   const notified: [number, string][] = []
-  const deps = {
+  const deps: TimerDeps = {
     jobs: { version: 1, nextN: 2, jobs: [] as Job[] } as JobsFile,
     checksDir: checks,
     now: () => clock,
@@ -213,6 +213,112 @@ test('a failed wake keeps the old baseline and counters so the next check tries 
   assert.equal(h.deps.wakePending.size, 0)
   assert.equal(h.events.at(-1).outcome, 'failed')
   assert.equal(h.events.at(-1).level, 'error')
+  assert.equal(h.deps.jobs.jobs[0].failures, 1)
+  assert.equal(h.deps.jobs.jobs[0].nextCheckAt, h.deps.now() + 5 * 60_000, 'next check one interval later')
+})
+
+test('consecutive script failures wake the model once, then back off without waking until a check succeeds', async (t) => {
+  const h = timerHost(t)
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
+  h.deps.jobs.jobs.push(j)
+  writeFileSync(h.script, '#!/bin/sh\nexit 3\n', { mode: 0o700 })
+  const wakes = () => h.creates.length
+  const check = async (expectedFailures: number, expectedWaitMs: number, label: string) => {
+    j.nextCheckAt = h.deps.now()
+    const before = h.events.length
+    await runDueChecks(h.deps)
+    assert.equal(j.failures, expectedFailures, label)
+    assert.equal(j.nextCheckAt, h.deps.now() + expectedWaitMs, label + ': wait')
+    assert.equal(h.events.slice(before).filter((e) => e.event === 'follow-check').length, label === 'first failure' ? 0 : 1, label + ': one check event')
+  }
+  await check(1, 5 * 60_000, 'first failure')
+  assert.equal(wakes(), 1, 'the first failure wakes the model once')
+  h.deps.wakePending.clear()
+  await check(2, 10 * 60_000, 'second failure: interval × 2')
+  await check(3, 20 * 60_000, 'third failure: interval × 4')
+  h.advance(5 * 3_600_000)
+  for (const f of [4, 5, 6, 7]) await check(f, 5 * 60_000 * 2 ** (f - 1), `failure ${f}`)
+  await check(8, 6 * 3_600_000, 'capped at six hours')
+  assert.equal(wakes(), 1, 'no further wake while the script keeps failing')
+  h.write()
+  j.nextCheckAt = h.deps.now()
+  await runDueChecks(h.deps)
+  assert.equal(j.failures, 0, 'a successful check clears the run')
+  assert.equal(wakes(), 2, 'and a change after success wakes again')
+})
+
+test('a job whose until passes while nothing changed closes without a wake; a reported job closes the same way', async (t) => {
+  const h = timerHost(t)
+  const j = h.job({ end: { kind: 'until', at: h.deps.now() + 1_000 } })
+  h.deps.jobs.jobs.push(j)
+  await runDueChecks(h.deps)
+  assert.equal(j.status, 'active', 'not yet past until')
+  h.advance(2_000)
+  j.nextCheckAt = h.deps.now()
+  await runDueChecks(h.deps)
+  assert.deepEqual([j.status, j.nextCheckAt, h.creates.length], ['closed', undefined, 0])
+  assert.deepEqual(h.notified, [[1, 'until']])
+  const r = h.job({ n: 2, status: 'reported', sessionId: 'session-2', end: { kind: 'until', at: h.deps.now() + 60_000 }, nextCheckAt: undefined })
+  h.deps.jobs.jobs.push(r)
+  await runDueChecks(h.deps)
+  assert.equal(r.status, 'reported', 'until not passed: stays reported')
+  h.advance(120_000)
+  await runDueChecks(h.deps)
+  assert.equal(r.status, 'closed', 'reported job closed once until passed, with no check of its own')
+  assert.equal(h.notified.at(-1)?.[0], 2)
+})
+
+test('a wake that is still pending is not stacked; a disposed plugin schedules nothing', async (t) => {
+  const h = timerHost(t, ['a', 'b', 'c', 'd'])
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
+  h.deps.jobs.jobs.push(j)
+  h.write()
+  await runDueChecks(h.deps)
+  assert.equal(h.creates.length, 1)
+  h.write()
+  j.nextCheckAt = h.deps.now()
+  await runDueChecks(h.deps)
+  assert.equal(h.creates.length, 1, 'no second wake while the first has not run')
+  assert.equal(h.events.at(-1).outcome, 'held')
+  assert.equal(j.end.kind === 'count' && j.end.done, 1)
+  h.deps.wakePending.clear()
+  let disposed = true
+  h.deps.disposed = () => disposed
+  h.write()
+  j.nextCheckAt = h.deps.now()
+  await runDueChecks(h.deps)
+  assert.equal(h.creates.length, 1, 'disposed: schedule.create is not called')
+  assert.equal(h.events.at(-1).reason, 'disposed', JSON.stringify(h.events.slice(-2)))
+  assert.equal(j.failures, 1)
+  disposed = false
+})
+
+test('the tick skips checks while blocked and logs one line per change of state', async (t) => {
+  const h = timerHost(t)
+  let blocked: 'budget' | 'circuit' | undefined = 'budget'
+  h.deps.blocked = () => blocked
+  h.deps.schedule = undefined
+  const j = h.job({ end: { kind: 'result' } })
+  h.deps.jobs.jobs.push(j)
+  const stop = startCheckTimer(h.deps)
+  t.after(stop)
+  await new Promise((r) => setTimeout(r, 30))
+  j.nextCheckAt = h.deps.now()
+  stop.poke()
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(j.baseline, undefined, 'no script ran while blocked')
+  assert.deepEqual(h.events.filter((e) => e.event === 'follow-check').map((e) => e.reason), ['skipped:budget'])
+  blocked = 'circuit'
+  j.nextCheckAt = h.deps.now()
+  stop.poke()
+  await new Promise((r) => setTimeout(r, 350))
+  assert.deepEqual(h.events.filter((e) => e.event === 'follow-check').map((e) => e.reason), ['skipped:budget', 'skipped:circuit'])
+  blocked = undefined
+  j.nextCheckAt = h.deps.now()
+  stop.poke()
+  const deadline = Date.now() + 3_000
+  while (j.baseline === undefined && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+  assert.notEqual(j.baseline, undefined, 'unblocked: the check runs')
 })
 
 test('a spent job closes on its next change without a model turn', async (t) => {

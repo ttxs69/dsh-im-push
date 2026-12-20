@@ -20,7 +20,8 @@
 | 建任务校验：脚本必须已存在于 checks/ 内、everyMinutes 1–1440、until 必须在未来、owner 没发过消息不能建；schedule.create 失败则整行回滚 | 可用 | src/follow.ts parseCheck/parseEnd | test/follow.test.ts |
 | 跟踪条件：预设匹配，或 sessionId 属于 Job 表 | 可用 | src/turn.ts manages | test/turn.test.ts、test/follow.test.ts |
 | 到点检查：script 型先跑脚本比摘要，相同只推进 nextCheckAt；有变化建一条 at 当下 的调度唤醒 Job 会话（prompt 带「这是跟进任务 #n」），count.done 加一；已耗尽的 Job 直接关闭不叫模型 | 可用 | src/follow.ts runDueChecks / startCheckTimer，src/index.ts 接入 | test/follow.test.ts |
-| 计时器：每分钟 tick，加载时按最早 nextCheckAt 恢复；唤醒失败保留旧基线和计数，下次重试 | 可用 | src/follow.ts startCheckTimer | test/follow.test.ts |
+| 计时器：每分钟 tick，加载时按最早 nextCheckAt 恢复；tick 开头 overBudget 或熔断开着时跳过检查，状态变化时记一条 follow-check skipped。脚本连续失败：第一次唤醒一次模型，之后指数退避（间隔 ×2^k，上限 6 小时）不唤醒，成功一次清零；唤醒失败（抛错、缺字段、disposed）同样退避并保留旧基线；上一次唤醒未跑完不叠加；until 到期在无变化分支和 reported 状态下也关闭 | 可用 | src/follow.ts runDueChecks / startCheckTimer，src/jobs.ts backoffMs / expired，src/index.ts blocked | test/follow.test.ts |
+| 预算暂停每次超预算轮都重新扫描 schedule（同一时刻每种原因只扫一次，id 去重），不再每天一次 | 可用 | src/index.ts pauseAll | test/index.test.ts |
 | Job 会话的轮次结束：只有 wakePending 里有编号的 active Job 轮次才算唤醒轮；非句号的回复前加「#n 」过 gate，send 或 hold 才改 reported 并存 result，skip 保持 active 下次再查；句号不推；已耗尽则关闭。非唤醒轮（holder 轮、关闭后的迟到轮）丢弃并记 skip:follow-not-wake / follow-closed | 可用 | src/index.ts handle / dispatch | test/follow.test.ts |
 | 任务结束（count 用满或 until 到期，含无变化分支）推一条「#n 已停止盯：<watch>」，走 deliver（gate、operationId、事件） | 可用 | src/index.ts closeNotify，src/follow.ts notify | test/follow.test.ts |
 | 反馈：owner 回「做了 n」/「没用 n」匹配 reported 的 Job，写 feedback 改 closed，quote 原消息回一句确认；无 key 或无匹配不发 | 可用 | src/index.ts im/stored | test/follow.test.ts |

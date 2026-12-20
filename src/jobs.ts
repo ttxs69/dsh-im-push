@@ -25,6 +25,8 @@ export interface Job {
   sessionId?: string
   /** Id of the schedule that created the session. */
   scheduleId?: string
+  /** Consecutive failed checks or failed wake-ups; each one doubles the wait before the next check, up to MAX_BACKOFF_MS. */
+  failures?: number
   result?: { at: number; text: string; pushKey?: string }
   feedback?: { kind: 'done' | 'useless'; at: number; messageKey: string }
 }
@@ -37,6 +39,8 @@ export interface JobsFile {
 
 export const CHECK_TIMEOUT_MS = 30_000
 export const CHECK_INTERVAL_MS = 60_000
+/** Longest wait a run of failures can impose before the next check. */
+export const MAX_BACKOFF_MS = 6 * 60 * 60_000
 export const BASELINE_CHARS = 16
 
 /** The checks directory under a DSH_HOME. */
@@ -151,6 +155,15 @@ export function exhausted(job: Job, now: number): boolean {
   if (e.kind === 'until') return e.at <= now
   return false
 }
+
+/** Wait before the next check after the job's current run of failures: interval × 2^(failures − 1), capped at MAX_BACKOFF_MS. */
+export function backoffMs(job: Job): number {
+  return Math.min(job.everyMinutes * 60_000 * 2 ** Math.max(0, Math.min((job.failures ?? 1) - 1, 30)), MAX_BACKOFF_MS)
+}
+
+/** Reported jobs whose until has passed: they close without another check. */
+export const expired = (jobs: JobsFile, now: number): Job[] =>
+  jobs.jobs.filter((j) => j.status !== 'closed' && j.end.kind === 'until' && j.end.at <= now)
 
 /** Prompt of the session that receives a wake-up: says which job, what to look at, and how to stay quiet. */
 export function wakePrompt(job: Job, outcome: CheckOutcome): string {

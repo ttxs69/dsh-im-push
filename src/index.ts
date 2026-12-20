@@ -294,17 +294,21 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
 
   let warnedNoSchedule = false
 
-  /** Pause every active schedule that feeds this preset, once per reason per day. Ids are kept so resume can undo exactly these. */
+  const scanning = new Set<PauseReason>()
+  /** Pause every active schedule that feeds this preset. Ids are kept so resume can undo exactly these. */
   const pauseAll = (why: PauseReason): void => {
-    // One scan per reason per day: an over-budget turn still arrives every time the schedule fires.
-    if (state.paused[why].length > 0 || state.scanned[why] === state.day.date) return
+    // Scanned again on every call: schedules created while paused must be caught too, and the budget may be spent
+    // again after a rollover. One scan at a time per reason.
+    if (scanning.has(why)) return
     const schedule = ctx.get('schedule')
     if (!schedule?.edit || !schedule?.list) {
       emit({ ts: now(), event: 'pause', reason: 'no-schedule-service', level: 'error' })
       return
     }
+    scanning.add(why)
     void listAll(schedule)
       .then(async (tasks: any[]) => {
+        scanning.delete(why)
         if (disposed) {
           emit({ ts: now(), event: 'pause', reason: 'aborted:disposed', level: 'warn' })
           return
@@ -314,12 +318,14 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         const ids = tasks.filter((task: any) => targetsPreset(task, config.preset, [...state.sessions, ...jobSessions])).map((task: any) => String(task.id))
         const missed = await editTasks(ids, { active: false }, `paused:${why}`)
         // Only tasks the host really paused are ours to resume; the misses are reported and left alone.
-        state.paused[why] = ids.filter((id) => !missed.includes(id))
-        state.scanned[why] = state.day.date
+        state.paused[why] = [...new Set([...state.paused[why], ...ids.filter((id) => !missed.includes(id))])]
         if (ids.length === 0) emit({ ts: now(), event: 'pause', reason: 'no-schedule-matches-preset' })
         save()
       })
-      .catch((e: any) => emit({ ts: now(), event: 'pause', reason: `edit-failed:${redact(String(e?.message ?? e))}`, level: 'error' }))
+      .catch((e: any) => {
+        scanning.delete(why)
+        emit({ ts: now(), event: 'pause', reason: `edit-failed:${redact(String(e?.message ?? e))}`, level: 'error' })
+      })
   }
 
   const resumeAll = (why: PauseReason): void => {
@@ -518,7 +524,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     scheduleMidnight()
     // Checks run on the plugin's own clock: every minute, and once at the earliest nextCheckAt.
     if (checks) {
-      const stopTimer = startCheckTimer({ jobs, checksDir: checks, now, schedule: ctx.get('schedule'), wakePending, save: saveJobsNow, emit, notify: closeNotify })
+      const stopTimer = startCheckTimer({
+        jobs, checksDir: checks, now, schedule: ctx.get('schedule'), wakePending, save: saveJobsNow, emit, notify: closeNotify,
+        blocked: () => (state.circuitOpenAt !== undefined ? 'circuit' : overBudget(state, config) ? 'budget' : undefined),
+        disposed: () => disposed,
+      })
       pokeTimer = stopTimer.poke
       cleanup.push(stopTimer)
     } else {
