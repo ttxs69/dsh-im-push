@@ -257,8 +257,23 @@ test('「做了 n」 settles in the im/message waterfall; other messages fall th
   assert.equal(next, 0)
   assert.deepEqual(await waterfall({ message: owner('m-other', '帮我看下这个') }, through), { kind: 'ignored' }, 'everything else reaches the dispatch session')
   assert.equal(next, 1)
-  assert.deepEqual(await waterfall({ message: owner('m-fb', '做了 7') }, through), { kind: 'ignored' }, 'a key is consumed once')
+  assert.deepEqual(await waterfall({ message: owner('m-fb', '做了 7') }, through), { kind: 'ignored' }, 'an unknown number is not intercepted twice')
   assert.equal(next, 2)
+  // No receipt (the gate held or refused it): the message goes on to the session.
+  h.sendFails('failed')
+  h.emit('im/stored', owner('m-fb3', '做了 7'))
+  assert.deepEqual(await waterfall({ message: owner('m-fb3', '做了 7') }, through), { kind: 'ignored' }, 'nothing was answered, so the session answers')
+  assert.equal(next, 3)
+})
+
+test('a feedback message pumped again after a reload is recognised by the job it closed', async (t) => {
+  const h = host(t, {}, [], (home) => { mkdirSync(join(home, 'im-push'), { recursive: true }); writeFileSync(join(home, 'im-push', 'jobs.json'), JSON.stringify({ version: 1, nextN: 2, jobs: [{ n: 1, status: 'closed', origin: { chat: 'stub:1|user:owner', messageKey: 'm-0', text: 'w', at: 1 }, watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 30, end: { kind: 'result' }, createdAt: 1, feedback: { kind: 'done', at: 2, messageKey: 'm-red' } }] })) })
+  const waterfall = h.handlers.get('im/message')!
+  let next = 0
+  const through = () => { next++; return Promise.resolve({ kind: 'ignored' }) }
+  assert.deepEqual(await waterfall({ message: { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-red', text: '做了 1' } }, through), { kind: 'handled', by: 'im-push' })
+  assert.deepEqual(await waterfall({ message: { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-other', text: '做了 1' } }, through), { kind: 'ignored' }, 'a new message with the same words is not the closed one')
+  assert.equal(next, 1)
 })
 
 test('when held is full the oldest item is dropped and the newest kept', (t) => {

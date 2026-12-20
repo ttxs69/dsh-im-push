@@ -209,7 +209,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   const key = chatKey(config.bot, config.ownerOpenId)
   /** Text of the owner's last message: the follow tools record it as a job's origin. */
   let inboundText = ''
-    let handledFeedbackKey: string | undefined
+    let feedbackAck: { key: string; ack: Promise<boolean> } | undefined
   let timerRunning = (): boolean => false
 
   /** Passive replies are allowed only inside the platform window after the owner's last message (QQ: 60 min, 4 replies). */
@@ -495,14 +495,22 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       }
     })
     const offDisposed = ctx.on('session/disposed', (session: any) => tracker.forget(session?.id))
-    // 「做了 n」 is answered above; the dispatch session must not also spend a turn on it.
-    const offMessage = ctx.on('im/message', (event: any, next: () => Promise<unknown>) => {
+    // 「做了 n」 is answered by the im/stored receipt; the dispatch session spends no turn on it when that receipt went out.
+    const offMessage = ctx.on('im/message', async (event: any, next: () => Promise<unknown>) => {
       const message = event?.message
-      if (message?.key && message.key === handledFeedbackKey && message?.chat?.key === key && message?.sender?.id === config.ownerOpenId) {
-        handledFeedbackKey = undefined
+      const pending = feedbackAck
+      feedbackAck = undefined
+      const own = message?.chat?.key === key && message?.sender?.id === config.ownerOpenId && !message?.sender?.self
+      // A pump after a reload or a failed first dispatch does not emit im/stored again: recognise the message by the job it closed.
+      if (own && !pending && jobs.jobs.some((j: any) => j.feedback?.messageKey === message.key)) {
         emit({ ts: now(), event: 'follow-feedback', outcome: 'intercepted' })
-        return Promise.resolve({ kind: 'handled', by: 'im-push' })
+        return { kind: 'handled', by: 'im-push' }
       }
+      if (own && pending && message.key === pending.key && (await pending.ack)) {
+        emit({ ts: now(), event: 'follow-feedback', outcome: 'intercepted' })
+        return { kind: 'handled', by: 'im-push' }
+      }
+      // No receipt (gate, refusal, failure): the message goes on, so the owner still gets an answer from the session.
       return next()
     }, { prepend: true })
     const offStored = ctx.on('im/stored', (message: any) => {
@@ -513,16 +521,17 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         if (typeof message.text === 'string') inboundText = message.text.slice(0, 500)
         // "做了 n" / "没用 n": close an active or reported job and confirm through the gate; unknown or closed numbers get a quoted reply too.
         const feedback = typeof message.text === 'string' ? parseFeedback(message.text) : undefined
-        // im/stored fires before the im/message waterfall; remember the key so the waterfall can settle it without a model turn.
-        if (feedback && typeof message.key === 'string') handledFeedbackKey = message.key
+        // im/stored fires before the im/message waterfall; the waterfall waits for the receipt and settles the message only if it went out.
         const job = feedback && jobs.jobs.find((j) => j.n === feedback.n && j.status !== 'closed')
         const closed = feedback && jobs.jobs.find((j) => j.n === feedback.n && j.status === 'closed')
         const quote = typeof message.key === 'string' && message.key !== '' ? message.key : undefined
         if (feedback && quote) {
-          const op = `feedback:${feedback.n}`
+          if (feedbackAck) void feedbackAck.ack
+          // The operation id carries the time: a second feedback on the same job must not replay or conflict with the first receipt.
+          const op = `feedback:${feedback.n}:${now()}`
           if (!job) {
             emit({ ts: now(), event: 'follow-feedback', job: feedback.n, outcome: closed ? 'closed' : 'unknown', level: 'warn' })
-            void send(op, closed ? `#${feedback.n} 已经关闭了` : `没有 #${feedback.n}`, undefined, undefined, quote, feedback.n)
+            feedbackAck = { key: message.key, ack: send(op, closed ? `#${feedback.n} 已经关闭了` : `没有 #${feedback.n}`, undefined, undefined, quote, feedback.n) }
           } else {
           job.feedback = { kind: feedback.kind, at: now(), messageKey: message.key }
           job.status = 'closed'
@@ -530,7 +539,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
           wakePending.delete(job.n)
           saveJobsNow()
           emit({ ts: now(), event: 'follow-feedback', job: job.n, outcome: feedback.kind })
-            void send(op, feedback.kind === 'done' ? `已记下：跟进任务 #${job.n} 做完了` : `已记下：跟进任务 #${job.n} 的结果没用`, undefined, undefined, quote, job.n).then((ok) =>
+            feedbackAck = { key: message.key, ack: send(op, feedback.kind === 'done' ? `已记下：跟进任务 #${job.n} 做完了` : `已记下：跟进任务 #${job.n} 的结果没用`, undefined, undefined, quote, job.n) }
+            feedbackAck.ack.then((ok) =>
               emit({ ts: now(), event: 'follow-feedback-ack', job: job.n, outcome: ok ? 'confirmed' : 'failed', level: ok ? 'info' : 'error' }),
             )
           }

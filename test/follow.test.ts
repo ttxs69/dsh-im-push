@@ -538,7 +538,7 @@ test('"做了 1" closes the reported job, records the feedback and confirms thro
   const ack = h.sent.at(-1)!
   assert.equal(ack.quote, 'fb-1')
   assert.equal(ack.text, '已记下：跟进任务 #1 做完了')
-  assert.equal(ack.op, 'feedback:1')
+  assert.match(ack.op!, /^feedback:1:\d+$/, 'one operation id per receipt')
   assert.equal(h.log().filter((e) => e.event === 'follow-feedback-ack').at(-1)!.outcome, 'confirmed')
   const [job] = h.jobs().jobs
   assert.deepEqual([job.status, job.feedback?.kind, job.feedback?.messageKey], ['closed', 'done', 'fb-1'])
