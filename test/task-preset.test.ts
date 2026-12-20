@@ -40,13 +40,14 @@ function prompt(root: Section[], contexts: string[]) {
       sections: [...new Map(layers.flat().map(s => [s.name, s])).values()].filter(s => s.text !== '').sort((a, b) => a.order - b.order).map(s => s.text),
       contexts: suppressed > 0 ? [] : contexts,
     }),
-    /** A host like dsh-cua / dsh-file-reference-local: on agent/created it registers its section on the agent's own scope. */
+    /** A host like dsh-cua / dsh-file-reference-local: on agent/created it registers its section on the agent's own
+     * scope. The host loads before this preset, so its registration comes first and the preset's must win. */
     createAgent(hostSections: readonly string[], presetScope = true) {
       const own: Section[] = []
       const agent: Agent = { ctx: { inject: (_deps, body) => body({ systemPrompt: { ...systemPrompt, section: (s: Section) => { own.push(s); return () => { own.splice(own.indexOf(s), 1) } } } }) } }
       if (presetScope) layers.push(own)
-      for (const l of listeners.get('agent/created') ?? []) l({ agent })
       for (const name of hostSections) agent.ctx.inject(['systemPrompt'], (scope) => scope.systemPrompt.section({ name, order: 1000, text: `BODY OF ${name}` }))
+      for (const l of listeners.get('agent/created') ?? []) l({ agent })
       return { agent, own, dispose: () => { for (const l of listeners.get('agent/disposed') ?? []) l({ agent }) } }
     },
   }
@@ -58,8 +59,6 @@ const root = (names: readonly string[]): Section[] => [
   { name: 'deployment:persona-prefix', order: 0, text: 'You are a coding agent.' },
   ...names.map(name => ({ name, order: 1000, text: body(name) })),
 ]
-const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
-
 test('withdraws every listed section and keeps the identity sentence', () => {
   const names = WITHDRAWN_SECTIONS.map(s => s.name)
   const p = prompt(root(names), ['Current working directory: /x.'])
@@ -83,29 +82,23 @@ test('each override is released with the preset scope', () => {
   assert.deepEqual(contexts, ['ctx'])
 })
 
-test('a section a host plugin registers on the agent\'s own scope is withdrawn there too, after the host\'s registration', async () => {
+test('a section a host plugin registers on the agent\'s own scope is withdrawn there too, before the first prompt is assembled', () => {
   const p = prompt(root(WITHDRAWN_SECTIONS.map(s => s.name)), [])
   apply(p.ctx)
   const a = p.createAgent(AGENT_SCOPE_SECTIONS)
-  // The host's agent-scope registration shadows the preset-scope empty text: this is what v3-e2e saw.
-  assert.deepEqual(p.assemble().sections.filter(s => s.startsWith('BODY OF ')).sort(), AGENT_SCOPE_SECTIONS.map(body).sort())
-  await tick()
-  assert.deepEqual(p.assemble().sections.filter(s => s.startsWith('BODY OF ')), [], 'withdrawn on the agent scope as well')
+  // No tick: the first prompt is assembled right after agent/created (v3-e2e measured 16,679 CUA characters
+  // reaching step 1 when this registration was deferred).
+  assert.deepEqual(p.assemble().sections.filter(s => s.startsWith('BODY OF ')), [], 'withdrawn on the agent scope at once')
   assert.equal(a.own.filter(s => s.text === '' && AGENT_SCOPE_SECTIONS.includes(s.name)).length, AGENT_SCOPE_SECTIONS.length, 'registered through agent.ctx')
   assert.deepEqual(AGENT_SCOPE_SECTIONS.map(body), ['BODY OF context:file-reference', 'BODY OF computer-use:dsh-cua'])
 })
 
-test('no registration after the agent is disposed first; without an agent lifecycle only the preset layer withdraws', async () => {
+test('without an agent lifecycle only the preset layer withdraws', () => {
   const p = prompt(root(AGENT_SCOPE_SECTIONS), [])
   apply(p.ctx)
-  const a = p.createAgent([])
-  a.dispose()
-  await tick()
-  assert.equal(a.own.length, 0)
   const bare = prompt(root(AGENT_SCOPE_SECTIONS), [])
   const { on: _on, ...ctx } = bare.ctx
   apply(ctx as unknown as typeof bare.ctx)
   bare.createAgent(AGENT_SCOPE_SECTIONS)
-  await tick()
   assert.deepEqual(bare.assemble().sections.filter(s => s.startsWith('BODY OF ')).sort(), AGENT_SCOPE_SECTIONS.map(body).sort(), 'the host\'s agent-scope registration still wins there: the preset layer alone is not enough')
 })
