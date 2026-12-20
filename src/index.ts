@@ -24,7 +24,8 @@ export interface ContextLike {
   }
   get(name: string): any
   tools?: { register(tool: unknown): unknown }
-  on(event: string, handler: (...args: any[]) => void): () => void
+  /** `options.prepend` puts the listener at the head of a waterfall (cordis order). */
+  on(event: string, handler: (...args: any[]) => any, options?: { prepend?: boolean }): () => void
   effect(body: () => () => void): unknown
   logger?: { error(...args: unknown[]): void }
   config: RawConfig
@@ -208,6 +209,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   const key = chatKey(config.bot, config.ownerOpenId)
   /** Text of the owner's last message: the follow tools record it as a job's origin. */
   let inboundText = ''
+    let handledFeedbackKey: string | undefined
   let timerRunning = (): boolean => false
 
   /** Passive replies are allowed only inside the platform window after the owner's last message (QQ: 60 min, 4 replies). */
@@ -493,6 +495,16 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       }
     })
     const offDisposed = ctx.on('session/disposed', (session: any) => tracker.forget(session?.id))
+    // 「做了 n」 is answered above; the dispatch session must not also spend a turn on it.
+    const offMessage = ctx.on('im/message', (event: any, next: () => Promise<unknown>) => {
+      const message = event?.message
+      if (message?.key && message.key === handledFeedbackKey && message?.chat?.key === key && message?.sender?.id === config.ownerOpenId) {
+        handledFeedbackKey = undefined
+        emit({ ts: now(), event: 'follow-feedback', outcome: 'intercepted' })
+        return Promise.resolve({ kind: 'handled', by: 'im-push' })
+      }
+      return next()
+    }, { prepend: true })
     const offStored = ctx.on('im/stored', (message: any) => {
       try {
         if (message?.chat?.key !== key || message?.sender?.self || message?.sender?.id !== config.ownerOpenId) return
@@ -501,6 +513,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         if (typeof message.text === 'string') inboundText = message.text.slice(0, 500)
         // "做了 n" / "没用 n": close an active or reported job and confirm through the gate; unknown or closed numbers get a quoted reply too.
         const feedback = typeof message.text === 'string' ? parseFeedback(message.text) : undefined
+        // im/stored fires before the im/message waterfall; remember the key so the waterfall can settle it without a model turn.
+        if (feedback && typeof message.key === 'string') handledFeedbackKey = message.key
         const job = feedback && jobs.jobs.find((j) => j.n === feedback.n && j.status !== 'closed')
         const closed = feedback && jobs.jobs.find((j) => j.n === feedback.n && j.status === 'closed')
         const quote = typeof message.key === 'string' && message.key !== '' ? message.key : undefined
@@ -579,7 +593,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         inFlight = undefined
       }
       offEvent()
-      offStored()
+      offMessage()
+    offStored()
       offDisposed()
       for (const wake of sleepers) wake()
       for (const t of timers) clearTimeout(t)

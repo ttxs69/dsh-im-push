@@ -246,6 +246,21 @@ test('held content survives a failed digest; an owner message releases it as a p
   assert.equal(h.state().held.length, 1, 'uncertain is not retried either')
 })
 
+test('「做了 n」 settles in the im/message waterfall; other messages fall through to the dispatcher', async (t) => {
+  const h = host(t, {})
+  const owner = (key: string, text: string) => ({ chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key, text })
+  h.emit('im/stored', owner('m-fb', '做了 7'))
+  const waterfall = h.handlers.get('im/message')!
+  let next = 0
+  const through = () => { next++; return Promise.resolve({ kind: 'ignored' }) }
+  assert.deepEqual(await waterfall({ message: owner('m-fb', '做了 7') }, through), { kind: 'handled', by: 'im-push' }, 'the feedback message is answered once, by im/stored')
+  assert.equal(next, 0)
+  assert.deepEqual(await waterfall({ message: owner('m-other', '帮我看下这个') }, through), { kind: 'ignored' }, 'everything else reaches the dispatch session')
+  assert.equal(next, 1)
+  assert.deepEqual(await waterfall({ message: owner('m-fb', '做了 7') }, through), { kind: 'ignored' }, 'a key is consumed once')
+  assert.equal(next, 2)
+})
+
 test('when held is full the oldest item is dropped and the newest kept', (t) => {
   const h = host(t, { quietHours: '00:00-23:59' })
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
