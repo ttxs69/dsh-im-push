@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { ACTIVE_MAX, type FollowDeps, type ReportPush, type ReportReject, registerFollowTools, runDueChecks, startCheckTimer, type TimerDeps, describeJob, firstReportPrompt, wakePrompt, NOT_INSTRUCTION, readbackText, TOLD } from '../src/follow.ts'
-import { type Check, JOB_PUSH_PER_DAY, type Job, type JobsFile , WAKE_TTL_MS } from '../src/jobs.ts'
+import { ACTIVE_MAX, REPORT_TEXT_HARD_MAX, clipReport, type FollowDeps, type ReportPush, type ReportReject, registerFollowTools, runDueChecks, startCheckTimer, type TimerDeps, describeJob, firstReportPrompt, wakePrompt, NOT_INSTRUCTION, readbackText, TOLD } from '../src/follow.ts'
+import { type Check, JOB_PUSH_PER_DAY, type Job, type JobsFile, REPORT_TEXT_MAX, WAKE_TTL_MS } from '../src/jobs.ts'
 import { scriptFile } from '../src/script.ts'
 import { emptyState } from '../src/state.ts'
 import type { EventRecord, PushConfig, PushState } from '../src/types.ts'
@@ -272,7 +272,7 @@ test('follow_report refuses each bad call with its code, logs it, tells the host
     ['rule-range', { n: 1, rule: 3, text: 'x' }, 'session-1', undefined],
     ['rule-zero-not-failed', { n: 1, rule: 0, text: 'x' }, 'session-1', undefined],
     ['first-already-done', { n: 1, first: true, text: 'x' }, 'session-1', undefined],
-    ['text-too-long', { n: 1, rule: 1, text: 'x'.repeat(201) }, 'session-1', undefined],
+    ['text-too-long', { n: 1, rule: 1, text: 'x'.repeat(REPORT_TEXT_HARD_MAX + 1) }, 'session-1', undefined],
     ['push-cap', { n: 1, rule: 1, text: 'x' }, 'session-1', { pushes: { date: '2023-11-14', count: JOB_PUSH_PER_DAY } }],
     ['budget', { n: 1, rule: 1, text: 'x' }, 'session-1', undefined],
   ]
@@ -318,6 +318,53 @@ test('after three rejections in one wake the answer says stop; a new wake starts
   assert.equal(third.text, '要么 first: true，要么给 rule。本轮已拒绝 3 次，不要再调，只回复一个句号')
   j.pendingWake = { at: h.now() + 1, reason: 'changed' }
   assert.equal((await h.call('follow_report', { n: 1, text: 'x' })).text, '要么 first: true，要么给 rule')
+})
+
+test('an over-long report is cut at its last sentence end and sent; the event and the answer say it was cut', async (t) => {
+  const h = host(t)
+  const j = h.woken()
+  const first = '构建失败了，测试也挂了'.repeat(7)
+  const text = first + '，' + 'x'.repeat(130) + '。后面还有一句。'
+  assert.ok(text.length > REPORT_TEXT_MAX)
+  const out = await h.call('follow_report', { n: 1, rule: 1, text })
+  assert.equal(out.ok, true, out.text)
+  assert.equal(h.pushes[0].text, '#1 ' + first + '，… → 命中：构建失败了', 'no sentence end fits, so it is cut at the pause mark')
+  assert.equal(h.events.at(-1)!.truncated, true)
+  assert.equal(h.rejected.length, 0, 'nothing rejected: the first call goes through')
+  assert.match(out.text, /已按句子截断/)
+  assert.equal(j.pushes.count, 1)
+})
+
+test('clipReport falls back to a pause mark, then to a hard cut, and always stays within the limit', () => {
+  assert.deepEqual(clipReport('abc', 3), { text: 'abc', truncated: false })
+  const comma = clipReport('a'.repeat(10) + '，' + 'b'.repeat(30), 20)
+  assert.deepEqual([comma.text, comma.truncated, comma.text.length], ['a'.repeat(10) + '，…', true, 12])
+  const hard = clipReport('a'.repeat(50), 20)
+  assert.deepEqual([hard.text, hard.text.length], ['a'.repeat(19) + '…', 20])
+  assert.equal(clipReport('好。' + 'b'.repeat(30), 20).text, '好。…', 'a sentence end always beats a later pause mark')
+  assert.equal(clipReport('x'.repeat(5) + '\n' + 'y'.repeat(30), 20).text, 'xxxxx…')
+})
+
+test('a report at the limit is sent whole; one at three times the limit is cut, one char more is refused', async (t) => {
+  const h = host(t)
+  const j = h.woken({ end: { kind: 'count', max: 5, done: 0 } })
+  const word = (n: number) => '字'.repeat(n)
+  assert.equal((await h.call('follow_report', { n: 1, rule: 1, text: word(REPORT_TEXT_MAX) })).text, '已交给发送')
+  assert.equal(h.pushes[0].text, '#1 ' + word(REPORT_TEXT_MAX) + ' → 命中：构建失败了')
+  assert.equal(h.events.at(-1)!.truncated, undefined)
+  j.pendingWake = { at: h.now() + 1, reason: 'changed' }
+  const edge = await h.call('follow_report', { n: 1, rule: 1, text: 'a'.repeat(REPORT_TEXT_HARD_MAX) })
+  assert.deepEqual([edge.ok, h.pushes[1].text, h.events.at(-1)!.truncated], [true, '#1 <已隐去>… → 命中：构建失败了', true], 'cut to the limit, then scrubbed (one 199-char run is hidden as <已隐去>)')
+  j.pendingWake = { at: h.now() + 2, reason: 'changed' }
+  const over = await h.call('follow_report', { n: 1, rule: 1, text: 'a'.repeat(REPORT_TEXT_HARD_MAX + 1) })
+  assert.deepEqual([over.ok, h.rejected.at(-1)?.[2], h.pushes.length], [false, 'text-too-long', 2])
+})
+
+test('the tool descriptions state the text limit, the cut, and the three script rules', (t) => {
+  const h = host(t)
+  assert.match(h.tools.get('follow_report')!.parameters.properties.text.description, /先说事实，≤200 字；超了会被截断/)
+  const create = String(h.tools.get('follow_create')!.description)
+  for (const part of ['local and remote', 'two state values', '/tmp or $TMPDIR', 'named after the job', 'never under ~/.dsh', 'must not print secrets']) assert.ok(create.includes(part), part)
 })
 
 test('an accepted report is scrubbed, prefixed with #n, suffixed with the rule, counted, and commits the result', async (t) => {

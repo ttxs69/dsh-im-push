@@ -1,6 +1,7 @@
 # EVENTS
 
 ## 2026-12-20
+- 18:17 生产任务 3（~/.dsh/logs/im-push.jsonl）：模型连续两次把 follow_report.text 写超 200 字，两次被 text-too-long 整体拒绝，每次多花一步，整轮 25,519 token，第三次才过。拒绝换不来更短的文本，只换来重试。改为超过上限时按句子边界截断后照发，事件记 truncated:true，只有超过 3 倍（600 字）才拒绝。想给 schema 加 maxLength 做不到：dsh-tools 的 StringValueSchemaSpec 只有 enum/const，编译时对其它键报 `is not supported by the value schema DSL`。同一次给 follow_create 的 check.source 指引补了三条（本地/远端两个状态值、状态文件放 /tmp 或 $TMPDIR、不输出 secret）。
 - 17:47–17:53 隔离宿主跑通 v2 闭环（DSH_HOME=/tmp/im-push-v2-home，端口 3139，stub 驱动）：建任务 3.9 秒内收到首报；两次到点检查输出不变，零轮零推送；脚本输出出现 BUILD FAILED 后唤醒一轮，模型 follow_report 引用规则，推送「#1 … → 命中：<规则原文>」；「别盯了 1」关闭、删 checks/job-1.run、回执、消息被拦截没进会话。未覆盖：model 型检查、「做了 n」分支、命中规则但没推送的句号场景。
 - v2 实现审查抓到的三类问题（已修）：(1) 唤醒失败没有超时，重载后任务可静默卡十小时；(2) git 配置注入——仓库本地 core.sshCommand/gitProxy/credential.helper 会在只读检查里执行命令，先钉 GIT_CONFIG_* 不够，改为 GIT_ALLOW_PROTOCOL=file:http:https:ssh 加 GIT_SSH_COMMAND；(3) 脚本超时只杀直接子进程，带 & 的脚本留下孤儿并被当成成功，改为杀进程组并报 timeout。
 - 回读原来让模型转述工具返回，手机上收到的是模型的复述，紧接着又一秒后一条首报。改成插件直发一条确认（任务号、盯什么、怎么改、怎么停），工具只回「已告知用户，不要再复述」。

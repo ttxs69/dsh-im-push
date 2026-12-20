@@ -93,8 +93,8 @@ export interface EventRecord {
   /** Held items in a digest, or the held item dropped to make room (its ts). */
   items?: number
   ts_of?: number
-  /** Characters cut from a pushed text. */
-  truncated?: number
+  /** Characters cut from a pushed text; true when a follow_report.text was cut to its limit. */
+  truncated?: number | boolean
   /** Consecutive failed checks or wake-ups of a follow job. */
   failures?: number
   /** When the next check of a follow job is due (after a backoff). */
