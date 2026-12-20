@@ -1,6 +1,7 @@
 # EVENTS
 
 ## 2026-12-20
+- 第一条真实推送内容是错的（0.1.5，14:05）：任务 #1 推「dev-dirty.sh 现在输出为空，所有仓库都干净」，实际三个仓库共 7 处未提交。读了任务会话日志：唤醒提示只说「脚本输出变了」，模型自己重跑脚本，它的会话读不到 ~/dev（git 的报错被 2>/dev/null 吞掉），拿到空输出就照实汇报。0.1.7 把插件跑出的脚本输出（截断 1,500 字）放进唤醒提示，并写明不要自己重跑。教训：任务会话有文件策略，插件在宿主侧拿到的事实要随提示交给它，不能让模型再取一次。0.1.6 带着一个失败的单测发了版：截断只在 checkJob 里，测试直接调 wakePrompt；0.1.7 在 wakePrompt 里也截断。
 - 「做了 n」改为在 im/message 瀑布里结算（8a7dde6、b144171、c63dba2，0.1.5）：prepend 监听对回执已送达的那条消息返回 handled，分派会话不再为它花一轮。审查改掉三处：回执 operationId 原来固定 feedback:n，同一任务第二次反馈会被宿主当重放而不发，消息又被吞，owner 两头没回应，改为 feedback:n:<ts>；原来不等回执就 handled，回执被 gate 拦下时消息白丢，改为送达才 handled；等回执上限 5 秒，因为每个聊天一次只排一条消息，等 deliver 的 60 秒重试会挡住后面的 /stop。重载或重投后内存标记会丢，改为按「这条消息关闭了哪个任务」识别。三路审查 Blocker 0、Major 6，全修。
 - 第一条真实 QQ 请求没建出任务，两个原因，隔离宿主都测不到：(1) 工具 output.render 的签名是 (args, value)，插件写成 (value)，于是模型拿到的「结果」是自己的入参 JSON，拒绝原因被吞掉；(2) 分派会话在 IM 消息之后还会收到 skill-catalog、time-context 两条 user/message，调用者校验取「最后一条 user/message」就取到了时钟。改为取最后一条 source.kind==='im' 的消息，拒绝时写 follow-create failed 事件；真实宿主把 <im-chat /> 和 <im-message> 用空格隔开而不是换行，正则放宽并让夹具与真实形状一致。
 - 生产对照发现调用者校验在真实宿主上必然拒绝：读了分派会话的真实日志（~/.dsh/sessions/--Users-sarace-dev--/im-e7760eb…/session.v4.jsonl.zstd），user/message 的 content 是文本片段数组，正文外面包着 `<im-chat … />` 和 `<im-message seq from time>…</im-message>`；测试夹具用的是单个字符串且没有 im-message 包装，所以隔离宿主和单测都没暴露。imChatHeader 改为接受片段数组并剥掉 im-message，夹具改成真实形状。
