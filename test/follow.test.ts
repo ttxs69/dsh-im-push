@@ -240,7 +240,7 @@ function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1
     n: 1, status: 'active', origin: { chat: 'c', messageKey: 'm', at: 0, text: '盯' }, watch: 'X', everyMinutes: 5,
     check: { kind: 'script', path: 'check.sh' }, end: { kind: 'count', max: 2, done: 0 },
     sessionId: 'session-1', scheduleId: 'sched-1', nextCheckAt: clock, ...over,
-  })
+  } as Job)
   return { deps, events, creates, job, write, advance: (ms: number) => (clock += ms), fail: () => (failCreate = true), script, notified }
 }
 

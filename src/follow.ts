@@ -2,7 +2,9 @@
 // Tool definitions are hand-built (name, description, raw JSON Schema, output, execute): this plugin has no runtime
 // dependency on @deepseek-ai/dsh-tools, which is not resolvable from a profile's node_modules.
 import { statSync } from 'node:fs'
-import { ARGS_MAX, ARG_LEN_MAX, CHECK_INTERVAL_MS, EVERY_MAX, EVERY_MIN, allocateJob, assertInsideChecks, backoffMs, checkJob, describeJob, dueJobs, exhausted, expired, holderPrompt, nextCheckAt, resolveCheckPath, wakePrompt, type Check, type Job, type JobEnd, type JobsFile } from './jobs.ts'
+import { ARGS_MAX, ARG_LEN_MAX, CHECK_INTERVAL_MS, EVERY_MAX, EVERY_MIN, allocateJob, assertInsideChecks, backoffMs, checkJob, DEFAULT_NOTIFY, describeJob, dueJobs, exhausted, expired, holderPrompt, nextCheckAt, resolveCheckPath, wakePrompt, type Check, type Job, type JobEnd, type JobsFile } from './jobs.ts'
+import { dateKey } from './quiet.ts'
+import { describeFile } from './script.ts'
 import type { EventRecord } from './types.ts'
 
 export interface ScheduleLike {
@@ -126,10 +128,11 @@ function parseCheck(raw: unknown, dir: string): Check {
       assertInsideChecks(path, dir)
       const st = statSync(path)
       if (!st.isFile() || (st.mode & 0o111) === 0) throw new Error('not an executable regular file')
+      Object.assign(c, describeFile(path))
     } catch (e) {
       throw new ArgError(`check.path must be an existing executable file inside the checks directory (${String((e as Error)?.message ?? e).slice(0, 120)})`)
     }
-    return { kind: 'script', path: c.path.trim(), ...(c.args === undefined ? {} : { args }) }
+    return { kind: 'script', path: c.path.trim(), sha256: c.sha256 as string, interpreter: c.interpreter as string, ...(c.args === undefined ? {} : { args }) }
   }
   throw new ArgError('check.kind must be script or model')
 }
@@ -201,7 +204,8 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         }
         const origin = caller.origin
         const job = allocateJob(deps.jobs, {
-          status: 'active', origin, watch: args.watch.trim(), check, everyMinutes: args.everyMinutes, end,
+          status: 'active', origin, watch: args.watch.trim(), goal: args.watch.trim(), check, everyMinutes: args.everyMinutes, end,
+          notify: structuredClone(DEFAULT_NOTIFY), firstReport: { status: 'delivered', attempts: 0 }, pushes: { date: dateKey(now, deps.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone), count: 0 },
           nextCheckAt: now + args.everyMinutes * 60_000,
         })
         deps.save()

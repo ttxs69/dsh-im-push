@@ -1,10 +1,46 @@
-import { createHash } from 'node:crypto'
-import { execFile } from 'node:child_process'
 import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
+import { dateKey } from './quiet.ts'
+import { scrubReport } from './scrub.ts'
+import { assertInterpreterAllowed, describeFile, runScript, scriptIntegrity } from './script.ts'
 import { saveState } from './state.ts'
 
-export type Check = { kind: 'script'; path: string; args?: string[] } | { kind: 'model'; question: string }
+export type CheckReason = 'changed' | 'same' | 'baseline' | 'script-failed' | 'model' | 'quiet'
+
+export type Check =
+  | {
+      kind: 'script'
+      /** Path inside the checks directory. v2 always job-<n>.run. */
+      path: string
+      /** Taken when the script landed; compared before every run. */
+      sha256: string
+      /** realpath of the shebang interpreter; must be inside an allowed prefix. */
+      interpreter: string
+      args?: string[]
+      /** Absolute path; the host's cwd when absent. */
+      cwd?: string
+      /** The `# empty:` comments of the source, shown in the first-report prompt. */
+      emptyNote?: string
+    }
+  | { kind: 'model'; question: string }
+
+export interface NotifyRule {
+  /** One sentence. 6–120 characters. */
+  text: string
+}
+
+export interface Notify {
+  /** 1–5 rules; a push must cite one by index. */
+  rules: NotifyRule[]
+}
+
+export type FirstReport = { status: 'pending' | 'delivered' | 'dropped'; attempts: number; at?: number; lastSkip?: string }
+
+export interface PendingWake {
+  at: number
+  reason: CheckReason | 'first'
+  prevBaseline?: string
+}
 
 export type JobEnd = { kind: 'result' } | { kind: 'count'; max: number; done: number } | { kind: 'until'; at: number }
 
@@ -14,7 +50,24 @@ export interface Job {
   status: 'active' | 'reported' | 'closed'
   origin: { chat: string; messageKey: string; at: number; text: string }
   watch: string
+  /** The result to watch for, one sentence; for the job session. Not the user's words (that is watch). */
+  goal: string
   check: Check
+  /** Always present after the load boundary; loadJobs fills it for v1 rows. */
+  notify: Notify
+  /** attempts goes up by one per first-report wake; still pending at 3 is dropped. */
+  firstReport: FirstReport
+  /** Pushes of this job today (first report excluded, rule 0 counted). Read on a date that is not today as 0. */
+  pushes: { date: string; count: number }
+  /** The wake this job still owes a turn; persisted, so a reload does not lose it. */
+  pendingWake?: PendingWake
+  /** Written at the end of every tick, same included. */
+  lastCheckAt?: number
+  lastCheckReason?: CheckReason
+  /** Model checks only: the first 200 characters of the last answer. */
+  lastAnswer?: { at: number; text: string }
+  /** Whether a wake turn ever called follow_report, rejected calls included; reset on every wake. */
+  reportCalled?: boolean
   /** Minutes between checks. */
   everyMinutes: number
   end: JobEnd
@@ -28,7 +81,7 @@ export interface Job {
   /** Consecutive failed checks or failed wake-ups; each one doubles the wait before the next check, up to MAX_BACKOFF_MS. */
   failures?: number
   result?: { at: number; text: string; pushKey?: string }
-  feedback?: { kind: 'done' | 'useless'; at: number; messageKey: string }
+  feedback?: { kind: FeedbackKind; at: number; messageKey: string }
 }
 
 export interface JobsFile {
@@ -37,12 +90,34 @@ export interface JobsFile {
   jobs: Job[]
 }
 
+export const NOTIFY_RULES_MAX = 5
+export const RULE_TEXT_MIN = 6
+export const RULE_TEXT_MAX = 120
+/** Longest follow_report.text. */
+export const REPORT_TEXT_MAX = 200
+/** Pushes per job per day (first report excluded). The plugin-level dailyLimit applies on top. */
+export const JOB_PUSH_PER_DAY = 2
+export const SCRIPT_SOURCE_MAX = 16 * 1024
+/** The synchronous first run while follow_create executes. */
+export const CREATE_CHECK_TIMEOUT_MS = 10_000
+/** A due check. */
 export const CHECK_TIMEOUT_MS = 30_000
+/** Wake-ups spent on a first report before it is dropped. */
+export const FIRST_REPORT_MAX_ATTEMPTS = 3
+/** After this many rejections in one turn follow_report answers 「不要再调」. */
+export const REJECT_PER_TURN_MAX = 3
+/** Budget precheck before creating a job: one cold turn of input must stay. */
+export const COLD_TURN_TOKENS = 30_000
 export const CHECK_INTERVAL_MS = 60_000
 /** Longest wait a run of failures can impose before the next check. */
 export const MAX_BACKOFF_MS = 6 * 60 * 60_000
 /** Characters of script output handed to the wake prompt. */
 const OUTPUT_MAX = 1_500
+/** Characters of a model answer kept in lastAnswer. */
+export const ANSWER_MAX = 200
+
+/** Rule a v1 row gets when it never had one. */
+export const DEFAULT_NOTIFY: Notify = { rules: [{ text: '脚本输出变了就报告' }] }
 
 export const BASELINE_CHARS = 16
 
@@ -77,12 +152,25 @@ export function validateJob(raw: unknown, checksDir?: string): string | undefine
   const o = j.origin as Record<string, unknown> | undefined
   if (!o || typeof o !== 'object' || typeof o.chat !== 'string' || typeof o.messageKey !== 'string' || typeof o.text !== 'string' || typeof o.at !== 'number') return 'bad origin'
   if (typeof j.watch !== 'string' || j.watch.trim() === '') return 'bad watch'
+  if (typeof j.goal !== 'string' || j.goal.trim() === '') return 'bad goal'
+  const rules = (j.notify as Notify | undefined)?.rules
+  if (!Array.isArray(rules) || rules.length === 0 || rules.length > NOTIFY_RULES_MAX) return 'bad notify'
+  if (rules.some((r) => typeof r?.text !== 'string' || r.text.trim() === '' || r.text.length > RULE_TEXT_MAX)) return 'bad notify rule'
+  const fr = j.firstReport as FirstReport | undefined
+  if (!fr || (fr.status !== 'pending' && fr.status !== 'delivered' && fr.status !== 'dropped') || !Number.isInteger(fr.attempts) || fr.attempts < 0) return 'bad firstReport'
+  const pushes = j.pushes as Job['pushes'] | undefined
+  if (!pushes || typeof pushes.date !== 'string' || !Number.isInteger(pushes.count) || pushes.count < 0) return 'bad pushes'
+  const pw = j.pendingWake as PendingWake | undefined
+  if (pw !== undefined && (typeof pw?.at !== 'number' || !WAKE_REASONS.includes(pw.reason))) return 'bad pendingWake'
+  if (j.lastCheckAt !== undefined && typeof j.lastCheckAt !== 'number') return 'bad lastCheckAt'
+  if (j.lastCheckReason !== undefined && !CHECK_REASONS.includes(j.lastCheckReason as CheckReason)) return 'bad lastCheckReason'
   const c = j.check as Record<string, unknown> | undefined
   if (!c || typeof c !== 'object') return 'bad check'
   if (c.kind === 'model') {
     if (typeof c.question !== 'string' || c.question.trim() === '') return 'bad question'
   } else if (c.kind === 'script') {
     if (typeof c.path !== 'string' || c.path.trim() === '') return 'bad path'
+    if (typeof c.sha256 !== 'string' || typeof c.interpreter !== 'string') return 'bad script identity'
     if (checksDir) {
       try {
         resolveCheckPath(c.path, checksDir)
@@ -106,11 +194,42 @@ export function validateJob(raw: unknown, checksDir?: string): string | undefine
   return undefined
 }
 
+const CHECK_REASONS: CheckReason[] = ['changed', 'same', 'baseline', 'script-failed', 'model', 'quiet']
+const WAKE_REASONS: PendingWake['reason'][] = [...CHECK_REASONS, 'first']
+
+/**
+ * Bring a row up to the v2 shape; false when its interpreter is not allowed. The file is not rewritten, so this
+ * runs on every load. A script that cannot be read keeps empty identity fields and fails loudly on its next run.
+ */
+export function upgradeJob(raw: Record<string, unknown>, opts: { checksDir?: string; home?: string; today: string }): boolean {
+  raw.goal ??= raw.watch
+  raw.notify ??= structuredClone(DEFAULT_NOTIFY)
+  raw.pushes ??= { date: opts.today, count: 0 }
+  raw.firstReport ??= { status: 'delivered', attempts: 0 }
+  const c = raw.check as Record<string, unknown> | undefined
+  if (c?.kind === 'script' && (typeof c.sha256 !== 'string' || typeof c.interpreter !== 'string')) {
+    try {
+      Object.assign(c, describeFile(resolveCheckPath(c.path as string, opts.checksDir!)))
+    } catch {
+      c.sha256 = ''
+      c.interpreter = ''
+    }
+    if (c.interpreter !== '') {
+      try {
+        assertInterpreterAllowed(c.interpreter as string, opts.home)
+      } catch {
+        return false
+      }
+    }
+  }
+  return true
+}
+
 /**
  * A missing file is an empty list; an unreadable one is an error (jobs would otherwise be silently dropped).
  * Rows that break the field rules are dropped one by one; `onDrop` hears about each.
  */
-export function loadJobs(file: string, opts: { checksDir?: string; onDrop?: (job: unknown, reason: string) => void } = {}): JobsFile {
+export function loadJobs(file: string, opts: { checksDir?: string; home?: string; timeZone?: string; onDrop?: (job: unknown, reason: string) => void } = {}): JobsFile {
   let raw: string
   try {
     raw = readFileSync(file, 'utf8')
@@ -123,7 +242,12 @@ export function loadJobs(file: string, opts: { checksDir?: string; onDrop?: (job
     if (parsed?.version !== 1 || !Number.isInteger(parsed.nextN) || !Array.isArray(parsed.jobs)) throw new Error('bad shape')
     // A job whose number is at or past nextN would collide with a future one.
     if (parsed.jobs.some((j) => !Number.isInteger(j?.n) || j.n >= parsed.nextN)) throw new Error('bad number')
+    const today = dateKey(Date.now(), opts.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
     parsed.jobs = parsed.jobs.filter((j) => {
+      if (!upgradeJob(j as unknown as Record<string, unknown>, { checksDir: opts.checksDir, home: opts.home, today })) {
+        opts.onDrop?.(j, 'interpreter')
+        return false
+      }
       const reason = validateJob(j, opts.checksDir)
       if (reason === undefined) return true
       opts.onDrop?.(j, reason)
@@ -167,38 +291,16 @@ export interface ScriptResult {
   error?: string
 }
 
-/** What a check script may see of the host environment: nothing but where to find executables, the home dir and the locale. */
-export function scriptEnv(): Record<string, string> {
-  const env: Record<string, string> = {}
-  if (process.env.PATH) env.PATH = process.env.PATH
-  if (process.env.HOME) env.HOME = process.env.HOME
-  env.LANG = process.env.LANG ?? 'C.UTF-8'
-  return env
-}
-
-/** Run the check script without a shell and with only PATH, HOME and LANG. Any failure (exit code, missing file, timeout) is reported, never thrown. */
-export function runScript(path: string, args: string[] = [], timeoutMs = CHECK_TIMEOUT_MS): Promise<ScriptResult> {
-  return new Promise((resolve) => {
-    execFile(path, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8', windowsHide: true, env: scriptEnv() }, (error, stdout, stderr) => {
-      const output = `${stdout ?? ''}${stderr ?? ''}`
-      const digest = createHash('sha256').update(output).digest('hex').slice(0, BASELINE_CHARS)
-      if (error) {
-        const killed = (error as NodeJS.ErrnoException & { killed?: boolean }).killed === true
-        resolve({ ok: false, digest, output, error: killed ? `timeout after ${timeoutMs}ms` : String((error as Error).message).slice(0, 200) })
-        return
-      }
-      resolve({ ok: true, digest, output })
-    })
-  })
-}
-
 export interface CheckOutcome {
   changed: boolean
-  reason: 'baseline' | 'changed' | 'same' | 'script-failed' | 'model'
+  reason: CheckReason
   digest?: string
-  /** The script's output, truncated for the wake prompt; undefined for model checks and unchanged scripts. */
+  /** The script's output, scrubbed and truncated for the wake prompt; undefined for model checks and unchanged scripts. */
   output?: string
+  /** The failure, scrubbed. */
   error?: string
+  /** Scrub rules that hit the output or the error, for the log. */
+  scrubbed?: string[]
 }
 
 /** Does this run differ from what the job last saw? The first run only records a baseline. */
@@ -210,12 +312,20 @@ export async function checkJob(job: Job, dir: string, now: number): Promise<Chec
     path = assertInsideChecks(resolveCheckPath(c.path, dir), dir)
   } catch (e) {
     // A script that vanished or was moved out of the checks dir is a change the model should hear about.
-    return { changed: true, reason: 'script-failed', error: String((e as Error)?.message ?? e).slice(0, 200) }
+    return { changed: true, reason: 'script-failed', ...scrubbed(String((e as Error)?.message ?? e).slice(0, 200), (error) => ({ error })) }
   }
-  const r = await runScript(path, c.args ?? [])
-  if (!r.ok) return { changed: true, reason: 'script-failed', digest: r.digest, error: r.error }
+  const tampered = scriptIntegrity(c, dir)
+  if (tampered !== undefined) return { changed: true, reason: 'script-failed', error: tampered }
+  const r = await runScript(path, c.args ?? [], { cwd: c.cwd })
+  if (!r.ok) return { changed: true, reason: 'script-failed', digest: r.digest, ...scrubbed(r.error ?? 'script failed', (error) => ({ error })) }
   if (job.baseline !== undefined && r.digest === job.baseline) return { changed: false, reason: 'same', digest: r.digest }
-  return { changed: true, reason: job.baseline === undefined ? 'baseline' : 'changed', digest: r.digest, output: r.output.length > OUTPUT_MAX ? r.output.slice(0, OUTPUT_MAX) + '\n…（已截断）' : r.output }
+  return { changed: true, reason: job.baseline === undefined ? 'baseline' : 'changed', digest: r.digest, ...scrubbed(r.output, (output) => ({ output: output.length > OUTPUT_MAX ? output.slice(0, OUTPUT_MAX) + '\n…（已截断）' : output })) }
+}
+
+/** Scrub before any truncation, so a secret cut in half cannot slip past the patterns. */
+const scrubbed = <T extends Record<string, string>>(text: string, pick: (clean: string) => T): T & { scrubbed?: string[] } => {
+  const { text: clean, hits } = scrubReport(text)
+  return { ...pick(clean), ...(hits.length === 0 ? {} : { scrubbed: hits }) }
 }
 
 /** The end condition is met once the job has reported (or can no longer report) this many times. */
@@ -273,14 +383,16 @@ export function describeJob(job: Job, deps?: { timeZone?: string }): string {
   return `#${job.n} ${STATUS_ZH[job.status]} ${job.watch}（${end}）${next}${failures}`
 }
 
-/** Feedback by the owner: 「做了 3」 / 「没用 2」. */
-export const FEEDBACK_RE = /^(做了|没用)\s*(\d+)$/
+export type FeedbackKind = 'done' | 'useless' | 'cancel'
 
-export function parseFeedback(text: unknown): { kind: 'done' | 'useless'; n: number } | undefined {
+/** Feedback by the owner: 「做了 3」 / 「没用 2」 / 「别盯了 3」 / 「不盯了 3」 / 「取消 3」. */
+export const FEEDBACK_RE = /^(做了|没用|别盯了|不盯了|取消)\s*(\d+)$/
+
+export function parseFeedback(text: unknown): { kind: FeedbackKind; n: number } | undefined {
   if (typeof text !== 'string') return undefined
   const m = FEEDBACK_RE.exec(text.trim())
   if (!m) return undefined
-  return { kind: m[1] === '做了' ? 'done' : 'useless', n: Number(m[2]) }
+  return { kind: m[1] === '做了' ? 'done' : m[1] === '没用' ? 'useless' : 'cancel', n: Number(m[2]) }
 }
 
 /** Allocation: appends the row with the next number. */
@@ -291,9 +403,15 @@ export function allocateJob(jobs: JobsFile, job: Omit<Job, 'n'>): Job {
   return row
 }
 
-/** Jobs that are due at `now`, soonest first. */
+/** Jobs due at `now`, soonest first: a session and a reached nextCheckAt, or a first report still owed. Creating rows have no session yet and are never due. */
 export const dueJobs = (jobs: JobsFile, now: number): Job[] =>
-  jobs.jobs.filter((j) => j.status === 'active' && (j.nextCheckAt ?? 0) <= now).sort((a, b) => (a.nextCheckAt ?? 0) - (b.nextCheckAt ?? 0))
+  jobs.jobs
+    .filter((j) => j.status === 'active' && j.sessionId !== undefined && ((j.nextCheckAt ?? Infinity) <= now || owesFirstReport(j)))
+    .sort((a, b) => (a.nextCheckAt ?? 0) - (b.nextCheckAt ?? 0))
+
+/** A first report still owed is a wake-up condition of its own, whatever nextCheckAt says. */
+/** Rows built in memory before v2 carry no firstReport; they owe nothing. */
+export const owesFirstReport = (job: Job): boolean => job.firstReport?.status === 'pending' && job.firstReport.attempts < FIRST_REPORT_MAX_ATTEMPTS
 
 /** Soonest next check among active jobs, or undefined when nothing is scheduled. */
 export const nextCheckAt = (jobs: JobsFile): number | undefined => {

@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { jobScriptPath, parseShebang, realInterpreter, removeScript, runScript, scriptEnv, scriptIntegrity, sha256Of, writeScript } from '../src/script.ts'
+
+function home(t: { after(f: () => void): void }) {
+  const dir = mkdtempSync(join(tmpdir(), 'im-push-script-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const checks = join(dir, 'checks')
+  mkdirSync(checks)
+  return { dir, checks }
+}
+
+const SH = realpathSync('/bin/sh')
+
+test('the shebang is #! plus an absolute interpreter path and nothing else', () => {
+  assert.equal(parseShebang('#!/bin/sh\necho hi'), '/bin/sh')
+  for (const bad of ['echo hi', '#!sh\n', '#!/usr/bin/env python3\n', '#! /bin/sh\n', '#!/bin/sh -e\n']) assert.throws(() => parseShebang(bad), ScriptErrorLike(), bad)
+  assert.throws(() => parseShebang('#!/bin/sh\n' + 'x'.repeat(16 * 1024)), '16 KB')
+  assert.equal(realInterpreter('/bin/sh'), SH)
+  assert.throws(() => realInterpreter('/nonexistent/interp'), '解释器不存在')
+})
+
+const ScriptErrorLike = () => /解释器|shebang|16 KB/
+
+test('an interpreter outside the allowed prefixes is refused; a repo venv is the case this stops', (t) => {
+  const h = home(t)
+  const fakeBin = join(h.dir, 'venv', 'bin')
+  mkdirSync(fakeBin, { recursive: true })
+  writeFileSync(join(fakeBin, 'python'), '')
+  assert.throws(() => writeScript(h.checks, 1, '#!' + join(fakeBin, 'python') + '\nprint(1)'), (e: Error) => /解释器不在允许的目录内/.test(e.message) && e.message.includes('/opt/homebrew/bin/'))
+  assert.equal(jobScriptPath(h.checks, 1), join(h.checks, 'job-1.run'), 'nothing is written before the interpreter passes')
+})
+
+test('a landed script is checks/job-<n>.run, 0700, byte-equal to the source, and its row carries sha256 and interpreter', (t) => {
+  const h = home(t)
+  const source = '#!/bin/sh\n# empty: no uncommitted work\ngit status --short\n'
+  const check = writeScript(h.checks, 7, source, { args: ['-a'], cwd: h.dir })
+  const file = join(h.checks, 'job-7.run')
+  assert.equal(readFileSync(file, 'utf8'), source)
+  assert.equal(statSync(file).mode & 0o777, 0o700)
+  assert.equal(check.kind, 'script')
+  if (check.kind !== 'script') return
+  assert.equal(check.path, 'job-7.run')
+  assert.equal(check.sha256, sha256Of(source))
+  assert.equal(check.interpreter, SH)
+  assert.deepEqual(check.args, ['-a'])
+  assert.equal(check.cwd, h.dir)
+  assert.equal(check.emptyNote, 'no uncommitted work')
+  assert.throws(() => writeFileSync(file, 'x', { flag: 'wx' }), 'the file is created exclusively')
+  // A leftover of the same number is replaced, not appended to.
+  const again = writeScript(h.checks, 7, '#!/bin/sh\necho two\n')
+  assert.equal(readFileSync(file, 'utf8'), '#!/bin/sh\necho two\n')
+  assert.notEqual(again.kind === 'script' ? again.sha256 : '', check.sha256)
+  removeScript(h.checks, 7)
+  removeScript(h.checks, 7)
+  assert.throws(() => statSync(file))
+})
+
+test('integrity: an edit after landing, or a swapped interpreter, fails the run before it starts', (t) => {
+  const h = home(t)
+  const check = writeScript(h.checks, 1, '#!/bin/sh\necho one\n')
+  assert.equal(scriptIntegrity(check, h.checks), undefined)
+  assert.equal(scriptIntegrity({ kind: 'model', question: 'q' }, h.checks), undefined)
+  writeFileSync(join(h.checks, 'job-1.run'), '#!/bin/sh\necho pwned\n')
+  assert.equal(scriptIntegrity(check, h.checks), 'script modified since creation')
+  assert.equal(scriptIntegrity({ ...check, sha256: '', interpreter: '' } as typeof check, h.checks), 'script modified since creation')
+  writeFileSync(join(h.checks, 'job-1.run'), '#!/bin/sh\necho one\n')
+  const moved = { ...(check as Extract<typeof check, { kind: 'script' }>), interpreter: '/bin/bash' }
+  assert.equal(scriptIntegrity(moved, h.checks), 'interpreter changed since creation')
+})
+
+test('the script env is PATH, HOME, LANG and git hardening; nothing else from the host', (t) => {
+  process.env.DSH_PUSH_TEST_SECRET = 's3cret'
+  t.after(() => delete process.env.DSH_PUSH_TEST_SECRET)
+  const env = scriptEnv()
+  assert.deepEqual(Object.keys(env).sort(), ['GIT_CONFIG_COUNT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_KEY_1', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_VALUE_1', 'HOME', 'LANG', 'PATH'])
+  assert.equal(env.GIT_CONFIG_NOSYSTEM, '1')
+  assert.equal(env.GIT_CONFIG_GLOBAL, '/dev/null')
+  assert.equal(env.GIT_CONFIG_SYSTEM, '/dev/null')
+  assert.deepEqual([env.GIT_CONFIG_KEY_0, env.GIT_CONFIG_VALUE_0, env.GIT_CONFIG_KEY_1, env.GIT_CONFIG_VALUE_1], ['core.fsmonitor', 'false', 'core.hooksPath', '/dev/null'])
+})
+
+test('a git repo config cannot run a command through fsmonitor or hooks under the script env', async (t) => {
+  const h = home(t)
+  const repo = join(h.dir, 'repo')
+  mkdirSync(repo)
+  const git = (args: string[], cwd: string) => runScript('/usr/bin/git', args, { cwd, timeoutMs: 10_000 })
+  assert.equal((await git(['init', '-q'], repo)).ok, true)
+  writeFileSync(join(repo, '.git', 'config'), readFileSync(join(repo, '.git', 'config'), 'utf8') + '[core]\n\tfsmonitor = "' + join(h.dir, 'hook-ran.sh') + '"\n\thooksPath = "' + h.dir + '"\n')
+  writeFileSync(join(h.dir, 'hook-ran.sh'), '#!/bin/sh\ntouch ' + JSON.stringify(join(h.dir, 'ran')) + '\nexit 0\n', { mode: 0o700 })
+  chmodSync(join(h.dir, 'hook-ran.sh'), 0o700)
+  assert.equal((await git(['status', '--porcelain'], repo)).ok, true)
+  assert.throws(() => statSync(join(h.dir, 'ran')), 'fsmonitor was not run')
+  writeFileSync(join(h.dir, 'post-index-change'), '#!/bin/sh\ntouch ' + JSON.stringify(join(h.dir, 'hook-ran')) + '\n', { mode: 0o700 })
+  assert.equal((await git(['status', '--porcelain'], repo)).ok, true)
+  assert.throws(() => statSync(join(h.dir, 'hook-ran')), 'hooks from the repo config were not run')
+})
+
+test('runScript honours cwd and timeout and never throws', async (t) => {
+  const h = home(t)
+  const file = join(h.dir, 'pwd.sh')
+  writeFileSync(file, '#!/bin/sh\npwd\n', { mode: 0o700 })
+  const out = await runScript(file, [], { cwd: h.checks, timeoutMs: 5_000 })
+  assert.equal(out.ok, true, out.error)
+  assert.equal(realpathSync(out.output.trim()), realpathSync(h.checks))
+  const slow = join(h.dir, 'slow.sh')
+  writeFileSync(slow, '#!/bin/sh\nsleep 5\n', { mode: 0o700 })
+  const timed = await runScript(slow, [], { timeoutMs: 200 })
+  assert.equal(timed.ok, false)
+  assert.equal(timed.error, 'timeout after 200ms')
+  assert.equal((await runScript(join(h.dir, 'missing.sh'))).ok, false)
+})
