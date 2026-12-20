@@ -8,7 +8,7 @@ import { HELD_MAX } from '../src/state.ts'
 
 const scheduleText = (id: string) => '[SCHEDULE REMINDER]\nschedule_id_json: "' + id + '"'
 
-function host(t: { after(f: () => void): void }, config: Record<string, unknown>, tasks: any[] = [], beforeApply?: (home: string) => void) {
+function host(t: { after(f: () => void): void }, config: Record<string, unknown>, tasks: any[] = [], beforeApply?: (home: string) => void, services: Record<string, unknown> = {}) {
   const home = mkdtempSync(join(tmpdir(), 'im-push-home-'))
   const prev = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -35,7 +35,7 @@ function host(t: { after(f: () => void): void }, config: Record<string, unknown>
         return sendStatus === 'confirmed' ? { status: 'confirmed' } : { status: sendStatus, error: sendStatus === 'failed' ? 'this chat does not allow active messages' : undefined }
       },
     },
-    get: (n: string) => n === 'schedule' ? {
+    get: (n: string) => (services)[n] ?? (n === 'schedule' ? {
       list: async () => ({ items: tasks }),
       create: async (r: any) => {
         creates.push(r)
@@ -664,3 +664,42 @@ test("a self-ended job notice waits for the digest when the day quota is gone", 
   assert.equal(h.sent.filter((s: any) => s.text.startsWith('#1')).length, 0, 'nothing sent past the limit')
   assert.ok(h.state().held.some((item: any) => item.text.startsWith('#1')), 'the notice is held for the digest')
 })
+
+const sha256 = (s: string) => createHash('sha256').update(s).digest('hex')
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+/** Polls until the condition holds; asserts it did within the budget. */
+const until = async (what: string, cond: () => boolean, ms = 5_000) => {
+  const end = Date.now() + ms
+  while (!cond() && Date.now() < end) await sleep(25)
+  assert.ok(cond(), what)
+}
+
+test('an unknown taskPreset is detected at load through the preset registry and the job session is created with the dispatch preset', async (t) => {
+  const h = host(t, { cooldownMinutes: 0 }, [], (home) => {
+    writeJobs(home, [row(1, { baseline: 'aaaa', sessionId: undefined, scheduleId: undefined, check: { ...scriptCheck, sha256: sha256('#!/bin/sh\necho hi\n') }, everyMinutes: 5, nextCheckAt: Date.now() - 1 })])
+    mkdirSync(join(home, 'im-push', 'checks'), { recursive: true })
+    writeFileSync(join(home, 'im-push', 'checks', 'job-1.run'), '#!/bin/sh\necho hi\n', { mode: 0o700 })
+  }, { agentPresets: { resolve: async () => { throw Object.assign(new Error('Unknown agent preset: im-push-task'), { code: 'agent-preset/not-found' }) } } })
+  await sleep(20)
+  assert.ok(h.log().some((l: any) => l.event === 'error' && String(l.reason).startsWith('task-preset-missing: im-push-task')), 'logged at apply: ' + JSON.stringify(h.log().map((l: any) => l.event)))
+  ownerSays(h)
+  await until('the check ran and the wake session was created', () => h.creates.length > 0)
+  assert.deepEqual(h.creates.map((c: any) => c.target.create.agentPreset), ['p'], JSON.stringify(h.log().map((l: any) => l.event + ':' + String(l.reason ?? l.outcome ?? ''))) + JSON.stringify(jobRow(h, 1)) + JSON.stringify(h.state().boundTo) + 'the wake session is created with preset, not with the missing taskPreset')
+  assert.equal(jobRow(h, 1).sessionId, 'session-1')
+  assert.equal(h.log().filter((l: any) => l.reason?.startsWith('task-preset-missing')).length, 1, 'not logged again')
+})
+
+test('a known taskPreset is used as is; a registry that fails otherwise is an error, not a fallback', async (t) => {
+  const ok = host(t, {}, [], undefined, { agentPresets: { resolve: async () => ({ id: 'im-push-task' }) } })
+  await sleep(10)
+  assert.deepEqual([ok.log().some((l: any) => l.event === 'task-preset' && l.outcome === 'ok'), ok.log().some((l: any) => l.reason?.startsWith('task-preset-missing'))], [true, false])
+  const broken = host(t, {}, [], undefined, { agentPresets: { resolve: async () => { throw new Error('registry offline') } } })
+  await sleep(10)
+  assert.deepEqual([broken.log().some((l: any) => l.event === 'error' && String(l.reason).startsWith('task-preset-check: registry offline')), broken.log().some((l: any) => l.reason?.startsWith('task-preset-missing'))], [true, false])
+})
+
+const spentState = (home: string, turns: number) => {
+  mkdirSync(join(home, 'im-push', 'checks'), { recursive: true })
+  writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, day: { date: new Date().toISOString().slice(0, 10), count: 0, recent: [], inputTokens: 0, turns, refusedStreak: 0 }, held: [], paused: { budget: [], circuit: [] }, sessions: [], scanned: { budget: '', circuit: '' } }))
+}
+

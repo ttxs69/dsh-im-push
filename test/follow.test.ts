@@ -745,6 +745,56 @@ test('the pending wake is saved before the schedule entry is created, and the re
   assert.deepEqual([h.savedPending[0], h.savedPending.every(Boolean), h.creates.length, jobForSession(h.deps.jobs, 'new-session')?.n], [true, true, 1, 1], 'every save carries the wake; the first one is the one before the create; the reserved session identifies the job')
 })
 
+test('an unknown task preset falls back to the dispatch preset once, on the create error the host gives', async (t) => {
+  const h = timerHost(t, ['a', 'b', 'c'])
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa', sessionId: undefined, scheduleId: undefined, end: { kind: 'result' } })
+  h.deps.jobs.jobs.push(j)
+  h.write()
+  h.deps.preset = 'im-push-task'
+  const missing: string[] = []
+  h.deps.presetMissing = (p) => { missing.push(p!); return 'p' }
+  h.failWith(Object.assign(new Error('Unknown agent preset: im-push-task'), { code: 'agent-preset/not-found' }))
+  await runDueChecks(h.deps)
+  assert.deepEqual([h.creates.map((c) => c.target.create.agentPreset), missing, j.sessionId, j.failures], [['im-push-task', 'p'], ['im-push-task'], 'new-session', 0], 'retried once with preset; the wake counts')
+  delete j.pendingWake
+  j.nextCheckAt = h.now()
+  h.write()
+  await runDueChecks(h.deps)
+  assert.deepEqual([j.lastCheckReason, j.failures, h.creates.length], ['changed', 0, 3], 'the second change wakes too, and no create is retried any more')
+  assert.deepEqual([h.creates[2].target.kind, h.creates[2].target.sessionId], ['session', 'new-session'])
+})
+
+test('a create failure other than the unknown preset is not retried; without a fallback hook the wake fails', async (t) => {
+  const h = timerHost(t, ['a', 'b'])
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa', sessionId: undefined, scheduleId: undefined, end: { kind: 'result' } })
+  h.deps.jobs.jobs.push(j)
+  h.write()
+  h.deps.preset = 'im-push-task'
+  h.deps.presetMissing = () => 'p'
+  h.failWith(new Error('boom'))
+  await runDueChecks(h.deps)
+  assert.deepEqual([h.creates.length, j.failures, j.pendingWake], [1, 1, undefined])
+  delete j.failures
+  j.nextCheckAt = h.now()
+  h.failWith(Object.assign(new Error('Unknown agent preset: im-push-task'), { code: 'agent-preset/not-found' }))
+  delete h.deps.presetMissing
+  await runDueChecks(h.deps)
+  assert.deepEqual([h.creates.length, j.failures, j.sessionId, h.events.at(-1).outcome, h.events.at(-1).reason], [2, 1, undefined, 'failed', 'agent-preset/not-found'], 'no hook: no retry, the job does not loop')
+})
+
+test('a session that never ran a turn is forgotten when its wake cannot reach it; one that ran is kept', async (t) => {
+  const h = timerHost(t, ['a', 'b'])
+  const fresh = h.job({ baseline: 'aaaaaaaaaaaaaaaa', sessionId: 'ghost-1', scheduleId: 'sched-ghost', end: { kind: 'result' } })
+  const used = { ...fresh, n: 2, sessionId: 'used-1', scheduleId: 'sched-used', turnsRan: 3 } as Job
+  h.deps.jobs.jobs.push(fresh, used)
+  h.deps.jobs.nextN = 3
+  h.write()
+  h.fail()
+  await runDueChecks(h.deps)
+  assert.deepEqual([h.creates.map((c) => c.target.sessionId), fresh.sessionId, fresh.scheduleId, fresh.failures, used.sessionId, used.scheduleId, used.failures], [['ghost-1', 'used-1'], undefined, undefined, 1, 'used-1', 'sched-used', 1], 'the never-run session is cleared so the next check makes a new one; the used one is kept and backed off')
+  assert.deepEqual(h.events.filter((e) => e.event === 'follow-wake').map((e) => [e.session, e.reason]), [['ghost-1', 'target Session "s" does not exist.'], ['used-1', 'target Session "s" does not exist.']], 'the failure says why')
+})
+
 // ---- review fixes ----
 
 test('end=count counts reports that reached the plugin, not wakes: a quiet turn or a failed send adds nothing', async (t) => {

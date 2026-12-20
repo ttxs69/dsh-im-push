@@ -649,6 +649,8 @@ export interface TimerDeps {
   schedule: ScheduleLike | undefined
   /** Preset of the session a job's first wake creates (DESIGN-v3 §1.1). */
   preset?: string
+  /** The task preset is unknown to the host: log it, switch to the dispatch preset and return it to retry with (undefined: no retry). */
+  presetMissing?(preset: string | undefined): string | undefined
   /** True inside quiet hours now; model checks do not run then. */
   quiet?(): boolean
   /** End of the current quiet period, when quiet() is true. */
@@ -683,19 +685,34 @@ const closeEnded = (deps: TimerDeps, job: Job, reason: string): void => {
 }
 
 /** A wake-up could not be scheduled, or its turn never ended: same end state, a failed wake. */
-const wakeFailed = (deps: TimerDeps, job: Job, at: number, reason?: string): void => {
+const wakeFailed = (deps: TimerDeps, job: Job, at: number, reason?: string, session: string | undefined = job.sessionId): void => {
   failWake(job, at)
   deps.save()
-  deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session: job.sessionId, outcome: 'failed', reason, failures: job.failures, next: job.nextCheckAt, level: 'error' })
+  deps.emit({ ts: deps.now(), event: 'follow-wake', job: job.n, session, outcome: 'failed', reason, failures: job.failures, next: job.nextCheckAt, level: 'error' })
 }
 
 const scheduleOk = (entry: any): entry is { id: string } => Boolean(entry) && entry.code === undefined && typeof entry.id === 'string'
 
 /** The schedule entry whose first turn opens the job's session (new_once, the task preset); the host reserves the session id in it. */
 async function createSession(deps: TimerDeps, job: Job, prompt: string): Promise<{ id: string }> {
-  const entry: any = await deps.schedule!.create({ title: jobTitle(job.n, job.watch), prompt, timing: { kind: 'at', at: new Date(deps.now() + 1_000).toISOString() }, target: { kind: 'new_once', create: { agentPreset: deps.preset } } })
-  if (!scheduleOk(entry)) throw new Error(`${entry?.code ?? 'no id'}`)
-  return entry
+  const make = (preset: string | undefined): Promise<any> => deps.schedule!.create({ title: jobTitle(job.n, job.watch), prompt, timing: { kind: 'at', at: new Date(deps.now() + 1_000).toISOString() }, target: { kind: 'new_once', create: { agentPreset: preset } } })
+  const attempt = async (preset: string | undefined): Promise<any> => {
+    const entry: any = await make(preset)
+    if (!scheduleOk(entry) && !presetNotFound(entry)) throw new Error(`${entry?.code ?? 'no id'}`)
+    return entry
+  }
+  let entry: any
+  try {
+    entry = await attempt(deps.preset)
+  } catch (e) {
+    if (!presetNotFound(e)) throw e
+    entry = undefined
+  }
+  if (scheduleOk(entry)) return entry
+  // The host does not know the task preset: one retry with the dispatch preset, as the plugin was told to.
+  const fallback = deps.presetMissing?.(deps.preset)
+  if (fallback === undefined) throw new Error(`${entry?.code ?? 'agent-preset/not-found'}`)
+  return attempt(fallback)
 }
 
 /** The session a schedule entry delivers to; absent when the host could not make one. */
@@ -807,7 +824,16 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
   // A session made just now is the job's from here on; a schedule that made none is a failed wake.
   const wokenIn = sessionOf(entry)
   if (thrown !== undefined || !scheduleOk(entry) || wokenIn === undefined) {
-    wakeFailed(deps, job, at)
+    const message = String((thrown as Error)?.message ?? entry?.code ?? '')
+    const lost = job.sessionId
+    // A session the host cannot deliver to and that never ran a turn is a dead reservation (the usual cause: its preset does not
+    // A session the host never started a turn in cannot come back: forget it so the next check makes a new one.
+    // One that ran is kept (its history is worth the retry), even when the host says it does not exist right now.
+    if (job.sessionId !== undefined && (job.turnsRan ?? 0) === 0) {
+      delete job.sessionId
+      delete job.scheduleId
+    }
+    wakeFailed(deps, job, at, redactShort(message).slice(0, 60) || undefined, lost)
     return
   }
   job.pendingWake.sessionId = wokenIn

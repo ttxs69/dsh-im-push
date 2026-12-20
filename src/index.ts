@@ -174,6 +174,27 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   }
   saveJobsNow()
   const tracker = new TurnTracker(config.preset, (id) => jobForSession(jobs, id) !== undefined)
+  /** The preset of a job's session; falls back to the dispatch preset when the host does not know the configured one. */
+  let taskPreset: string | undefined = config.taskPreset
+  const presetMissing = (preset: string | undefined): string | undefined => {
+    if (preset !== config.taskPreset || taskPreset !== config.taskPreset) return undefined
+    taskPreset = config.preset
+    emit({ ts: now(), event: 'error', reason: `task-preset-missing: ${preset} is unknown to the host; job sessions use the preset "${config.preset}" from now on`, level: 'error' })
+    return config.preset
+  }
+  // The host's schedule service does not check a new_once preset; the preset registry does. Ask it once, before the first wake.
+  const presets = ctx.get('agentPresets') as { resolve?(id?: string): Promise<unknown> } | undefined
+  if (typeof presets?.resolve === 'function' && taskPreset !== undefined) {
+    void presets
+      .resolve(taskPreset)
+      .then(() => {
+        emit({ ts: now(), event: 'task-preset', op: taskPreset, outcome: 'ok' })
+      })
+      .catch((e: unknown) => {
+        if ((e as { code?: string })?.code === 'agent-preset/not-found' || /Unknown agent preset/.test(String((e as Error)?.message ?? ''))) presetMissing(taskPreset)
+        else emit({ ts: now(), event: 'error', reason: `task-preset-check: ${redact(String((e as Error)?.message ?? e)).slice(0, 120)}`, level: 'error' })
+      })
+  }
   // The model's handle on follow jobs. Registered in the plugin's own scope.
   let pokeTimer: (() => void) | undefined
   if (ctx.tools?.register) {
@@ -540,7 +561,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
 
   /** The ended turn of a job session. While a wake is owed only follow_report counts; any other turn fails the wake. */
   const wakeTurn = (job: Job, outcome: TurnOutcome): void => {
-   const wake = job.pendingWake
+    const wake = job.pendingWake
+    job.turnsRan = (job.turnsRan ?? 0) + 1
     const reject = lastReject.get(outcome.sessionId)
     lastReject.delete(outcome.sessionId)
     const toolReported = reported.delete(outcome.sessionId)
@@ -687,7 +709,12 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     // Checks run on the plugin's own clock: every minute, and once at the earliest nextCheckAt.
     if (checks) {
       const stopTimer = startCheckTimer({
-        jobs, checksDir: checks, now, schedule: ctx.get('schedule'), save: saveJobsNow, emit, notify: closeNotify, preset: config.taskPreset, timeZone: config.timeZone,
+        jobs, checksDir: checks, now, schedule: ctx.get('schedule'), save: saveJobsNow, emit, notify: closeNotify, timeZone: config.timeZone,
+        get preset() {
+          return taskPreset
+        },
+        presetMissing,
+        blockedNotice: exhaustedNotice,
         quiet: () => inQuiet(now(), quietRange, config.timeZone),
         quietEnd: () => nextQuietEnd(now(), quietRange, config.timeZone),
         // Nothing the session says can leave today once the push limit is spent: do not spend a turn finding out.
