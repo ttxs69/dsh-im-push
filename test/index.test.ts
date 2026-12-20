@@ -703,3 +703,27 @@ const spentState = (home: string, turns: number) => {
   writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, day: { date: new Date().toISOString().slice(0, 10), count: 0, recent: [], inputTokens: 0, turns, refusedStreak: 0 }, held: [], paused: { budget: [], circuit: [] }, sessions: [], scanned: { budget: '', circuit: '' } }))
 }
 
+test('entering budget exhaustion with active jobs tells the owner once per role per day, through the requested path', async (t) => {
+  const h = host(t, { cooldownMinutes: 0, maxTurnsPerDay: 1 }, [], (home) => { writeJobs(home, [row(2, { nextCheckAt: Date.now() + 3_600_000 }), row(3), { ...row(4), status: 'closed' }], 5); spentState(home, 0) })
+  ownerSays(h)
+  await sleep(100)
+  assert.equal(h.sent.length, 0, 'budget not spent yet: no notice')
+  h.turn('s1', 'the last turn the budget pays for', 'completed', 'schedule-x')
+  await sleep(1_200)
+  const told = h.sent.filter((s: any) => s.text === '今天额度用完了，#2 #3 零点接着盯')
+  assert.equal(told.length, 1, JSON.stringify(h.sent.map((s: any) => s.text)) + JSON.stringify(h.log().map((l: any) => l.event + ':' + String(l.reason ?? '') + (l.skipped ? '!' + l.skipped : ''))) + JSON.stringify(h.state().boundTo) + JSON.stringify(h.state().inbound))
+  assert.deepEqual([typeof told[0]?.op, String(told[0]?.op).startsWith('follow-exhausted:budget:')], ['string', true])
+  assert.ok(h.log().some((l: any) => l.event === 'follow-exhausted' && l.reason === 'budget' && l.items === 2), 'closed jobs are not listed')
+  assert.equal(h.state().day.count, 2, 'the notice is a real push: it counts like any other, it is only exempt from the gate')
+  assert.equal(h.log().filter((l: any) => l.event === 'follow-exhausted').length, 1, 'one line while the timer keeps spinning')
+})
+
+test('the exhausted notice is held, not lost, when the owner is in quiet hours', async (t) => {
+  const h = host(t, { cooldownMinutes: 0, maxTurnsPerDay: 1, quietHours: '00:00-23:59' }, [], (home) => { writeJobs(home, [row(2)], 3); spentState(home, 0) })
+  ownerSays(h)
+  await sleep(100)
+  h.turn('s1', 'x', 'completed', 'schedule-x')
+  await sleep(1_200)
+  assert.equal(h.sent.length, 0)
+  assert.ok(h.state().held.some((item: any) => item.text === '今天额度用完了，#2 零点接着盯'), JSON.stringify(h.state().held))
+})

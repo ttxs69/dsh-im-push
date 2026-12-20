@@ -661,6 +661,8 @@ export interface TimerDeps {
   notify?(job: Job, reason: string): void
   /** Why no check may run now; 'limit' means today's pushes are spent, so a turn could not reach the owner anyway. */
   blocked?(): 'budget' | 'circuit' | 'limit' | undefined
+  /** The tick just found the day's budget spent with jobs still active: the owner is told once which ones resume at midnight. */
+  blockedNotice?(why: 'budget' | 'limit', active: number[]): void
   /** True once the plugin was disposed: nothing may be scheduled any more. */
   disposed?(): boolean
   /** IANA zone of the per-day counters (follow-check outcome=day); the host default when omitted. */
@@ -862,6 +864,10 @@ export function startCheckTimer(deps: TimerDeps): CheckTimer {
     if (why) {
       // No check runs while the budget is spent or the circuit is open; one line per change of state.
       if (why !== lastBlocked) deps.emit({ ts: deps.now(), event: 'follow-check', reason: `skipped:${why}`, level: 'warn' })
+      if (why !== lastBlocked && why !== 'circuit') {
+        const active = deps.jobs.jobs.filter((j) => j.status === 'active').map((j) => j.n)
+        if (active.length > 0) deps.blockedNotice?.(why, active)
+      }
       lastBlocked = why
       return
     }

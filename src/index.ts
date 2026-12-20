@@ -6,7 +6,7 @@ import { imChatHeader, registerFollowTools, startCheckTimer } from './follow.ts'
 import { isQuietText } from './gate.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
 import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
-import { inQuiet, nextLocalMidnight, nextQuietEnd, parseQuietHours } from './quiet.ts'
+import { dateKey, inQuiet, nextLocalMidnight, nextQuietEnd, parseQuietHours } from './quiet.ts'
 import {
   type FeedbackKind, ANSWER_MAX, backoffMs, checksDirOf, failWake, ensureChecksDir, exhausted, jobForSession, loadJobs, fmtLocal, MAX_BACKOFF_MS, parseFeedback, saveJobs, type Job, type JobsFile } from './jobs.ts'
 import { removeScript } from './script.ts'
@@ -428,6 +428,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     if (decision.kind === 'send') {
       if (decision.truncated > 0) emit({ ts: now(), event: 'truncated', session: outcome.sessionId, turn: outcome.turn, truncated: decision.truncated, job })
       const sent = send(after?.op ?? decision.op, decision.text, outcome.sessionId, outcome.turn, quote, job)
+      // The last push of the day spends the limit: let the timer tell the owner now.
+      if (state.day.count + 1 >= config.dailyLimit) pokeTimer?.()
       if (after?.done) void sent.then(after.done, () => after.done?.(false))
     } else if (decision.kind === 'hold') {
       if (state.held.length >= HELD_MAX) {
@@ -482,6 +484,22 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
    * once-only guard is a per-process set, not the row status (it used to be, and the timer path never told the owner).
    */
   const notified = new WeakSet<Job>()
+  /** Days on which the owner was already told that the budget is spent, one entry per reason. */
+  const exhaustedTold = new Set<string>()
+  /** The day's budget ran out with jobs still active: tell the owner once which ones resume at midnight, through the requested path. */
+  const exhaustedNotice = (why: 'budget' | 'limit', active: number[]): void => {
+    const day = dateKey(now(), config.timeZone)
+    if (exhaustedTold.has(`${why}:${day}`)) return
+    exhaustedTold.add(`${why}:${day}`)
+    const text = `今天额度用完了，${active.map((n) => `#${n}`).join(' ')} 零点接着盯`
+    const outcome: TurnOutcome = { sessionId: 'follow-exhausted', turn: 0, completed: true, text, inputTokens: 0 }
+    const decision = decide({ ...gateInput(text, 'follow-exhausted', 0, true), outcome, requested: true })
+    // The owner must learn why nothing arrives: when the day's push quota is gone too, the notice waits in the digest instead of being dropped.
+    // (skip reasons are kept on the hold so the log says which rule would have dropped it)
+    const d: Decision = decision.kind === 'send' ? decision : decision.kind === 'hold' ? decision : { kind: 'hold', reason: 'quiet' }
+    emit({ ts: now(), event: 'follow-exhausted', reason: why, items: active.length })
+    dispatch(d, outcome, undefined, undefined, { op: `follow-exhausted:${why}:${day}` })
+  }
   const closeNotify = (job: Job, reason: string): void => {
     if (notified.has(job)) return
     notified.add(job)
@@ -531,6 +549,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     if (paid) {
       emit({ ts: now(), event: 'budget', reason: 'over', session: outcome.sessionId, level: 'warn' })
       pauseAll('budget')
+      // The timer may be asleep until the next check: wake it so the owner hears now that the jobs wait for midnight.
+      pokeTimer?.()
     }
     if (!outcome.completed) {
       // A wake turn that ended without completing (cancelled, interrupted) is over: a report that was pushed counts, anything else is a failed wake.
