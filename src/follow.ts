@@ -10,7 +10,7 @@ import {
 import { dateKey } from './quiet.ts'
 import { jobScriptPath, removeScript, runScript, scriptIntegrity, syntaxCheck, writeScript, SYNTAX_INTERPRETERS, type RunFailure } from './script.ts'
 import { scrubReport } from './scrub.ts'
-import type { EventRecord, PushConfig, PushState } from './types.ts'
+import type { CancelInput, EventRecord, JobFeedback, PushConfig, PushState } from './types.ts'
 
 export interface ScheduleLike {
   create(request: any, actorSessionId?: string, signal?: AbortSignal): Promise<any>
@@ -338,10 +338,11 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
   const plain = (_args: unknown, value: unknown): unknown[] => [{ type: 'text', text: String((value as { text?: string }).text ?? '') }]
 
   /** Close a job the way follow_cancel does: no further wake-up, its script gone. */
-  const closeJob = (job: Job, reason: string): void => {
+  const closeJob = (job: Job, reason: string, feedback?: JobFeedback, messageKey?: string): void => {
     job.status = 'closed'
     job.nextCheckAt = undefined
     delete job.pendingWake
+    if (feedback && messageKey) job.feedback = { kind: feedback, at: deps.now(), messageKey }
     if (job.check.kind === 'script') removeScript(deps.checksDir, job.n)
     deps.save()
     deps.emit({ ts: deps.now(), event: 'follow-cancel', job: job.n, reason })
@@ -359,7 +360,8 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       + 'notify.rules say which results are worth interrupting the user: 1–5 concrete outcomes, each tied to a word the user used; never 「有变化就推」. '
       + 'The plugin runs the check once now, tells the user itself what it saw, then checks on a timer and wakes a model only when the check says something. '
       + '**The plugin tells the user itself what was created, how to change it and how to stop it; when the tool answers 「已告知用户，不要再复述」 reply with a period and nothing else.** Only relay the returned text when it says something else (a failure, or that the message was not sent). At most 3 jobs per turn; more in a later turn. '
-      + 'When the user later asks to change the interval or the rules (「把 #n 改成每 30 分钟」, 「加一条规则」): follow_cancel the old job, then follow_create with replaces set to its number, and say so in one sentence. The user stops a job by answering 「停」, 「别盯了 n」, 「做了 n」 or 「没用 n」; the plugin answers those itself, no turn is needed.',
+      + 'When the user later asks to change the interval or the rules (「把 #n 改成每 30 分钟」, 「加一条规则」): follow_cancel the old job, then follow_create with replaces set to its number, and say so in one sentence. '
+      + 'When the user wants a job stopped, in any wording (「不想盯了」, 「取消吧」, 「都取消吧」), call follow_cancel and answer them in one sentence; only you read their intent.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -619,16 +621,40 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
   ctx.tools.register({
     name: 'follow_cancel',
     host: 'independent',
-    description: 'Close a follow job by its number; no further checks or pushes are made for it and its script is removed.',
-    parameters: { type: 'object', additionalProperties: false, properties: { n: { type: 'integer', description: 'Job number' } }, required: ['n'] },
+    description:
+      'Close follow jobs; no further checks or pushes are made for them and their scripts are removed. The user words a stop however they like (「不想盯了」, 「取消吧」, 「都取消吧」): read it, then call this. '
+      + 'Pass n for one job, all: true for every job (「都取消」), feedback when they said why: done (「做了 n」: handled) or useless (「没用 n」: the result was no use). Then answer them in one sentence.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        n: { type: 'integer', description: 'Job number' },
+        all: { type: 'boolean', description: 'Close every active job' },
+        feedback: { type: 'string', enum: ['done', 'useless'], description: 'What the user said: done (handled) or useless (the result was no use)' },
+      },
+      required: [],
+    },
     output: { schema: OK_SCHEMA, render: plain },
     async execute(args: any, exec: ToolRunLike) {
       const caller = await deps.caller(exec)
       if (!caller.ok) return fail(caller.reason)
-      const job = find(args?.n)
-      if (!job) return fail(`没有编号为 ${String(args?.n)} 的跟进任务`)
-      if (job.status === 'closed') return { ok: true, n: job.n, text: `#${job.n} 已经关闭` }
-      closeJob(job, 'by-model')
+      const input: CancelInput = args ?? {}
+      const feedback = input.feedback === 'done' || input.feedback === 'useless' ? input.feedback : undefined
+      if (input.all === true) {
+        const active = deps.jobs.jobs.filter((j) => j.status === 'active')
+        for (const job of active) closeJob(job, feedback ? `by-model:${feedback}` : 'by-model', feedback, caller.origin.messageKey)
+        return { ok: true, n: active[0]?.n, text: active.length === 0 ? '现在没有在盯的任务' : `已关闭 ${active.map((j) => `#${j.n}`).join(' ')}` }
+      }
+      const job = find(input.n)
+      if (!job) return fail(`没有 #${String(input.n)}`)
+      // A job that ended by itself is not closed again: the owner's word about its result is all there is to record.
+      if (job.status === 'reported' && feedback) {
+        job.feedback = { kind: feedback, at: deps.now(), messageKey: caller.origin.messageKey }
+        deps.save()
+        return { ok: true, n: job.n, text: `已记下：跟进任务 #${job.n} ${feedback === 'done' ? '做完了' : '的结果没用'}` }
+      }
+      if (job.status !== 'active') return { ok: true, n: job.n, text: `#${job.n} 已经关闭` }
+      closeJob(job, feedback ? `by-model:${feedback}` : 'by-model', feedback, caller.origin.messageKey)
       return { ok: true, n: job.n, text: `跟进任务 #${job.n} 已关闭` }
     },
   })
@@ -656,7 +682,7 @@ export function readbackText(n: number, a: { watch: string; check: { kind: strin
   return [
     `在盯：${a.watch}${a.replaces ? `（接替 #${a.replaces}）` : ''}，每 ${everyText(a.everyMinutes)}${a.check.kind === 'model' ? '看' : '查'}一次`,
     `现在：${now}${quiet ? '（现在是静默期，命中也等静默期结束一起发）' : ''}`,
-    `有动静会以「#${n}」开头发你。回「停」结束。`,
+    `有动静会以「#${n}」开头发你。不想盯了直接说。`,
   ].join('\n')
 }
 

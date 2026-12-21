@@ -3,7 +3,7 @@ import { chmodSync, linkSync, realpathSync, mkdirSync, mkdtempSync, readFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { allocateJob, assertInsideChecks, checkJob, exhausted, fmtLocal, jobForSession, loadJobs, nextCheckAt, parseFeedback, resolveCheckPath, saveJobs, type Check, type Job, type JobsFile } from '../src/jobs.ts'
+import { allocateJob, assertInsideChecks, checkJob, exhausted, fmtLocal, jobForSession, loadJobs, nextCheckAt, resolveCheckPath, saveJobs, type Check, type Job, type JobsFile } from '../src/jobs.ts'
 import { describeJob, wakePrompt } from '../src/follow.ts'
 import { describeSource, GIT_PINNED, runScript, sha256Of, writeScript } from '../src/script.ts'
 
@@ -179,12 +179,6 @@ test('prompts name the job, carry the output and the rules, and leave every inst
   assert.equal(fmtLocal(Date.UTC(2026, 0, 2, 3, 4), 'Not/AZone'), '2026-01-02T03:04:00.000Z')
 })
 
-test('feedback is only the exact 「做了 n」 or 「没用 n」', () => {
-  assert.deepEqual(parseFeedback('做了 3'), { kind: 'done', n: 3 })
-  assert.deepEqual(parseFeedback(' 没用12 '), { kind: 'useless', n: 12 })
-  for (const bad of ['做了', '做了 a', '做了 3 谢谢', '', undefined, '做了 -1', '做了3。']) assert.equal(parseFeedback(bad), undefined, String(bad))
-})
-
 test('next lookup covers only active jobs; the session lookup knows every job', () => {
   const jobs: JobsFile = { version: 2, nextN: 4, jobs: [
     job({ n: 1, nextCheckAt: 20 }),
@@ -296,19 +290,6 @@ test('a v1 row is upgraded in memory on every load, never rewritten; a disallowe
   const again: string[] = []
   assert.equal(loadJobs(h.file, { checksDir: h.checks, onDrop: (_j, r) => again.push(r) }).jobs.length, 0)
   assert.deepEqual(again, ['bad notify'])
-})
-
-test('feedback: every phrasing of stop-with-a-number closes or grades a job; a stop without a number is a cancel with no number', () => {
-  for (const w of ['停', '别盯了', '不盯了', '不要盯了', '别盯', '不盯', '不要盯']) {
-    assert.deepEqual(parseFeedback(w + '3了'), { kind: 'cancel', n: 3 }, w + '3了')
-    assert.deepEqual(parseFeedback(w + '3'), { kind: 'cancel', n: 3 }, w + '3')
-    assert.deepEqual(parseFeedback(w + ' 3'), { kind: 'cancel', n: 3 }, w)
-    assert.deepEqual(parseFeedback(' ' + w + '12 '), { kind: 'cancel', n: 12 }, w)
-    if (['别盯', '不盯', '不要盯'].includes(w)) { assert.equal(parseFeedback(w), undefined, w + ' without a number is not a stop'); continue }
-    assert.deepEqual(parseFeedback(w), { kind: 'cancel' }, w + ' without a number')
-  }
-  assert.deepEqual(parseFeedback('停。'), { kind: 'cancel' }, 'trailing punctuation is allowed')
-  for (const bad of ['停 -1', '停 3 吧', '别看了 3', '取消', '停一下', '别停', '不停', '先停', '不盯']) assert.equal(parseFeedback(bad), undefined, bad)
 })
 
 test('jobForSession also recognises the session a pending wake reserved before the schedule entry exists', (t) => {

@@ -24,7 +24,7 @@
 | 预算暂停每次超预算轮都重新扫描 schedule（同一时刻每种原因只扫一次，id 去重），不再每天一次 | 可用 | src/index.ts pauseAll | test/index.test.ts |
 | Job 会话的轮次结束：只有 wakePending 里有编号的 active Job 轮次才算唤醒轮；非句号的回复前加「#n 」过 gate，send 或 hold 才改 reported；唤醒轮次的结果不受 60 分钟冷却压制（owner 点名要的），静默期、日限额、去重、熔断照常 并存 result，skip 保持 active 下次再查；句号不推；已耗尽则关闭。非唤醒轮（holder 轮、关闭后的迟到轮）丢弃并记 skip:follow-not-wake / follow-closed | 可用 | src/index.ts handle / dispatch | test/follow.test.ts |
 | 任务结束（count 用满或 until 到期，含无变化分支）推一条「#n 已停止盯：<watch>」，走 deliver（gate、operationId、事件） | 可用 | src/index.ts closeNotify，src/follow.ts notify | test/follow.test.ts |
-| 反馈与快捷关闭：「做了 n」「没用 n」记反馈并关闭；「停 n」「别盯了 n」「不盯了 n」「不要盯了 n」关闭并回「已停 #n」；不带编号且只盯一件直接关，盯多件回「在盯的有 #2 #3，回「停 2」」；都不进分派会话 | 可用 | src/jobs.ts parseFeedback，src/index.ts im/stored + closeByFeedback | test/jobs.test.ts、test/index.test.ts |
+| 停任务与反馈不走词表：owner 的每条消息都进分派会话，模型调 follow_cancel（n / all，feedback: done \| useless 记到任务行；未知编号答「没有 #n」，已关闭答「#n 已经关闭」）。owner 自己那条消息开的 turn 不受冷却门控，其它 turn 照旧 | 可用 | src/follow.ts follow_cancel，src/index.ts ownerAsked | test/follow.test.ts、test/index.test.ts |
 | inject [im, schedule, tools]：插件只在带 dsh-schedule 的宿主加载；cordis 要求访问 ctx.tools 必须先 inject | 可用 | src/index.ts inject，README 跟进任务 | 隔离宿主 2026-12-20（没 inject tools 时加载失败） |
 | 静默回复：空、"."、"。" 都算「不值得说」，不推送不标记 | 可用 | src/gate.ts isQuietText | test/follow.test.ts，隔离宿主 holder 轮回「。」未推送 |
 | 建任务后立刻重挂早到定时器，新 Job 按自己的 nextCheckAt 检查 | 可用 | src/follow.ts startCheckTimer poke，src/index.ts jobAdded | test/follow.test.ts，隔离宿主 follow-wake 落在 nextCheckAt+200ms |
@@ -42,7 +42,6 @@
 | taskPreset 存在性：加载时问 agentPresets.resolve，unknown 记 task-preset-missing 并改用 preset；create 报 agent-preset/not-found 时同样回退一次；会话从没跑过一轮而唤醒送不到时清掉 sessionId/scheduleId | 可用 | src/index.ts presetMissing，src/follow.ts createSession / tickJob | test/index.test.ts、test/follow.test.ts |
 | pendingWake 置位后先保存再建调度；pendingWake.sessionId 预留的会话也认作该 Job 的会话 | 可用 | src/follow.ts tickJob，src/jobs.ts jobForSession | test/follow.test.ts、test/jobs.test.ts |
 | 预算耗尽（超预算或日轮次上限）且还有 active 任务时推一条「今天额度用完了，#2 #3 零点接着盯」，每种原因每天一条，走 requested 路径（静默期则 hold） | 可用 | src/index.ts exhaustedNotice，timer blockedNotice | test/index.test.ts |
-| 反馈正则：「别盯3了」「不盯3」「不要盯3了」「停3」都关闭；停一下/别停/不停/先停不匹配 | 可用 | src/jobs.ts FEEDBACK_RE | test/jobs.test.ts、test/index.test.ts |
 | follow_report 未送达也结束本轮；not-job-session 不置 reportCalled；首轮失败原因中文（ENOENT→找不到脚本或解释器） | 可用 | src/follow.ts report / failureText | test/follow.test.ts |
-| 回读文案：末句「有动静会以「#n」开头发你。回「停」结束。」，写明间隔（每 N 分钟 / 小时），300 字截断时末尾加「…」 | 可用 | src/follow.ts readbackText / head / everyText | test/follow.test.ts、test/index.test.ts |
+| 回读文案：末句「有动静会以「#n」开头发你。不想盯了直接说。」（不承诺任何快捷词），写明间隔（每 N 分钟 / 小时），300 字截断时末尾加「…」 | 可用 | src/follow.ts readbackText / head / everyText | test/follow.test.ts、test/index.test.ts |
 | 唤醒轮次结算：任务预设只看得到 follow_report，所以既没被拒、又有文本的轮次 = 模型选择沉默，消费唤醒（pendingWake 删除、基线不动、failures 不加），记 follow-wake outcome silent 带 text 前 60 字；只有 follow_report 被拒（tool-rejected:<code>）和空轮（无文本无调用，no-output）算失败并退避。follow_report 发送失败时 deliver 同一 op 只重试一次（:r1，隔 60s），送达最多一次 | 可用 | src/index.ts wakeTurn，src/deliver.ts deliver | test/index.test.ts（非句号文本的沉默轮消费唤醒且不重复唤醒、空轮仍失败退避、follow_report on a failed send retries once…），test/deliver.test.ts |

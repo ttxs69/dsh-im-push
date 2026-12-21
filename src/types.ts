@@ -107,3 +107,13 @@ export interface EventRecord {
   proof?: 'live' | 'log'
   level?: 'info' | 'warn' | 'error'
 }
+
+/** What the owner said about a job when they had it closed: it is handled, or its result was of no use. */
+export type JobFeedback = 'done' | 'useless'
+
+/** follow_cancel input: one job by number, or every job; what the owner said goes on the row. */
+export interface CancelInput {
+  n?: number
+  all?: boolean
+  feedback?: JobFeedback
+}

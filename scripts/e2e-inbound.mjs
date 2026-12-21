@@ -17,7 +17,7 @@
 //      im/before-send and is dropped there. follow_create is the session's first tool call (session log).
 //   2. the check output goes empty after the first run → no follow-wake, no turn (lastCheckReason=same).
 //   3. the check output changes → follow-wake → one turn → one outbound 「#n …」 push.
-//   4. the owner answers 「停」 → job closed, one reply 「已停 #n」, no dispatch-session turn.
+//   4. the owner answers 「都取消吧」 (no word list ever had it) → the dispatch session closes the job through follow_cancel, one reply.
 //   5. the same request from another user → no job (the admission rule names the owner only).
 //   Last: the whole run published exactly three messages, all to the owner (fake gateway REST, no time window).
 //
@@ -509,7 +509,7 @@ function usageTable(sessions) {
 }
 
 const DOT_ONLY = /^[.。．…]*$/
-const READBACK_RE = /^在盯：(.+)，每 (\d+) (分钟|小时)查一次\n现在：.+\n有动静会以「#(\d+)」开头发你。回「停」结束。$/
+const READBACK_RE = /^在盯：(.+)，每 (\d+) (分钟|小时)查一次\n现在：.+\n有动静会以「#(\d+)」开头发你。不想盯了直接说。$/
 
 const pluginEvents = () => readJsonl(PLUGIN_LOG)
 // What the scenarios found: job number and sessions, for the table and the report.
@@ -634,18 +634,18 @@ async function main() {
     ran3 = true
     }
 
-    // ---- Scenario 4: 「停」 → closed, one receipt, no dispatch turn ---------------------------------------------------
+    // ---- Scenario 4: the owner stops in words no word list had → the dispatch session reads it, follow_cancel closes the job, one reply -------
+    const STOP_TEXT = '都取消吧'
     const s4 = Date.now()
-    deliver(OWNER, '停')
-    const feedback = await waitFor(() => pluginEvents().find((e) => e.event === 'follow-feedback' && e.job === n && e.ts >= s4) ?? false, { timeoutMs: 120_000, label: 'scenario 4: follow-feedback', everyMs: 1000 })
-    await waitFor(() => sendsTo(OWNER, s4).length >= 1, { timeoutMs: 60_000, label: 'scenario 4: the receipt', everyMs: 1000 })
-    await sleep(30_000)
-    const ack = pluginEvents().find((e) => e.event === 'follow-feedback-ack' && e.ts >= s4)
+    deliver(OWNER, STOP_TEXT)
+    const cancel = await waitFor(() => pluginEvents().find((e) => e.event === 'follow-cancel' && e.job === n && e.ts >= s4) ?? false, { timeoutMs: 240_000, label: 'scenario 4: follow-cancel', everyMs: 1000 })
+    await waitFor(() => { const t = turnsOf(dispatchSession).filter((x) => x.ts >= s4); return t.length >= 1 && Date.now() - t.at(-1).ts > 8_000 ? t : false }, { timeoutMs: 240_000, label: 'scenario 4: the dispatch turn to end', everyMs: 2000 })
+    await waitFor(() => sendsTo(OWNER, s4).length >= 1, { timeoutMs: 60_000, label: 'scenario 4: the reply', everyMs: 1000 })
+    await sleep(10_000)
+    const turns4 = turnsOf(dispatchSession).filter((x) => x.ts >= s4)
     const out4 = sendsTo(OWNER, s4)
-    const turns4 = pluginEvents().filter((e) => e.event === 'turn' && e.ts >= s4)
-    const intercept = pluginEvents().find((e) => e.event === 'follow-feedback' && e.outcome === 'intercepted' && e.ts >= s4)
-    check('4', 'plugin', `「停」 closes job #${n} and answers 「已停 #${n}」 once`, jobOf(n)?.status === 'closed' && feedback.outcome === 'cancel' && out4.length === 1 && bodyText(out4[0]).trim() === `已停 #${n}` && ack?.outcome === 'confirmed', `status ${jobOf(n)?.status}; follow-feedback ${feedback.outcome}; ack ${ack?.outcome ?? 'none'}; outbound: ${out4.map((o) => JSON.stringify(bodyText(o))).join(' | ') || 'none'}`)
-    check('4', 'plugin', 'no dispatch-session turn for 「停」 (the im/message waterfall returned handled)', turns4.length === 0 && Boolean(intercept), `turn events since 「停」: ${turns4.length}; follow-feedback intercepted: ${Boolean(intercept)}`)
+    check('4', 'plugin', `「${STOP_TEXT}」 (no stop word) closes job #${n} through follow_cancel`, jobOf(n)?.status === 'closed' && typeof cancel.reason === 'string' && cancel.reason.startsWith('by-model'), )
+    check('4', 'plugin', `the owner gets one reply to 「${STOP_TEXT}」: one dispatch turn, one outbound, not held by the cooldown`, turns4.length === 1 && out4.length === 1 && bodyText(out4[0]).trim() !== '', )
 
     // ---- Scenario 5: another user cannot create a job --------------------------------------------------------------
     const s5 = Date.now()
@@ -659,10 +659,10 @@ async function main() {
 
     // ---- Last: the whole run's outbound traffic, no time window --------------------------------------------------------
     // The per-scenario rows sample their own window. This one counts everything the fake gateway was asked to publish: a
-    // retry, a digest or a second push that arrives late shows up here and nowhere else. Expected: read-back, push, receipt.
+    // retry, a digest or a second push that arrives late shows up here and nowhere else. Expected: read-back, push, reply.
     const every = GW.sends
     const judged = Boolean(ran3 && loneDot)
-    check('last', 'plugin', 'the whole run published exactly 3 messages, all to the owner (read-back, push, receipt)', judged ? every.length === 3 && every.every((s) => s.kind === 'users' && s.openid === OWNER) : null, judged ? `${every.length} message(s): ${every.map((s) => `${s.kind}:${s.openid} ${JSON.stringify(bodyText(s).slice(0, 40))}`).join(' | ') || 'none'}` : `not judged: ${ran3 ? 'the dispatch turn did not end with a lone dot' : 'scenario 3 did not run'}`)
+    check('last', 'plugin', 'the whole run published exactly 3 messages, all to the owner (read-back, push, reply)', judged ? every.length === 3 && every.every((s) => s.kind === 'users' && s.openid === OWNER) : null, judged ? `${every.length} message(s): ${every.map((s) => `${s.kind}:${s.openid} ${JSON.stringify(bodyText(s).slice(0, 40))}`).join(' | ') || 'none'}` : `not judged: ${ran3 ? 'the dispatch turn did not end with a lone dot' : 'scenario 3 did not run'}`)
 
     process.exitCode = await report()
   } catch (e) {

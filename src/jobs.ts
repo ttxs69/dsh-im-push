@@ -4,6 +4,7 @@ import { dateKey } from './quiet.ts'
 import { scrubReport } from './scrub.ts'
 import { assertInterpreterAllowed, describeFile, runScript, scriptIntegrity } from './script.ts'
 import { saveState } from './state.ts'
+import type { JobFeedback } from './types.ts'
 
 export type CheckReason = 'changed' | 'same' | 'baseline' | 'script-failed' | 'model' | 'quiet'
 
@@ -85,7 +86,8 @@ export interface Job {
   /** Consecutive failed checks or failed wake-ups; each one doubles the wait before the next check, up to MAX_BACKOFF_MS. */
   failures?: number
   result?: { at: number; text: string; pushKey?: string }
-  feedback?: { kind: FeedbackKind; at: number; messageKey: string }
+  /** What the owner said when the model closed it (follow_cancel feedback); rows closed before 0.3.6 may carry kind 'cancel' from the word list. */
+  feedback?: { kind: JobFeedback; at: number; messageKey: string }
 }
 
 export interface JobsFile {
@@ -392,25 +394,6 @@ export function fmtLocal(ms: number, timeZone?: string): string {
   } catch {
     return new Date(ms).toISOString()
   }
-}
-
-export type FeedbackKind = 'done' | 'useless' | 'cancel'
-
-/**
- * Feedback by the owner: 「做了 3」 / 「没用 2」 / 「别盯了 3」 / 「不盯 3」 / 「别盯 3 了」 / 「不要盯 3 了」 / 「取消 3」 / 「停 3」.
- * 了 may sit before or after the number; a stop with other words in it (「停一下」) is not feedback.
- */
-export const FEEDBACK_RE = /^(做了|没用|取消|(?:别|不|不要)盯了?|停)\s*(\d+)\s*了?$/
-/** Stop without a number: 「停」 / 「别盯了」 / 「不盯了」 / 「不要盯了」, possibly with punctuation. */
-const STOP_RE = /^(?:停|别盯了|不盯了|不要盯了)[。.!！\s]*$/
-
-/** `n` is absent for a stop that names no job: the caller picks it (the only job watched, or asks which). */
-export function parseFeedback(text: unknown): { kind: FeedbackKind; n: number } | { kind: 'cancel'; n?: undefined } | undefined {
-  if (typeof text !== 'string') return undefined
-  const trimmed = text.trim()
-  const m = FEEDBACK_RE.exec(trimmed)
-  if (!m) return STOP_RE.test(trimmed) ? { kind: 'cancel' } : undefined
-  return { kind: m[1] === '做了' ? 'done' : m[1] === '没用' ? 'useless' : 'cancel', n: Number(m[2]) }
 }
 
 /** Allocation: appends the row with the next number. */

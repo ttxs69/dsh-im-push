@@ -8,7 +8,7 @@ import { deliver, redact, type Emit } from './deliver.ts'
 import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
 import { dateKey, inQuiet, nextLocalMidnight, nextQuietEnd, parseQuietHours } from './quiet.ts'
 import {
-  type FeedbackKind, ANSWER_MAX, backoffMs, checksDirOf, failWake, ensureChecksDir, exhausted, jobForSession, loadJobs, fmtLocal, MAX_BACKOFF_MS, parseFeedback, saveJobs, type Job, type JobsFile } from './jobs.ts'
+  ANSWER_MAX, backoffMs, checksDirOf, failWake, ensureChecksDir, exhausted, jobForSession, loadJobs, fmtLocal, MAX_BACKOFF_MS, saveJobs, type Job, type JobsFile } from './jobs.ts'
 import { removeScript } from './script.ts'
 import { HELD_MAX, heldByOther, hostStartedAt, loadState, rollover, saveState } from './state.ts'
 import { TurnTracker } from './turn.ts'
@@ -26,8 +26,7 @@ export interface ContextLike {
   }
   get(name: string): any
   tools?: { register(tool: unknown): unknown }
-  /** `options.prepend` puts the listener at the head of a waterfall (cordis order). */
-  on(event: string, handler: (...args: any[]) => any, options?: { prepend?: boolean }): () => void
+  on(event: string, handler: (...args: any[]) => any): () => void
   effect(body: () => () => void): unknown
   logger?: { error(...args: unknown[]): void }
   config: RawConfig
@@ -56,8 +55,6 @@ export function targetsPreset(task: any, presets: readonly string[], sessions: r
 }
 
 const SESSIONS_MAX = 50
-/** The chat drains one message at a time: the waterfall never waits longer than this for a receipt. */
-const ACK_WAIT_MS = 5_000
 
 /** Every active task, following the host's page cursor (single page cap is 500). */
 async function listAll(schedule: any): Promise<any[]> {
@@ -206,6 +203,14 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     if (imSeen.size >= 50) imSeen.delete(imSeen.keys().next().value as string)
     imSeen.set(sessionId, { data, at: now() })
   }
+  // When each session's current turn started (turn/start), to tell the turn the owner's message opened from a later one.
+  const turnStarted = new Map<string, number>()
+  /** True when the latest IM message seen on the session is the owner's and arrived inside its current turn. */
+  const ownerAsked = (sessionId: string): boolean => {
+    const seen = imSeen.get(sessionId)
+    const started = turnStarted.get(sessionId)
+    return seen !== undefined && started !== undefined && seen.at >= started && imChatHeader(seen.data?.content)?.key === key
+  }
   type Proof = { ok: true; origin: { chat: string; messageKey: string; at: number; text: string } } | { ok: false; reason: string }
   const prove = (data: any): Proof => {
     if (data?.source?.kind !== 'im') return refuse(`这轮输入不是 IM 消息（来源 ${JSON.stringify(data?.source ?? null).slice(0, 60)}）`)
@@ -269,7 +274,6 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   const key = chatKey(config.bot, config.ownerOpenId)
   /** Text of the owner's last message: the follow tools record it as a job's origin. */
   let inboundText = ''
-    let feedbackAck: { key: string; ack: Promise<boolean> } | undefined
   let timerRunning = (): boolean => false
 
   /** Passive replies are allowed only inside the platform window after the owner's last message (QQ: 60 min, 4 replies). */
@@ -596,7 +600,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     }
     // Not forced here: the owner's message itself triggers the passive digest (im/stored); a turn only follows the clock.
     releaseHeld()
-    const decision = decide({ ...gateInput(outcome.text, outcome.sessionId, outcome.turn, paid), outcome })
+    // The owner's own message started this turn: its text is the answer they asked for, not an unprompted push, so the cooldown does not hold it.
+    const decision = decide({ ...gateInput(outcome.text, outcome.sessionId, outcome.turn, paid), outcome, requested: ownerAsked(outcome.sessionId) })
     dispatch(decision, outcome, quoteFor())
   }
 
@@ -638,23 +643,10 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     emit({ ts: now(), event: 'follow-wake', job: job.n, session: outcome.sessionId, turn: outcome.turn, outcome: 'failed', reason, failures: job.failures, next: job.nextCheckAt, level: 'error' })
   }
 
-  /** Close a job the owner is done with, whatever the close reason: its script goes the same way. */
-  const closeByFeedback = (job: Job, feedback: { kind: FeedbackKind }, messageKey: string): void => {
-    job.feedback = { kind: feedback.kind, at: now(), messageKey }
-    job.status = 'closed'
-    job.nextCheckAt = undefined
-    delete job.pendingWake
-    try {
-      removeScript(checks, job.n)
-    } catch (e) {
-      emit({ ts: now(), event: 'error', job: job.n, reason: `feedback-remove-script: ${redact(String((e as Error)?.message ?? e))}`, level: 'warn' })
-    }
-    saveJobsNow()
-  }
-
   ctx.effect(() => {
     const offEvent = ctx.on('session/event', (session: any, event: any) => {
       try {
+        if (event?.type === 'turn/start' && typeof session?.id === 'string') turnStarted.set(session.id, now())
         if (event?.type === 'user/message' && event?.data?.source?.kind === 'im') rememberIm(session?.id, event.data)
         const outcome = tracker.observe(session, event)
         if (outcome) handle(outcome)
@@ -677,56 +669,12 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       return next()
     })
     const offDisposed = ctx.on('session/disposed', (session: any) => tracker.forget(session?.id))
-    // 「做了 n」 is answered by the im/stored receipt; the dispatch session spends no turn on it when that receipt went out.
-    const offMessage = ctx.on('im/message', async (event: any, next: () => Promise<unknown>) => {
-      const message = event?.message
-      const pending = feedbackAck
-      feedbackAck = undefined
-      const own = message?.chat?.key === key && message?.sender?.id === config.ownerOpenId && !message?.sender?.self
-      // A pump after a reload or a failed first dispatch does not emit im/stored again: recognise the message by the job it closed.
-      if (own && !pending && jobs.jobs.some((j: any) => j.feedback?.messageKey === message.key)) {
-        emit({ ts: now(), event: 'follow-feedback', outcome: 'intercepted', job: jobs.jobs.find((j: any) => j.feedback?.messageKey === message.key)?.n })
-        return { kind: 'handled', by: 'im-push' }
-      }
-      // The chat drains one message at a time: wait at most ACK_WAIT_MS for the receipt, never the 60s retry inside deliver.
-      const acked = own && pending && message.key === pending.key && (await Promise.race([pending.ack, new Promise<false>((r) => setTimeout(() => r(false), ACK_WAIT_MS))]))
-      if (acked) {
-        const job = jobs.jobs.find((j: any) => j.feedback?.messageKey === message.key)
-        emit({ ts: now(), event: 'follow-feedback', outcome: 'intercepted', job: job?.n })
-        return { kind: 'handled', by: 'im-push' }
-      }
-      // No receipt (gate, refusal, failure): the message goes on, so the owner still gets an answer from the session.
-      return next()
-    }, { prepend: true })
     const offStored = ctx.on('im/stored', (message: any) => {
       try {
         if (message?.chat?.key !== key || message?.sender?.self || message?.sender?.id !== config.ownerOpenId) return
         state.boundTo = key
         if (typeof message.key === 'string') state.inbound = { key: message.key, at: now() }
         if (typeof message.text === 'string') inboundText = message.text.slice(0, 500)
-        // 「做了 n」 / 「没用 n」 / 「停 n」 close that job and answer through the gate. 「停」 / 「别盯了」 without a number
-        // (DESIGN-v3 §2.3) closes the only watched job; with several the reply names them; with none it says so.
-        const parsed = typeof message.text === 'string' ? parseFeedback(message.text) : undefined
-        const watching = jobs.jobs.filter((j) => j.status === 'active')
-        const feedback = parsed && parsed.n === undefined && watching.length === 1 ? { ...parsed, n: watching[0]!.n } : parsed
-        const job = feedback?.n === undefined ? undefined : jobs.jobs.find((j) => j.n === feedback.n && j.status !== 'closed')
-        const closed = feedback?.n === undefined ? undefined : jobs.jobs.find((j) => j.n === feedback.n && j.status === 'closed')
-        const quote = typeof message.key === 'string' && message.key !== '' ? message.key : undefined
-        if (feedback && quote) {
-          if (feedbackAck) void feedbackAck.ack
-          // The operation id carries the time: a second feedback on the same job must not replay or conflict with the first receipt.
-          const op = `feedback:${feedback.n ?? 'all'}:${now()}`
-          let receipt: string
-          if (job) {
-            closeByFeedback(job, feedback, message.key)
-            receipt = feedback.kind === 'done' ? `已记下：跟进任务 #${job.n} 做完了` : feedback.kind === 'useless' ? `已记下：跟进任务 #${job.n} 的结果没用` : `已停 #${job.n}`
-          } else if (feedback.n === undefined) {
-            receipt = watching.length > 1 ? `在盯的有 ${watching.map((j) => '#' + j.n).join(' ')}，回「停 ${watching[0]!.n}」` : '现在没有在盯的任务'
-          } else receipt = closed ? `#${feedback.n} 已经关闭了` : `没有 #${feedback.n}`
-          emit({ ts: now(), event: 'follow-feedback', job: job?.n ?? feedback.n, outcome: job ? feedback.kind : feedback.n === undefined ? 'unnumbered' : closed ? 'closed' : 'unknown', level: job ? 'info' : 'warn' })
-          feedbackAck = { key: message.key, ack: send(op, receipt, undefined, undefined, quote, job?.n) }
-          feedbackAck.ack.then((ok) => emit({ ts: now(), event: 'follow-feedback-ack', job: job?.n, outcome: ok ? 'confirmed' : 'failed', level: ok ? 'info' : 'error' }))
-        }
         onRollover()
         if (state.circuitOpenAt === undefined) {
           save()
@@ -794,7 +742,6 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       }
       offEvent()
       offTurnText()
-      offMessage()
     offStored()
       offDisposed()
       for (const wake of sleepers) wake()

@@ -103,6 +103,30 @@ test('binding is to the configured recipient: a second push inside cooldown is h
   assert.equal(h.sent.length, 1)
 })
 
+test('a turn the owner\'s own message opened is sent inside the cooldown; a later turn of the same session without a new message is still held', async (t) => {
+  const h = host(t, {})
+  const ownerWrites = (sessionId: string, text: string) => {
+    h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random(), text })
+    h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'turn/start', data: { turn: 1 } })
+    h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'user/message', data: { source: { kind: 'im' }, content: [{ type: 'text', text: '<im-chat key="stub:1|user:owner" source="stub" type="direct" />\n<im-message>' + text + '</im-message>' }] } })
+  }
+  const endTurn = (sessionId: string, text: string) => {
+    h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] }, usage: { inputTokens: 500 } } })
+    h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  }
+  ownerWrites('s1', '盯着 CI')
+  endTurn('s1', 'first push')
+  await new Promise((r) => setTimeout(r, 10))
+  ownerWrites('s1', '都取消吧')
+  endTurn('s1', '都关了')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.deepEqual([h.sent.length, h.sent.at(-1)?.text], [2, '都关了'], 'the answer to the owner goes out although the first push is seconds old')
+  assert.equal(h.log().some((l: any) => l.event === 'hold' && l.reason === 'cooldown'), false)
+  // The same session, a new turn nobody asked for: back under the cooldown.
+  h.turn('s1', 'still here')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.deepEqual([h.sent.length, h.log().at(-1)?.event, h.log().at(-1)?.reason], [2, 'hold', 'cooldown'])
+})
 test('circuit close resumes the tasks the circuit paused', async (t) => {
   const h = host(t, { cooldownMinutes: 0 }, [{ id: 'sched-1', target: { kind: 'new_once', create: { agentPreset: 'p' } } }, { id: 'sched-2', target: { kind: 'session', sessionId: 'nope' } }])
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
@@ -248,36 +272,6 @@ test('held content survives a failed digest; an owner message releases it as a p
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(h.state().held.length, 1, 'uncertain is not retried either')
-})
-
-test('「做了 n」 settles in the im/message waterfall; other messages fall through to the dispatcher', async (t) => {
-  const h = host(t, {})
-  const owner = (key: string, text: string) => ({ chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key, text })
-  h.emit('im/stored', owner('m-fb', '做了 7'))
-  const waterfall = h.handlers.get('im/message')!
-  let next = 0
-  const through = () => { next++; return Promise.resolve({ kind: 'ignored' }) }
-  assert.deepEqual(await waterfall({ message: owner('m-fb', '做了 7') }, through), { kind: 'handled', by: 'im-push' }, 'the feedback message is answered once, by im/stored')
-  assert.equal(next, 0)
-  assert.deepEqual(await waterfall({ message: owner('m-other', '帮我看下这个') }, through), { kind: 'ignored' }, 'everything else reaches the dispatch session')
-  assert.equal(next, 1)
-  assert.deepEqual(await waterfall({ message: owner('m-fb', '做了 7') }, through), { kind: 'ignored' }, 'an unknown number is not intercepted twice')
-  assert.equal(next, 2)
-  // No receipt (the gate held or refused it): the message goes on to the session.
-  h.sendFails('failed')
-  h.emit('im/stored', owner('m-fb3', '做了 7'))
-  assert.deepEqual(await waterfall({ message: owner('m-fb3', '做了 7') }, through), { kind: 'ignored' }, 'nothing was answered, so the session answers')
-  assert.equal(next, 3)
-})
-
-test('a feedback message pumped again after a reload is recognised by the job it closed', async (t) => {
-  const h = host(t, {}, [], (home) => { mkdirSync(join(home, 'im-push'), { recursive: true }); writeFileSync(join(home, 'im-push', 'jobs.json'), JSON.stringify({ version: 1, nextN: 2, jobs: [{ n: 1, status: 'closed', origin: { chat: 'stub:1|user:owner', messageKey: 'm-0', text: 'w', at: 1 }, watch: 'w', check: { kind: 'model', question: 'q' }, everyMinutes: 30, end: { kind: 'result' }, createdAt: 1, feedback: { kind: 'done', at: 2, messageKey: 'm-red' } }] })) })
-  const waterfall = h.handlers.get('im/message')!
-  let next = 0
-  const through = () => { next++; return Promise.resolve({ kind: 'ignored' }) }
-  assert.deepEqual(await waterfall({ message: { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-red', text: '做了 1' } }, through), { kind: 'handled', by: 'im-push' })
-  assert.deepEqual(await waterfall({ message: { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-other', text: '做了 1' } }, through), { kind: 'ignored' }, 'a new message with the same words is not the closed one')
-  assert.equal(next, 1)
 })
 
 test('a spent push limit blocks the check timer itself: no script run, no wake', async (t) => {
@@ -504,47 +498,6 @@ test('a wake turn that ends in a full stop clears the wake and pushes nothing; a
   assert.deepEqual([h.log().at(-1)?.event, h.log().at(-1)?.reason, h.log().at(-1)?.job], ['skip', 'follow-not-wake', 1])
 })
 
-test('a cancel feedback closes the job, drops the wake and answers 「已停 #n」', async (t) => {
-  const h = host(t, {}, [], (home) => writeJobs(home, [row(1, { pendingWake: { at: Date.now(), reason: 'changed' } })]))
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-stop', text: '别盯了 1' })
-  await new Promise((r) => setTimeout(r, 20))
-  assert.equal(jobRow(h, 1).status, 'closed')
-  assert.equal(jobRow(h, 1).pendingWake, undefined)
-  assert.equal(h.sent.at(-1)?.text, '已停 #1')
-})
-
-test('a stop without a number closes the only watched job; with several watched it asks which; with none it says so', async (t) => {
-  const one = host(t, {}, [], (home) => writeJobs(home, [row(1)]))
-  one.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-a', text: '停' })
-  await new Promise((r) => setTimeout(r, 20))
-  assert.deepEqual([jobRow(one, 1).status, one.sent.at(-1)?.text], ['closed', '已停 #1'])
-  const h = host(t, {}, [], (home) => writeJobs(home, [row(1), row(2)]))
-  const owner = (key: string, text: string) => ({ chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key, text })
-  const waterfall = h.handlers.get('im/message')!
-  const through = () => Promise.resolve({ kind: 'ignored' })
-  h.emit('im/stored', owner('m-b', '别盯了'))
-  assert.deepEqual(await waterfall({ message: owner('m-b', '别盯了') }, through), { kind: 'handled', by: 'im-push' })
-  assert.deepEqual([h.sent.at(-1)?.text, jobRow(h, 1).status, jobRow(h, 2).status], ['在盯的有 #1 #2，回「停 1」', 'active', 'active'], 'two watched: nothing closes')
-  for (const [text, receipt] of [['停 2', '已停 #2'], ['不盯了 1', '已停 #1'], ['不要盯了 1', '#1 已经关闭了'], ['停 1', '#1 已经关闭了'], ['别盯了 2', '#2 已经关闭了']] as [string, string][]) {
-    h.emit('im/stored', owner('m-' + text, text))
-    assert.deepEqual(await waterfall({ message: owner('m-' + text, text) }, through), { kind: 'handled', by: 'im-push' }, text)
-    assert.equal(h.sent.at(-1)?.text, receipt, text)
-  }
-  assert.deepEqual([jobRow(h, 1).status, jobRow(h, 2).status], ['closed', 'closed'])
-  const live = host(t, {}, [], (home) => writeJobs(home, [row(1), row(2)]))
-  for (const [text, receipt] of [['做了 1', '已记下：跟进任务 #1 做完了'], ['没用 2', '已记下：跟进任务 #2 的结果没用']] as [string, string][]) {
-    live.emit('im/stored', owner('m-' + text, text))
-    assert.equal(live.sent.at(-1)?.text, receipt, text)
-  }
-  const gone = host(t, {}, [], (home) => writeJobs(home, [row(1, { status: 'closed' })]))
-  gone.emit('im/stored', owner('m-c', '停 1'))
-  await new Promise((r) => setTimeout(r, 20))
-  assert.equal(gone.sent.at(-1)?.text, '#1 已经关闭了')
-  gone.emit('im/stored', owner('m-d', '停'))
-  await new Promise((r) => setTimeout(r, 20))
-  assert.equal(gone.sent.at(-1)?.text, '现在没有在盯的任务')
-})
-
 /** w2-tools lands follow_report and the first-report tick; until then these two sit out. */
 /** t.skip does not stop the test: callers return when this is undefined. */
 const needsW2 = (h: ReturnType<typeof host>, t: { skip(reason: string): void }) => {
@@ -656,25 +609,6 @@ test('a new day logs one follow-check line per job with what yesterday cost, the
   assert.equal(jobRow(h, 1).day, undefined)
 })
 
-test('closing a job by feedback removes its check script; a directory under the script name is left alone and the close still happens', async (t) => {
-  const script = { kind: 'script', path: 'job-1.run', sha256: '', interpreter: '/bin/sh' }
-  const h = host(t, {}, [], (home) => {
-    writeJobs(home, [row(1, { check: script }), row(2, { check: { ...script, path: 'job-2.run' } })], 3)
-    mkdirSync(join(home, 'im-push', 'checks'), { recursive: true })
-    writeFileSync(join(home, 'im-push', 'checks', 'job-1.run'), '#!/bin/sh\n', { mode: 0o700 })
-    // A directory where the script should be: not a script, so it is not removed and the close does not fail.
-    mkdirSync(join(home, 'im-push', 'checks', 'job-2.run'))
-  })
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-done', text: '做了 1' })
-  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-stop', text: '别盯了 2' })
-  await new Promise((r) => setTimeout(r, 20))
-  assert.deepEqual([jobRow(h, 1).status, jobRow(h, 2).status], ['closed', 'closed'])
-  assert.throws(() => statSync(join(process.env.DSH_HOME!, 'im-push', 'checks', 'job-1.run')))
-  assert.ok(statSync(join(process.env.DSH_HOME!, 'im-push', 'checks', 'job-2.run')).isDirectory(), 'the directory is not ours to remove')
-  assert.equal(h.log().some((l: any) => l.event === 'error' && l.job === 2), false, 'nothing to log')
-  assert.ok(h.log().some((l: any) => l.event === 'follow-feedback' && l.job === 2 && l.outcome === 'cancel'), 'the close itself is not disturbed')
-})
-
 test('follow_create tells the owner itself in one message: what is watched, what the first check said, how to stop; no session, no turn', async (t) => {
   const h = host(t, {})
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-1', text: '盯一下 CI' })
@@ -685,7 +619,7 @@ test('follow_create tells the owner itself in one message: what is watched, what
   assert.equal(h.log().find((l: any) => l.event === 'follow-create' && l.outcome === 'ok')?.proof, 'log', 'no live record: the session log proved the owner, and the event says so')
   assert.ok(String(c.op).startsWith('follow-create:1:'), 'its own operation id, not a push of the first report')
   assert.deepEqual([c.key, c.quote], ['stub:1|user:owner', 'm-1'], 'a passive reply to the request')
-  assert.deepEqual(String(c.text).split('\n'), ['在盯：CI，每 30 分钟看一次', '现在：还没有可报的', '有动静会以「#1」开头发你。回「停」结束。'], '§2.1 read-back')
+  assert.deepEqual(String(c.text).split('\n'), ['在盯：CI，每 30 分钟看一次', '现在：还没有可报的', '有动静会以「#1」开头发你。不想盯了直接说。'], '§2.1 read-back')
   assert.equal(h.creates.length, 0, 'no session is made at create time: the first wake makes it')
   assert.equal(jobRow(h, 1).sessionId, undefined)
 })
