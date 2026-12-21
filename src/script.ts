@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
+import { statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { BASELINE_CHARS, CHECK_TIMEOUT_MS, CREATE_CHECK_TIMEOUT_MS, resolveCheckPath, type Check } from './jobs.ts'
@@ -10,13 +11,54 @@ export const SCRIPT_EXTENSIONS = ['run', 'mjs', 'cjs', 'py'] as const
 
 /**
  * File name of job n's script inside the checks directory, by interpreter family. node execs a file by its extension (`.run`
- * is ERR_UNKNOWN_FILE_EXTENSION): a static `import`, `import.meta` or `export` lands as .mjs, anything else (require, dynamic
+ * is ERR_UNKNOWN_FILE_EXTENSION): a static `import`, `import.meta`, `export` or top-level `await` lands as .mjs, anything else (require, dynamic
  * import()) as .cjs. python lands as .py. The shells keep .run.
  */
 export function scriptFile(n: number, interpreter: string, source: string): string {
   const family = syntaxInterpreter(interpreter)
-  const ext = family === 'node' ? (/\bimport(?=[\s{['"]|\.meta\b)|^\s*export\b/m.test(source) ? 'mjs' : 'cjs') : family === 'python3' ? 'py' : 'run'
+  const ext = family === 'node' ? (isEsm(source) ? 'mjs' : 'cjs') : family === 'python3' ? 'py' : 'run'
   return `job-${n}.${ext}`
+}
+
+/**
+ * Whether node runs this source as an ES module: a static import, import.meta or export; or an `await` anywhere in a source that never
+ * calls require or touches module/exports (top-level await is ESM, and in CommonJS `await` is only ever an identifier). Judged on the
+ * source with comments and string literals blanked, since a require script may well say "import failed" or carry a commented-out import.
+ */
+export function isEsm(source: string): boolean {
+  const code = blankStringsAndComments(source)
+  const esmSyntax = /^\s*import(?![ \t]*\()/m.test(code) || /\bimport\.meta\b/.test(code) || /^\s*export\b/m.test(code)
+  const cjsSyntax = /\brequire\s*\(|^\s*(?:module|exports)\b/m.test(code)
+  return esmSyntax || (/\bawait\b/.test(code) && !cjsSyntax)
+}
+
+/** The source with comments and string/template literals replaced by spaces, line breaks kept. */
+function blankStringsAndComments(source: string): string {
+  let out = ''
+  let i = 0
+  const blank = (end: number): void => {
+    out += source.slice(i, end).replace(/[^\n]/g, ' ')
+    i = end
+  }
+  while (i < source.length) {
+    const c = source[i]
+    const next = source[i + 1]
+    if (c === '/' && next === '/') {
+      const end = source.indexOf('\n', i)
+      blank(end < 0 ? source.length : end)
+    } else if (c === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2)
+      blank(end < 0 ? source.length : end + 2)
+    } else if (c === '"' || c === "'" || c === '`') {
+      let j = i + 1
+      while (j < source.length && source[j] !== c) j += source[j] === '\\' ? 2 : 1
+      blank(Math.min(j + 1, source.length))
+    } else {
+      out += c
+      i++
+    }
+  }
+  return out
 }
 
 /** Directory prefixes an interpreter may live in once followed. Anything else (a repo's venv, node_modules) is refused. */
@@ -92,13 +134,18 @@ export function writeScript(dir: string, n: number, source: string, opts: { args
   return emptyNote === undefined ? script : { ...script, emptyNote }
 }
 
-/** Remove job n's script under every extension it may have landed with; a file that is already gone is fine. */
+/**
+ * Remove job n's script under every extension it may have landed with. Never throws: a file that is already gone, a directory
+ * under the name, or an unlink the OS refuses is left alone, since callers run this on the close and rollback paths.
+ */
 export function removeScript(dir: string, n: number): void {
   for (const ext of SCRIPT_EXTENSIONS) {
     try {
-      unlinkSync(resolveCheckPath(`job-${n}.${ext}`, dir))
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+      const file = resolveCheckPath(`job-${n}.${ext}`, dir)
+      if (statSync(file, { throwIfNoEntry: false })?.isDirectory()) continue
+      unlinkSync(file)
+    } catch {
+      // Not ours to remove, or already gone.
     }
   }
 }
@@ -149,13 +196,8 @@ export function syntaxCheck(interpreter: string, file: string, opts: { timeoutMs
       clearTimeout(timer)
       resolve(r)
     }
-    let child: ReturnType<typeof spawn>
-    try {
-      child = spawn(interpreter, argv.map((a) => (a === FILE ? file : a)), { detached: true, stdio: ['ignore', 'ignore', 'pipe'], env: { ...scriptEnv(), PYTHONDONTWRITEBYTECODE: '1' }, cwd: '/' })
-    } catch (e) {
-      return resolve({ ok: false, kind: 'spawn', error: String((e as Error)?.message ?? e) })
-    }
     let timedOut = false
+    let child: ReturnType<typeof spawn>
     const timer = setTimeout(() => {
       timedOut = true
       try { process.kill(-child.pid!, 'SIGKILL') } catch { child.kill('SIGKILL') }
@@ -163,7 +205,12 @@ export function syntaxCheck(interpreter: string, file: string, opts: { timeoutMs
     // {stdin}: the gate does not depend on the extension a script lands with; node reads the bytes and detects CommonJS or
     // an ESM module itself. The run execs the landed file by its shebang (scriptFile picks the extension node accepts).
     const stdin = argv.includes(STDIN)
-    child = spawn(interpreter, argv.map((x) => (x === FILE ? file : x === STDIN ? '/dev/stdin' : x)), { detached: true, stdio: [stdin ? openSync(file, 'r') : 'ignore', 'ignore', 'pipe'], env: { ...scriptEnv(), PYTHONDONTWRITEBYTECODE: '1' }, cwd: '/' })
+    try {
+      child = spawn(interpreter, argv.map((x) => (x === FILE ? file : x === STDIN ? '/dev/stdin' : x)), { detached: true, stdio: [stdin ? openSync(file, 'r') : 'ignore', 'ignore', 'pipe'], env: { ...scriptEnv(), PYTHONDONTWRITEBYTECODE: '1' }, cwd: '/' })
+    } catch (e) {
+      clearTimeout(timer)
+      return resolve({ ok: false, kind: 'spawn', error: String((e as Error)?.message ?? e) })
+    }
     timer.unref?.()
     child.stderr!.on('data', (d: Buffer) => { bytes += d.length; if (bytes <= SYNTAX_OUTPUT_MAX) chunks.push(d.toString('utf8')) })
     child.on('error', (e) => finish({ ok: false, kind: 'spawn', error: String(e.message) }))

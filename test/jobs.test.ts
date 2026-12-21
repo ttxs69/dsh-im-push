@@ -208,7 +208,7 @@ test('a script edited after landing is not run: the check fails with that one re
   assert.equal(out.output, undefined)
 })
 
-test('a row written before extensions followed the interpreter still runs its job-<n>.run file; a node row runs the file its row names', async (t) => {
+test('an old shell row (path job-<n>.run, a real #!/bin/sh) still runs; a node row runs the file its row names', async (t) => {
   const h = home(t)
   const state = join(h.dir, 'state.txt')
   writeFileSync(state, 'v1')
@@ -227,6 +227,10 @@ test('a row written before extensions followed the interpreter still runs its jo
   writeFileSync(state, 'v3')
   const out = await checkJob(j, h.checks, 0)
   assert.deepEqual([out.reason, out.output, out.error], ['changed', 'v3', undefined], 'the run is the file the row names, by its shebang')
+  // A node script edited after landing is refused before node sees it, the same as a shell script.
+  writeFileSync(join(h.checks, 'job-2.mjs'), readFileSync(join(h.checks, 'job-2.mjs'), 'utf8') + '// edited\n')
+  const edited = await checkJob(j, h.checks, 0)
+  assert.deepEqual([edited.reason, edited.error, edited.output], ['script-failed', 'script modified since creation', undefined])
 })
 
 test('checkJob scrubs script output and error text before truncating and names the rules that hit', async (t) => {

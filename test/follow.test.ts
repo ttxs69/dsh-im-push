@@ -85,6 +85,20 @@ function host(t: { after(f: () => void): void }, over: Partial<PushConfig> = {})
 
 const createArgs = { watch: '构建有没有失败', goal: '构建通过且测试全绿', check: MODEL_CHECK, everyMinutes: 30, notify: RULES }
 
+test('the follow-create ok event carries the proof the caller verdict was built on, and nothing else does', async (t) => {
+  const h = host(t)
+  const ok = () => h.events.filter((e) => e.event === 'follow-create' && e.outcome === 'ok')
+  assert.equal((await h.create()).ok, true)
+  assert.equal(ok().length, 1)
+  assert.equal('proof' in ok()[0]!, false, 'a caller verdict without proof adds no field')
+  const live = h.deps.caller
+  h.deps.caller = (exec) => ({ ...(live(exec) as { ok: true; origin: Job['origin'] }), proof: 'live' })
+  assert.equal((await h.create()).ok, true)
+  h.deps.caller = (exec) => ({ ...(live(exec) as { ok: true; origin: Job['origin'] }), proof: 'log' })
+  assert.equal((await h.create()).ok, true)
+  assert.deepEqual(ok().map((e) => e.proof), [undefined, 'live', 'log'])
+})
+
 test('follow_create runs the check once, tells the owner itself, creates no session and spends no turn', async (t) => {
   const h = host(t)
   const out = await h.create()
@@ -171,7 +185,7 @@ test('bad arguments fail the creation with the model-facing message and store no
   }
   assert.deepEqual(h.jobs, { version: 2, nextN: 1, jobs: [] })
   assert.equal(h.creates.length, 0)
-  assert.equal(existsSync(join(h.checksDir, 'job-1.run')), false)
+  assert.deepEqual(readdirSync(h.checksDir), [], 'no script landed under any extension')
   assert.equal(h.events.filter((e) => e.event === 'follow-create' && e.outcome === 'failed').length, bad.length, 'one event per failure')
 })
 

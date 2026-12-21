@@ -29,13 +29,18 @@ const PY3 = '/opt/homebrew/bin/python3'
 const NODE = realpathSync(process.execPath)
 const ESM = 'import { readFileSync } from "node:fs"; process.stdout.write(readFileSync(process.argv[2], "utf8"))'
 const CJS = 'process.stdout.write(require("node:fs").readFileSync(process.argv[2], "utf8"))'
+/** A require script that says import in the ways a model actually writes: an error text, a commented-out import, a dynamic import. */
+const CJS_MENTIONING_IMPORT = 'const r = require("node:child_process"); // import x from y\nconsole.error("import failed: " + 1); const load = (p) => import(p)'
 
 test('the landed extension follows the interpreter: node ESM .mjs, node CommonJS .cjs, python .py, the shells .run', () => {
-  assert.deepEqual(
-    [['/bin/bash', ''], ['/bin/sh', ''], ['/bin/zsh', ''], [NODE, ESM], [NODE, CJS], [NODE, 'const url = import.meta.url'], [NODE, 'const load = (p) => import(p); ' + CJS], [PY3, 'print(1)'], ['/usr/bin/python3.12', ''], ['/bin/cat', '']].map(([i, s]) => scriptFile(4, i, s)),
-    ['job-4.run', 'job-4.run', 'job-4.run', 'job-4.mjs', 'job-4.cjs', 'job-4.mjs', 'job-4.cjs', 'job-4.py', 'job-4.py', 'job-4.run'],
-    'dynamic import() is valid CommonJS; import.meta is not'
-  )
+  const cases: [string, string, string][] = [
+    ['/bin/bash', '', 'run'], ['/bin/sh', '', 'run'], ['/bin/zsh', '', 'run'],
+    [NODE, ESM, 'mjs'], [NODE, CJS, 'cjs'], [NODE, 'const url = import.meta.url', 'mjs'], [NODE, 'const load = (p) => import(p); ' + CJS, 'cjs'],
+    [NODE, 'export const a = 1', 'mjs'], [NODE, 'const fs = await import("node:fs"); process.stdout.write("x")', 'mjs'],
+    [NODE, CJS_MENTIONING_IMPORT, 'cjs'], [NODE, '/* import a from b */\n' + CJS, 'cjs'], [NODE, 'console.log(`\nimport x from y\n`); require("node:fs")', 'cjs'],
+    [PY3, 'print(1)', 'py'], ['/usr/bin/python3.12', '', 'py'], ['/bin/cat', '', 'run'],
+  ]
+  assert.deepEqual(cases.map(([i, s]) => scriptFile(4, i, s)), cases.map(([, , ext]) => 'job-4.' + ext), 'ESM by import, import.meta or export outside comments and strings, or by await in a source with no require; dynamic import() is CommonJS')
 })
 
 test('a node script lands with an extension node execs, replaces a leftover of its number under any extension, and runs', async (t) => {
@@ -171,6 +176,20 @@ test('integrity: an edit after landing, or a swapped interpreter, fails the run 
   writeFileSync(join(h.checks, 'job-1.run'), '#!/bin/sh\necho one\n')
   const moved = { ...(check as Extract<typeof check, { kind: 'script' }>), interpreter: '/bin/bash' }
   assert.equal(scriptIntegrity(moved, h.checks), 'interpreter changed since creation')
+  // The same for a node script: the row names job-1.mjs, so the landed file is compared, whatever its extension.
+  const node = writeScript(h.checks, 1, '#!' + NODE + '\n' + ESM + '\n')
+  assert.equal(scriptIntegrity(node, h.checks), undefined)
+  writeFileSync(join(h.checks, 'job-1.mjs'), '#!' + NODE + '\n' + ESM + '\n// touched\n')
+  assert.equal(scriptIntegrity(node, h.checks), 'script modified since creation')
+})
+
+test('removeScript leaves a directory under the job name alone and never throws', (t) => {
+  const h = home(t)
+  mkdirSync(join(h.checks, 'job-2.mjs'))
+  writeFileSync(join(h.checks, 'job-2.cjs'), '#!/bin/sh\n')
+  assert.doesNotThrow(() => removeScript(h.checks, 2))
+  assert.deepEqual(readdirSync(h.checks), ['job-2.mjs'], 'the file is gone, the directory stays')
+  assert.doesNotThrow(() => removeScript(join(h.dir, 'missing'), 2), 'a checks directory that is not there')
 })
 
 test('the script env is PATH, HOME, LANG and git hardening; nothing else from the host', (t) => {

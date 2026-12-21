@@ -656,13 +656,13 @@ test('a new day logs one follow-check line per job with what yesterday cost, the
   assert.equal(jobRow(h, 1).day, undefined)
 })
 
-test('closing a job by feedback removes its check script; a script that will not go is logged, not thrown', async (t) => {
+test('closing a job by feedback removes its check script; a directory under the script name is left alone and the close still happens', async (t) => {
   const script = { kind: 'script', path: 'job-1.run', sha256: '', interpreter: '/bin/sh' }
   const h = host(t, {}, [], (home) => {
     writeJobs(home, [row(1, { check: script }), row(2, { check: { ...script, path: 'job-2.run' } })], 3)
     mkdirSync(join(home, 'im-push', 'checks'), { recursive: true })
     writeFileSync(join(home, 'im-push', 'checks', 'job-1.run'), '#!/bin/sh\n', { mode: 0o700 })
-    // A directory where the script should be: unlink refuses it.
+    // A directory where the script should be: not a script, so it is not removed and the close does not fail.
     mkdirSync(join(home, 'im-push', 'checks', 'job-2.run'))
   })
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-done', text: '做了 1' })
@@ -670,7 +670,8 @@ test('closing a job by feedback removes its check script; a script that will not
   await new Promise((r) => setTimeout(r, 20))
   assert.deepEqual([jobRow(h, 1).status, jobRow(h, 2).status], ['closed', 'closed'])
   assert.throws(() => statSync(join(process.env.DSH_HOME!, 'im-push', 'checks', 'job-1.run')))
-  assert.ok(h.log().some((l: any) => l.event === 'error' && l.job === 2 && String(l.reason).startsWith('feedback-remove-script:')), 'the refusal is logged')
+  assert.ok(statSync(join(process.env.DSH_HOME!, 'im-push', 'checks', 'job-2.run')).isDirectory(), 'the directory is not ours to remove')
+  assert.equal(h.log().some((l: any) => l.event === 'error' && l.job === 2), false, 'nothing to log')
   assert.ok(h.log().some((l: any) => l.event === 'follow-feedback' && l.job === 2 && l.outcome === 'cancel'), 'the close itself is not disturbed')
 })
 
