@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { test } from 'node:test'
-import { GIT_PINNED, SCRIPT_PATH, jobScriptPath, parseShebang, realInterpreter, removeScript, runScript, scriptEnv, scriptIntegrity, sha256Of, syntaxCheck, syntaxInterpreter, writeScript } from '../src/script.ts'
+import { GIT_PINNED, SCRIPT_PATH, jobScriptPath, parseShebang, realInterpreter, removeScript, runScript, scriptEnv, scriptIntegrity, sha256Of, syntaxCheck, scriptFile, syntaxInterpreter, writeScript } from '../src/script.ts'
 
 function home(t: { after(f: () => void): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'im-push-script-'))
@@ -27,6 +27,49 @@ const ScriptErrorLike = () => /解释器|shebang|16 KB/
 
 const PY3 = '/opt/homebrew/bin/python3'
 const NODE = realpathSync(process.execPath)
+const ESM = 'import { readFileSync } from "node:fs"; process.stdout.write(readFileSync(process.argv[2], "utf8"))'
+const CJS = 'process.stdout.write(require("node:fs").readFileSync(process.argv[2], "utf8"))'
+
+test('the landed extension follows the interpreter: node ESM .mjs, node CommonJS .cjs, python .py, the shells .run', () => {
+  assert.deepEqual(
+    [['/bin/bash', ''], ['/bin/sh', ''], ['/bin/zsh', ''], [NODE, ESM], [NODE, CJS], [NODE, 'const url = import.meta.url'], [NODE, 'const load = (p) => import(p); ' + CJS], [PY3, 'print(1)'], ['/usr/bin/python3.12', ''], ['/bin/cat', '']].map(([i, s]) => scriptFile(4, i, s)),
+    ['job-4.run', 'job-4.run', 'job-4.run', 'job-4.mjs', 'job-4.cjs', 'job-4.mjs', 'job-4.cjs', 'job-4.py', 'job-4.py', 'job-4.run'],
+    'dynamic import() is valid CommonJS; import.meta is not'
+  )
+})
+
+test('a node script lands with an extension node execs, replaces a leftover of its number under any extension, and runs', async (t) => {
+  const h = home(t)
+  const state = join(h.dir, 'state.txt')
+  writeFileSync(state, 'v1')
+  for (const [body, ext] of [[ESM, 'mjs'], [CJS, 'cjs']]) {
+    writeFileSync(state, 'v1')
+    writeFileSync(join(h.checks, 'job-2.run'), '#!/bin/sh\necho stale\n', { mode: 0o700 })
+    const source = '#!' + NODE + '\n' + body + '\n'
+    const check = writeScript(h.checks, 2, source, { args: [state] })
+    const file = join(h.checks, 'job-2.' + ext)
+    assert.equal(check.kind === 'script' && check.path, 'job-2.' + ext)
+    assert.deepEqual(readdirSync(h.checks), ['job-2.' + ext], 'the .run leftover of the same number is gone')
+    assert.equal(readFileSync(file, 'utf8'), source, 'the source is byte-equal, shebang included')
+    assert.equal(scriptIntegrity(check, h.checks), undefined, 'integrity reads the row path')
+    // The first exec of a fresh file under the macOS temp dir waits for the system's own checks.
+    const r = await runScript(file, [state], { timeoutMs: 20_000 })
+    assert.deepEqual([r.ok, r.output, r.error], [true, 'v1', undefined], 'exec by shebang is node <file>, not ERR_UNKNOWN_FILE_EXTENSION')
+    writeFileSync(state, 'v2')
+    assert.equal((await runScript(file, [state], { timeoutMs: 20_000 })).output, 'v2')
+    assert.deepEqual(await syntaxCheck(NODE, file, { timeoutMs: 20_000 }), { ok: true })
+    removeScript(h.checks, 2)
+    assert.deepEqual(readdirSync(h.checks), [], 'removeScript finds it without the row')
+  }
+  if (existsSync(PY3)) {
+    const check = writeScript(h.checks, 2, '#!' + PY3 + '\nimport sys; sys.stdout.write(open(sys.argv[1]).read())\n', { args: [state] })
+    assert.equal(check.kind === 'script' && check.path, 'job-2.py')
+    assert.equal((await runScript(join(h.checks, 'job-2.py'), [state], { timeoutMs: 20_000 })).output, 'v2')
+    assert.deepEqual(await syntaxCheck(PY3, join(h.checks, 'job-2.py'), { timeoutMs: 20_000 }), { ok: true })
+    removeScript(h.checks, 2)
+    assert.deepEqual(readdirSync(h.checks), [])
+  }
+})
 
 test('the syntax check finds its interpreter by family: a versioned realpath basename or a symlink to it', () => {
   assert.equal(basename(realpathSync(PY3)), 'python3.15', 'the machine this was found on')
@@ -46,7 +89,7 @@ test('a script passes or fails the syntax check under sh, zsh, node and python3,
   ]
   if (existsSync(PY3)) cases.push([PY3, 'import pathlib; pathlib.Path(' + JSON.stringify(marker) + ').touch()', 'def (:'])
   for (const [interpreter, good, bad] of cases) {
-    const file = jobScriptPath(h.checks, 1)
+    const file = join(h.checks, scriptFile(1, realInterpreter(interpreter), good))
     writeFileSync(file, '#!' + interpreter + '\n' + good + '\n')
     assert.deepEqual(await syntaxCheck(realInterpreter(interpreter), file, { timeoutMs: 20_000 }), { ok: true }, basename(interpreter) + ': a valid script passes')
     assert.throws(() => statSync(marker), 'the check parses, it does not run')
@@ -61,7 +104,7 @@ test('a script passes or fails the syntax check under sh, zsh, node and python3,
 test('python reads the source as bytes: a coding declaration is honoured', async (t) => {
   if (!existsSync(PY3)) return t.skip('no Homebrew python3 on this machine')
   const h = home(t)
-  const file = jobScriptPath(h.checks, 1)
+  const file = join(h.checks, scriptFile(1, PY3, ''))
   // latin-1 bytes for é: decoded as UTF-8 they fail before ast.parse sees the line.
   writeFileSync(file, Buffer.concat([Buffer.from('#!' + PY3 + '\n# -*- coding: latin-1 -*-\nprint("'), Buffer.from([0xe9]), Buffer.from('")\n')]))
   assert.deepEqual(await syntaxCheck(PY3, file, { timeoutMs: 20_000 }), { ok: true })
@@ -89,10 +132,10 @@ test('an interpreter outside the allowed prefixes is refused; a repo venv is the
   mkdirSync(fakeBin, { recursive: true })
   writeFileSync(join(fakeBin, 'python'), '')
   assert.throws(() => writeScript(h.checks, 1, '#!' + join(fakeBin, 'python') + '\nprint(1)'), (e: Error) => /解释器不在允许的目录内/.test(e.message) && e.message.includes('/opt/homebrew/bin/'))
-  assert.equal(jobScriptPath(h.checks, 1), join(h.checks, 'job-1.run'), 'nothing is written before the interpreter passes')
+  assert.deepEqual(readdirSync(h.checks), [], 'nothing is written before the interpreter passes')
 })
 
-test('a landed script is checks/job-<n>.run, 0700, byte-equal to the source, and its row carries sha256 and interpreter', (t) => {
+test('a landed shell script is checks/job-<n>.run, 0700, byte-equal to the source, and its row carries sha256 and interpreter', (t) => {
   const h = home(t)
   const source = '#!/bin/sh\n# empty: no uncommitted work\ngit status --short\n'
   const check = writeScript(h.checks, 7, source, { args: ['-a'], cwd: h.dir })

@@ -10,7 +10,7 @@ export type CheckReason = 'changed' | 'same' | 'baseline' | 'script-failed' | 'm
 export type Check =
   | {
       kind: 'script'
-      /** Path inside the checks directory. v2 always job-<n>.run. */
+      /** File name inside the checks directory, job-<n> plus the extension its interpreter execs (scriptFile); a row written before node and python landed with their own extension names job-<n>.run and still runs it. */
       path: string
       /** Taken when the script landed; compared before every run. */
       sha256: string

@@ -208,6 +208,27 @@ test('a script edited after landing is not run: the check fails with that one re
   assert.equal(out.output, undefined)
 })
 
+test('a row written before extensions followed the interpreter still runs its job-<n>.run file; a node row runs the file its row names', async (t) => {
+  const h = home(t)
+  const state = join(h.dir, 'state.txt')
+  writeFileSync(state, 'v1')
+  // The row as 0.3.3 wrote it: path job-1.run, identity filled in by upgradeJob at load.
+  writeFileSync(join(h.checks, 'job-1.run'), '#!/bin/sh\ncat "$1"\n', { mode: 0o700 })
+  const old = job({ check: h.landed('job-1.run', 'cat "$1"', { args: [state] }) })
+  const first = await checkJob(old, h.checks, 0)
+  assert.equal(first.reason, 'baseline')
+  old.baseline = first.digest
+  writeFileSync(state, 'v2')
+  assert.equal((await checkJob(old, h.checks, 0)).reason, 'changed')
+  const node = realpathSync(process.execPath)
+  const check = writeScript(h.checks, 2, '#!' + node + '\nimport { readFileSync } from "node:fs"; process.stdout.write(readFileSync(process.argv[2], "utf8"))\n', { args: [state] })
+  const j = job({ n: 2, check })
+  j.baseline = (await checkJob(j, h.checks, 0)).digest
+  writeFileSync(state, 'v3')
+  const out = await checkJob(j, h.checks, 0)
+  assert.deepEqual([out.reason, out.output, out.error], ['changed', 'v3', undefined], 'the run is the file the row names, by its shebang')
+})
+
 test('checkJob scrubs script output and error text before truncating and names the rules that hit', async (t) => {
   const h = home(t)
   const j = job({ check: h.landed('check.sh', 'echo see https://u:pw@github.com/o/r; echo home=' + JSON.stringify(process.env.HOME) + '/x') })

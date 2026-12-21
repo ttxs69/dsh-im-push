@@ -6,7 +6,6 @@ import { test } from 'node:test'
 import { ACTIVE_MAX, REPORT_TEXT_HARD_MAX, clipReport, type FollowDeps, type ReportPush, type ReportReject, registerFollowTools, runDueChecks, startCheckTimer, type TimerDeps, describeJob, wakePrompt, NOT_INSTRUCTION, readbackText, TOLD, failureText, type FailureKind } from '../src/follow.ts'
 import { jobForSession } from '../src/jobs.ts'
 import { type Check, JOB_PUSH_PER_DAY, type Job, type JobsFile, REPORT_TEXT_MAX, WAKE_TTL_MS } from '../src/jobs.ts'
-import { scriptFile } from '../src/script.ts'
 import { emptyState } from '../src/state.ts'
 import type { EventRecord, PushConfig, PushState } from '../src/types.ts'
 
@@ -105,7 +104,7 @@ test('a script check is landed and run once; its output, its empty note, or its 
   const h = host(t)
   const out = await h.create({ check: { kind: 'script', source: '#!/bin/sh\necho v1\n# empty: 没有新提交\n', args: ['-a'], cwd: '/tmp' }, everyMinutes: 5 })
   assert.equal(out.ok, true, out.text)
-  assert.ok(existsSync(join(h.checksDir, scriptFile(1))), 'checks/job-1.run')
+  assert.ok(existsSync(join(h.checksDir, 'job-1.run')), 'checks/job-1.run')
   const job = h.jobs.jobs[0]
   const sc = job.check as Extract<Check, { kind: 'script' }>
   assert.deepEqual([sc.kind, sc.args, sc.cwd, sc.emptyNote, job.failures, job.baseline?.length], ['script', ['-a'], '/tmp', '没有新提交', 0, 16])
@@ -114,10 +113,32 @@ test('a script check is landed and run once; its output, its empty note, or its 
   assert.ok(h.told[1].text.includes('现在：还没发布\n'), h.told[1].text)
   await h.create({ watch: 'f', check: { kind: 'script', source: '#!/bin/sh\nexit 3\n' }, everyMinutes: 5 })
   assert.equal(h.told[2].text, '在盯：f，每 5 分钟查一次\n现在：第一次检查没跑成：脚本报错（退出码非零），会按间隔重试\n有动静会以「#3」开头发你。回「停」结束。')
-  assert.deepEqual([h.jobs.jobs[2].failures, h.jobs.jobs[2].baseline, existsSync(join(h.checksDir, scriptFile(3)))], [1, undefined, true], 'a failed first run still gets its job')
+  assert.deepEqual([h.jobs.jobs[2].failures, h.jobs.jobs[2].baseline, existsSync(join(h.checksDir, 'job-3.run'))], [1, undefined, true], 'a failed first run still gets its job')
   assert.equal(readbackText(4, { watch: 'w', replaces: 2, check: { kind: 'script' }, everyMinutes: 5 }, { status: 'output', output: 'x'.repeat(299) + '👍' }, true), '在盯：w（接替 #2），每 5 分钟查一次\n现在：' + 'x'.repeat(299) + '…（现在是静默期，命中也等静默期结束一起发）\n有动静会以「#4」开头发你。回「停」结束。', 'first 299 characters on a character boundary, then an ellipsis because something was cut')
   assert.equal(readbackText(4, { watch: 'w', check: { kind: 'script' }, everyMinutes: 120 }, { status: 'output', output: 'x'.repeat(300) }, false).split('\n')[0], '在盯：w，每 2 小时查一次', 'exactly the limit: nothing cut, no ellipsis; hours when the interval divides the hour')
   assert.equal(readbackText(4, { watch: 'w', check: { kind: 'script' }, everyMinutes: 5 }, { status: 'output', output: 'a\nb' }, false).split('\n')[1], '现在：a / b')
+})
+
+test('a node script job is created, its first run is the baseline, and a later change wakes it', async (t) => {
+  const h = host(t)
+  const state = join(h.checksDir, '..', 'state.txt')
+  writeFileSync(state, 'green')
+  const source = '#!' + realpathSync(process.execPath) + '\nimport { readFileSync } from "node:fs"; process.stdout.write(readFileSync(process.argv[2], "utf8"))\n'
+  const out = await h.create({ watch: 'CI', check: { kind: 'script', source, args: [state] }, everyMinutes: 5 })
+  assert.equal(out.ok, true, out.text)
+  const job = h.jobs.jobs[0]
+  const sc = job.check as Extract<Check, { kind: 'script' }>
+  assert.equal(sc.path, 'job-1.mjs')
+  assert.ok(existsSync(join(h.checksDir, sc.path)))
+  assert.equal(h.told[0].text.split('\n')[1], '现在：green', 'the read-back is the first run, which execd the .mjs file')
+  assert.deepEqual([job.failures, job.baseline?.length, job.lastCheckReason], [0, 16, undefined])
+  h.advance(5 * 60_000)
+  await runDueChecks(h.deps)
+  assert.equal(job.pendingWake?.reason, undefined, 'same output: still the baseline')
+  writeFileSync(state, 'BUILD FAILED')
+  job.nextCheckAt = h.now()
+  await runDueChecks(h.deps)
+  assert.deepEqual([job.pendingWake?.reason, job.lastCheckReason, job.failures], ['changed', 'changed', 0])
 })
 
 test('bad arguments fail the creation with the model-facing message and store nothing', async (t) => {
@@ -150,7 +171,7 @@ test('bad arguments fail the creation with the model-facing message and store no
   }
   assert.deepEqual(h.jobs, { version: 2, nextN: 1, jobs: [] })
   assert.equal(h.creates.length, 0)
-  assert.equal(existsSync(join(h.checksDir, scriptFile(1))), false)
+  assert.equal(existsSync(join(h.checksDir, 'job-1.run')), false)
   assert.equal(h.events.filter((e) => e.event === 'follow-create' && e.outcome === 'failed').length, bad.length, 'one event per failure')
 })
 

@@ -5,8 +5,19 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { BASELINE_CHARS, CHECK_TIMEOUT_MS, CREATE_CHECK_TIMEOUT_MS, resolveCheckPath, type Check } from './jobs.ts'
 
-/** Fixed file name of job n's script inside the checks directory; the extension does not depend on the shebang. */
-export const scriptFile = (n: number): string => `job-${n}.run`
+/** Every extension a landed script can carry; removeScript goes through them, since the row is not at hand there. */
+export const SCRIPT_EXTENSIONS = ['run', 'mjs', 'cjs', 'py'] as const
+
+/**
+ * File name of job n's script inside the checks directory, by interpreter family. node execs a file by its extension (`.run`
+ * is ERR_UNKNOWN_FILE_EXTENSION): a static `import`, `import.meta` or `export` lands as .mjs, anything else (require, dynamic
+ * import()) as .cjs. python lands as .py. The shells keep .run.
+ */
+export function scriptFile(n: number, interpreter: string, source: string): string {
+  const family = syntaxInterpreter(interpreter)
+  const ext = family === 'node' ? (/\bimport(?=[\s{['"]|\.meta\b)|^\s*export\b/m.test(source) ? 'mjs' : 'cjs') : family === 'python3' ? 'py' : 'run'
+  return `job-${n}.${ext}`
+}
 
 /** Directory prefixes an interpreter may live in once followed. Anything else (a repo's venv, node_modules) is refused. */
 export function interpreterPrefixes(home: string = homedir()): string[] {
@@ -64,31 +75,31 @@ export function describeFile(path: string): { sha256: string; interpreter: strin
   return { sha256: sha256Of(source), interpreter: realInterpreter(parseShebang(source)) }
 }
 
-export const jobScriptPath = (dir: string, n: number): string => resolveCheckPath(scriptFile(n), dir)
+/** Where a script with this interpreter and source is landed. */
+export const jobScriptPath = (dir: string, n: number, interpreter: string, source: string): string => resolveCheckPath(scriptFile(n, interpreter, source), dir)
 
 /**
- * Land a model-written script as checks/job-<n>.run, 0700, created fresh (a leftover of the same number is removed
- * first, then written with `wx`). Returns the Check the job row stores.
+ * Land a model-written script as checks/job-<n>.<ext> (scriptFile), 0700, created fresh (a leftover of the same number,
+ * whatever its extension, is removed first, then written with `wx`). Returns the Check the job row stores.
  */
 export function writeScript(dir: string, n: number, source: string, opts: { args?: string[]; cwd?: string; home?: string } = {}): Check {
   const d = describeSource(source, opts.home)
-  const file = jobScriptPath(dir, n)
-  try {
-    unlinkSync(file)
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
-  }
+  const file = jobScriptPath(dir, n, d.interpreter, source)
+  removeScript(dir, n)
   writeFileSync(file, source, { mode: 0o700, flag: 'wx' })
-  const script = { kind: 'script' as const, path: scriptFile(n), ...d, ...(opts.args ? { args: opts.args } : {}), ...(opts.cwd ? { cwd: opts.cwd } : {}) }
+  const script = { kind: 'script' as const, path: scriptFile(n, d.interpreter, source), ...d, ...(opts.args ? { args: opts.args } : {}), ...(opts.cwd ? { cwd: opts.cwd } : {}) }
   const emptyNote = emptyNoteOf(source)
   return emptyNote === undefined ? script : { ...script, emptyNote }
 }
 
+/** Remove job n's script under every extension it may have landed with; a file that is already gone is fine. */
 export function removeScript(dir: string, n: number): void {
-  try {
-    unlinkSync(jobScriptPath(dir, n))
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+  for (const ext of SCRIPT_EXTENSIONS) {
+    try {
+      unlinkSync(resolveCheckPath(`job-${n}.${ext}`, dir))
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+    }
   }
 }
 
@@ -149,8 +160,8 @@ export function syntaxCheck(interpreter: string, file: string, opts: { timeoutMs
       timedOut = true
       try { process.kill(-child.pid!, 'SIGKILL') } catch { child.kill('SIGKILL') }
     }, timeoutMs)
-    // {stdin}: node refuses a file of an unknown extension such as .run, so the script is piped in; with no extension node
-    // detects CommonJS or an ESM module the way it does for a file. The run itself still execs the file by its shebang.
+    // {stdin}: the gate does not depend on the extension a script lands with; node reads the bytes and detects CommonJS or
+    // an ESM module itself. The run execs the landed file by its shebang (scriptFile picks the extension node accepts).
     const stdin = argv.includes(STDIN)
     child = spawn(interpreter, argv.map((x) => (x === FILE ? file : x === STDIN ? '/dev/stdin' : x)), { detached: true, stdio: [stdin ? openSync(file, 'r') : 'ignore', 'ignore', 'pipe'], env: { ...scriptEnv(), PYTHONDONTWRITEBYTECODE: '1' }, cwd: '/' })
     timer.unref?.()

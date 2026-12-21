@@ -456,7 +456,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
           // A script that does not parse would pass its first run only by accident and fail on the second; refuse it here instead.
           // writeScript always lands a script here (parsed.source is set), but Check is still the union.
           const interpreter = (job.check as Extract<Check, { kind: 'script' }>).interpreter
-          const syntax = await syntaxCheck(interpreter, jobScriptPath(deps.checksDir, job.n))
+          const syntax = await syntaxCheck(interpreter, jobScriptPath(deps.checksDir, job.n, interpreter, parsed.source))
           if (!syntax.ok) {
             rollback()
             deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'script-syntax', reason: `${syntax.kind} ${basename(interpreter)}` })
