@@ -121,6 +121,17 @@ test('errorTag and redact hide ids', () => {
   assert.equal(redact('user 1234567890123456789 token abcdefabcdefabcdefabcdefabcdef X'), 'user <n> token <id> X')
 })
 
+test('a command answer spends no push quota (no count, no cooldown anchor) and keeps its retry', async () => {
+  const r = rig([{ status: 'failed', error: 'boom' }, { status: 'confirmed' }])
+  const p = deliver({ ...r.deps, command: true }, 'follow-command:m:1', '跟进任务 #1 已关闭')
+  await new Promise((res) => setTimeout(res, 0))
+  assert.deepEqual([r.fired.length, r.sleeps[0].ms], [1, 60_000], 'the retry chain is the same')
+  r.sleeps[0].wake()
+  await p
+  assert.deepEqual([r.fired.length, r.fired[1].op, r.log.at(-1)?.outcome], [2, 'follow-command:m:1:r1', 'confirmed'])
+  assert.deepEqual([r.state.day.count, r.state.day.lastConfirmedAt, r.state.day.recent.length], [0, undefined, 1], 'two attempts, nothing charged; the dedupe list keeps the body hash')
+})
+
 test('the 60s retry is gated by the daily limit and the circuit', async () => {
   const state = { day: { count: 6, recent: [], lastConfirmedAt: undefined, refusedStreak: 0 } } as any
   const events: any[] = []

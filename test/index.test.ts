@@ -619,7 +619,7 @@ test('follow_create tells the owner itself in one message: what is watched, what
   assert.equal(h.log().find((l: any) => l.event === 'follow-create' && l.outcome === 'ok')?.proof, 'log', 'no live record: the session log proved the owner, and the event says so')
   assert.ok(String(c.op).startsWith('follow-create:1:'), 'its own operation id, not a push of the first report')
   assert.deepEqual([c.key, c.quote], ['stub:1|user:owner', 'm-1'], 'a passive reply to the request')
-  assert.deepEqual(String(c.text).split('\n'), ['在盯：CI，每 30 分钟看一次', '现在：还没有可报的', '有动静会以「#1」开头发你。不想盯了直接说。'], '§2.1 read-back')
+  assert.deepEqual(String(c.text).split('\n'), ['在盯：CI，每 30 分钟看一次', '现在：还没有可报的', '有动静会以「#1」开头发你。不想盯了发 /follow stop 1'], '§2.1 read-back')
   assert.equal(h.creates.length, 0, 'no session is made at create time: the first wake makes it')
   assert.equal(jobRow(h, 1).sessionId, undefined)
 })
@@ -789,6 +789,8 @@ test('the live caller proof needs the owner\'s message inside the session\'s cur
   assert.equal((await createFrom(h, 's1')).text, '已告知用户，不要再复述', 'the turn the owner\'s message opened proves live')
   assert.equal(h.log().find((l: any) => l.event === 'follow-create' && l.outcome === 'ok')?.proof, 'live')
   // The same session, a new turn nobody opened from IM (a steer, a schedule): the message is the owner's but not this turn's.
+  // turn/start is stamped with Date.now(): wait a few ms so the stamp cannot equal the message's.
+  await new Promise((r) => setTimeout(r, 5))
   h.emit('session/event', { id: 's1' }, { type: 'turn/start', data: { turn: 2 } })
   const stale = await createFrom(h, 's1')
   assert.equal(stale.ok, false, 'the remembered message is not this turn\'s: no live proof')
@@ -832,10 +834,10 @@ import { FOLLOW_USAGE } from '../src/command.ts'
 import { bodyHash } from '../src/deliver.ts'
 
 /** One `/follow …` message through the im/message waterfall hook; `next` is what the dispatcher (the model) would be. */
-const slash = (h: ReturnType<typeof host>, text: string, who: { id: string; self?: boolean; chat?: string; command?: false } = { id: 'owner' }) => {
+const slash = (h: ReturnType<typeof host>, text: string, who: { id: string; self?: boolean; chat?: string; command?: false; nodes?: any[] } = { id: 'owner' }) => {
   let next = 0
   const m = /^\/([^\s]+)([\s\S]*)$/.exec(text)!
-  const event = { message: { key: 'm-cmd', chat: { key: who.chat ?? 'stub:1|user:owner' }, sender: { self: who.self ?? false, id: who.id }, text, ...(who.command === false ? {} : { command: { name: m[1], rawInput: m[2] } }) } }
+  const event = { message: { key: 'm-cmd', chat: { key: who.chat ?? 'stub:1|user:owner' }, sender: { self: who.self ?? false, id: who.id }, text, content: { type: 'message', children: who.nodes ?? [{ type: 'text', attrs: { content: text } }] }, ...(who.command === false ? {} : { command: { name: m[1], rawInput: m[2] } }) } }
   const p = (h.handlers.get('im/message') as (e: any, n: () => Promise<any>) => Promise<any>)(event, async () => {
     next++
     return { kind: 'ignored' }
@@ -857,7 +859,7 @@ test('/follow stop all from the owner closes every job, answers once, and the me
   assert.match(String(h.sent[0]?.op), /^follow-command:m-cmd:/)
   assert.deepEqual([jobRow(h, 1).status, jobRow(h, 2).status], ['closed', 'closed'])
   assert.deepEqual(cancels(h), [[1, 'by-command'], [2, 'by-command']])
-  assert.deepEqual([h.state().day.count, h.state().day.turns], [1, 0], 'one send, no turn charged')
+  assert.deepEqual([h.state().day.count, h.state().day.turns], [0, 0], 'one send, charged to no turn and to no push quota')
 })
 
 test('a bare /follow stop names the only job; with none or several it answers the numbers', async (t) => {
@@ -915,7 +917,7 @@ test('/follow list, done, useless and a mistyped sub-command: one answer each, n
   assert.equal(typo.next(), 0, 'a mistyped command is answered, not forwarded')
   await typo.p
   await settle()
-  assert.equal(h.sent.at(-1)?.text, FOLLOW_USAGE)
+  assert.equal(h.sent.at(-1)?.text, `没看懂：stopp\n${FOLLOW_USAGE}`)
   assert.equal(h.state().day.turns, 0)
 
   // The intake's parse may leave no `command` on the message: the leading slash in the text is then the only trace.
@@ -973,3 +975,126 @@ test('anyone else, another chat, the bot itself, or a message that is not a /fol
   assert.deepEqual([h.sent.length, jobRow(h, 1).status, cancels(h)], [0, 'active', []], 'nothing sent, nothing closed')
 })
 
+
+const textNode = (content: string) => ({ type: 'text', text: content, attrs: { content } })
+const events = (h: ReturnType<typeof host>, name: string) => h.log().filter((l: any) => l.event === name)
+/** The owner writes, the dispatch session's turn answers: the plugin decides on that turn's end text. */
+const ownerTurn = (h: ReturnType<typeof host>, sessionId: string, text: string) => {
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-owner', text })
+  h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'turn/start', data: { turn: 1 } })
+  h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'user/message', data: { source: { kind: 'im' }, content: [textNode('<im-chat key="stub:1|user:owner" source="stub" type="direct" />\n<im-message>' + text + '</im-message>')] } })
+  h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'assistant/message', data: { message: { content: [textNode(text + '，好的')] }, usage: { inputTokens: 500 } } })
+  h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+}
+
+test('a job hit is not a reply to the owner: quiet hours hold it and the daily limit drops it; an owner reply goes out in both cases', async (t) => {
+  const day = { date: new Date().toISOString().slice(0, 10), count: 0, recent: [], inputTokens: 0, turns: 0, refusedStreak: 0 }
+  const writeState = (home: string, count: number) => {
+    mkdirSync(join(home, 'im-push'), { recursive: true })
+    writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, day: { ...day, count }, held: [], paused: { budget: [], circuit: [] }, sessions: [], boundTo: 'stub:1|user:owner' }))
+  }
+  const jobs = (home: string) => writeJobs(home, [row(1, { pendingWake: { at: Date.now(), reason: 'changed' } })])
+  const night = host(t, { quietHours: '00:00-23:59', cooldownMinutes: 30 }, [], (home) => { jobs(home); writeState(home, 0) })
+  ownerSays(night)
+  const held = await night.tools.get('follow_report')!.execute({ n: 1, rule: 1, text: 'CI 红了' }, { agent: { session: { id: 'job-1' } } })
+  await settle()
+  assert.deepEqual([held.text, night.sent.length, night.state().held.map((x: any) => x.text)], ['已暂存，静默期结束后合并发出', 0, ['#1 CI 红了']], 'inside quiet hours the hit waits for the digest')
+  assert.ok(events(night, 'hold').some((l: any) => l.reason === 'quiet' && l.job === 1))
+
+  const full = host(t, { cooldownMinutes: 0, dailyLimit: 1 }, [], (home) => { jobs(home); writeState(home, 1) })
+  ownerSays(full)
+  const dropped = await full.tools.get('follow_report')!.execute({ n: 1, rule: 1, text: 'CI 红了' }, { agent: { session: { id: 'job-1' } } })
+  await settle()
+  assert.deepEqual([dropped.ok, dropped.text, full.sent.filter((x: any) => String(x.text).startsWith('#1')).length], [false, '没推出去：daily-limit', 0], 'the hit is dropped; the budget notice is not a hit')
+  assert.ok(events(full, 'follow-report').some((l: any) => l.outcome === 'skip' && l.reason === 'daily-limit' && l.job === 1), 'the report event says why, and for which job')
+
+  // The owner's own message opened the turn: its text is the answer, whatever the clock and the quota say.
+  ownerTurn(night, 's-dispatch', '在吗')
+  await settle()
+  // (the owner's message released the held hit as a passive digest first: that is the gate working, not a leak)
+  ownerTurn(full, 's-dispatch', '在吗')
+  await settle()
+  assert.deepEqual([night.sent.some((x: any) => x.text === '在吗，好的'), full.sent.some((x: any) => x.text === '在吗，好的')], [true, true], JSON.stringify([night.sent.map((x: any) => x.text), full.sent.map((x: any) => x.text), night.log().slice(-3)]))
+})
+
+test('the text fallback is taken only for one plain text node: a forward goes to the model, a second node or a second line gets the usage', async (t) => {
+  const h = host(t, {}, [], (home) => writeJobs(home, [row(1)]))
+  ownerSays(h)
+  const path = (kind: string) => events(h, 'follow-command').filter((l: any) => l.outcome === kind).map((l: any) => l.path)
+  // A forward or a quote whose first entry reads as a command: not a command, the model reads it like any message.
+  assert.equal(jobRow(h, 1).status, 'active', 'nothing was closed')
+  // Text plus an image, with and without dsh-im's own parse; a second line after the command name.
+  for (const who of [{ id: 'owner' }, { id: 'owner', command: false }] as { id: string; command?: false }[]) {
+    const r = slash(h, '/follow stop 1', { ...who, nodes: [textNode('/follow stop 1'), { type: 'image', attrs: { url: 'x' } }] })
+    assert.equal(r.next(), 0, JSON.stringify(who))
+    await r.p
+    await settle()
+    assert.equal(h.sent.at(-1)?.text, `没看懂：stop 1\n${FOLLOW_USAGE}`)
+  }
+  const second = slash(h, '/follow stop 1\n再停 2')
+  assert.equal(second.next(), 0)
+  await second.p
+  await settle()
+  assert.equal(h.sent.at(-1)?.text, `没看懂：stop 1 / 再停 2\n${FOLLOW_USAGE}`)
+  assert.deepEqual([path('usage'), jobRow(h, 1).status, h.state().day.turns], [['command', 'text', 'command'], 'active', 0], 'each answer says which path found it; nothing was closed or charged')
+  // One plain text node, found by dsh-im's parse and by the text: a command either way.
+  const parsed = slash(h, '/follow list')
+  const bare = slash(h, '/follow list', { id: 'owner', command: false })
+  assert.equal([parsed.next(), bare.next()].join(), '0,0')
+  await Promise.all([parsed.p, bare.p])
+  await settle()
+  assert.deepEqual(path('list'), ['command', 'text'])
+  assert.equal(events(h, 'follow-command').some((l: any) => JSON.stringify(l).includes('/follow')), false, 'the diagnostic carries no text of the message')
+})
+
+test('a command answer spends no push quota, and its result line names the job', async (t) => {
+  const h = host(t, {}, [], (home) => writeJobs(home, [row(1), row(2, { status: 'closed' }), row(3, { status: 'reported' })]))
+  ownerSays(h)
+  await Promise.all([slash(h, '/follow stop 1').p, slash(h, '/follow stop 1').p])
+  await settle()
+  assert.deepEqual([h.sent.length, h.sent.at(-1)?.text, h.state().day.count, h.state().day.lastConfirmedAt, h.state().day.recent.length], [2, '#1 已经关闭', 0, undefined, 2], 'sent twice (no duplicate merge), not counted, no cooldown anchor; the dedupe list still has it')
+  assert.deepEqual(events(h, 'result').map((l: any) => [l.outcome, l.job]), [['confirmed', 1], ['confirmed', 1]])
+  // /follow done n on a closed job still records the feedback and says so; the result line names that job.
+  await slash(h, '/follow done 2').p
+  await settle()
+  assert.equal(h.sent.at(-1)?.text, '已记下：跟进任务 #2 做完了（#2 已经关闭）')
+  assert.equal(jobRow(h, 2).feedback.kind, 'done')
+  assert.deepEqual(events(h, 'result').at(-1), { ts: events(h, 'result').at(-1).ts, session: 'follow-command', turn: 0, job: 2, event: 'result', op: h.sent.at(-1)?.op, outcome: 'confirmed', level: 'info' })
+  // A reported job: the feedback is recorded as before, and the text says it had a result.
+  await slash(h, '/follow useless 3').p
+  await settle()
+  assert.deepEqual([h.sent.at(-1)?.text, jobRow(h, 3).feedback.kind], ['已记下：跟进任务 #3 的结果没用', 'useless'])
+})
+
+test('a /follow command does not become the owner\'s last message text', async (t) => {
+  const h = host(t, {})
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-1', text: '盯一下 CI' })
+  imTurn(h, 's1', true)
+  // Parsed by dsh-im, then found in the text only: neither replaces the message the proof has to match.
+  await slash(h, '/follow list').p
+  await slash(h, '/follow list', { id: 'owner', command: false }).p
+  assert.equal((await createFrom(h, 's1')).ok, true, 'the proof still matches the message that asked for the job')
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-3', text: '在吗' })
+  imTurn(h, 's1', true)
+  assert.equal((await createFrom(h, 's1')).ok, false, 'another message does replace it: the proof is live, not a constant')
+})
+
+test('a turn that already sent the read-back drops its end text; a turn with no plugin message still sends its text', async (t) => {
+  const h = host(t, {})
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-1', text: '盯一下 CI' })
+  // The dispatch session's turn: turn/start (tracked: the session carries the preset), then the owner's IM message.
+  h.emit('session/event', { id: 's-dispatch', header: { agentPreset: 'p' } }, { type: 'turn/start', data: { turn: 1 } })
+  imTurn(h, 's-dispatch', false)
+  const out = await h.tools.get('follow_create')!.execute(CREATE_ARGS, { agent: { session: { id: 's-dispatch', header: { cwd: '/tmp/wd' }, readEvents: async () => [] } } })
+  assert.equal(out.text, '已告知用户，不要再复述')
+  // The turn that called the tool ends (no new turn/start): its text is a second word on the read-back.
+  h.emit('session/event', { id: 's-dispatch', header: { agentPreset: 'p' } }, { type: 'assistant/message', data: { message: { content: [textNode('好的。')] }, usage: { inputTokens: 500 } } })
+  h.emit('session/event', { id: 's-dispatch', header: { agentPreset: 'p' } }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await settle()
+  assert.deepEqual([h.sent.length, events(h, 'skip').filter((l: any) => l.reason === 'plugin-sent-this-turn').length], [1, 1], 'one message: the read-back; the model\'s own last word is dropped and logged')
+  // The next turn of the same session starts clean: its end text goes out.
+  imTurn(h, 's-dispatch', true)
+  h.turn('s-dispatch', '在盯 CI。')
+  await settle()
+  assert.deepEqual([h.sent.length, h.sent.at(-1)?.text], [2, '在盯 CI。'])
+})

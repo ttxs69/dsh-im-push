@@ -30,6 +30,8 @@ export interface DeliverDeps {
   turn?: number
   /** Follow job number the send is about, for the log. */
   job?: number
+  /** The answer to an owner command: it spends none of the day's push quota (no count, no cooldown anchor). */
+  command?: boolean
   onCircuitOpen?: (at: number) => void
 }
 
@@ -77,7 +79,7 @@ export async function deliver(deps: DeliverDeps, op: string, text: string): Prom
       record(id, 'aborted:disposed', 'warn')
       return
     }
-    state.day.count += 1
+    if (!deps.command) state.day.count += 1
     emit({ ...base, ts: deps.now(), event: 'send', op: id, chars: body.length })
     let result: SendResultLike | undefined
     try {
@@ -93,9 +95,9 @@ export async function deliver(deps: DeliverDeps, op: string, text: string): Prom
     }
     if (result.status === 'confirmed') {
       reached = true
-      state.day.lastConfirmedAt = deps.now()
+      if (!deps.command) state.day.lastConfirmedAt = deps.now()
       state.day.refusedStreak = 0
-      state.day.recent.push({ hash: bodyHash(body), ts: state.day.lastConfirmedAt })
+      state.day.recent.push({ hash: bodyHash(body), ts: deps.now() })
       if (state.day.recent.length > RECENT_MAX) state.day.recent.splice(0, state.day.recent.length - RECENT_MAX)
       record(id, 'confirmed')
       return

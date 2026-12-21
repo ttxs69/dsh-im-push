@@ -511,7 +511,7 @@ function usageTable(sessions) {
 }
 
 const DOT_ONLY = /^[.。．…]*$/
-const READBACK_RE = /^在盯：(.+)，每 (\d+) (分钟|小时)查一次\n现在：.+\n有动静会以「#(\d+)」开头发你。不想盯了直接说。$/
+const READBACK_RE = /^在盯：(.+)，每 (\d+) (分钟|小时)查一次\n现在：.+\n有动静会以「#(\d+)」开头发你。不想盯了发 \/follow stop \d+$/
 
 const pluginEvents = () => readJsonl(PLUGIN_LOG)
 // What the scenarios found: job number and sessions, for the table and the report.
@@ -568,6 +568,7 @@ async function main() {
     check('1', 'plugin', `follow-create ok on the FIRST tool call, proven by the live IM record (no failed attempt for job #${n})`, createEvents.filter((e) => e.outcome === 'failed').length === 0 && createEvents.length === 1 && created.proof === 'live', `${createEvents.length} follow-create event(s): ${createEvents.map((c) => c.outcome + (c.proof ? ` proof=${c.proof}` : '') + (c.reason ? ` (${c.reason})` : '')).join(', ') || 'none'}`)
     // What the renderer offered for the dispatch session: its own turn text, as the model wrote it. The plugin rows below
     // judge the drop only when that was a lone dot; any other text is the model's doing, not a plugin failure.
+    // The one-message row does not depend on it: a turn that already sent the read-back says nothing more, whatever its last text was.
     const offered = readJsonl(OUTPUT_LOG).filter((e) => e.session === dispatchSession && e.sent !== undefined)
     const loneDot = offered.length === 1 && offered[0].sent !== '' && DOT_ONLY.test(offered[0].sent)
     const whenLoneDot = (pass) => (loneDot ? pass : null)
@@ -577,7 +578,7 @@ async function main() {
     const readback = out1.length === 1 ? READBACK_RE.exec(bodyText(out1[0])) : null
     check('1', 'precondition', 'the model ended the dispatch turn with a lone dot, and the test renderer offered it to ctx.im.send', loneDot, `${offered.length} turn text(s) offered${offered.map((o) => ` (${JSON.stringify(o.sent.slice(0, 40))}, ${o.status}${o.dropped ? ' dropped' : ''})`).join('')}`)
     check('1', 'plugin', 'im/before-send dropped that turn text: exactly one send event op=turn-text outcome=dropped, and it was not published', whenLoneDot(dropped.length === 1 && dropped[0].outcome === 'dropped' && dropped[0].session === dispatchSession && sent === 0), `${dropped.length} turn-text send event(s)${dropped.map((d) => ` (${d.outcome}, session ${sid(d.session)})`).join('') || 'none'}; offered ${offered.length}, published ${sent}`)
-    check('1', 'plugin', 'exactly ONE outbound message to the owner (the read-back; no 「.」, no second message)', whenLoneDot(out1.length === 1 && !DOT_ONLY.test(bodyText(out1[0]).trim())), `${out1.length} message(s) to ${OWNER} since the request${out1.map((o) => ` — ${JSON.stringify(bodyText(o).slice(0, 60))}`).join('')}`)
+    check('1', 'plugin', 'exactly ONE outbound message to the owner (the read-back; no 「.」, no second message)', out1.length === 1 && !DOT_ONLY.test(bodyText(out1[0]).trim()), `${out1.length} message(s) to ${OWNER} since the request${out1.map((o) => ` — ${JSON.stringify(bodyText(o).slice(0, 60))}`).join('')}`)
     check('1', 'plugin', 'the read-back text matches DESIGN-v3 §2.1 (在盯 / 现在 / 有动静会以「#n」开头)', whenLoneDot(Boolean(readback) && Number(readback[4]) === n && Number(readback[2]) === job?.everyMinutes), readback ? `在盯：${readback[1]}，每 ${readback[2]} ${readback[3]}查一次; now-line present; #${readback[4]}` : `text ${JSON.stringify(out1[0] ? bodyText(out1[0]).slice(0, 120) : '(none)')}`)
     const checkScript = job?.check?.path ? readText(job.check.path.startsWith('/') ? job.check.path : join(HOME, 'im-push', 'checks', job.check.path)) : ''
     check('1', 'precondition', `the check reads a file under the E2E home (${VALUE})`, job?.check?.kind === 'script' && checkScript.includes(VALUE), `check ${job?.check?.kind} ${job?.check?.path ?? ''}: ${JSON.stringify(checkScript.slice(0, 160))}`)

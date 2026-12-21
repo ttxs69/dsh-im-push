@@ -105,6 +105,8 @@ export interface EventRecord {
   next?: number
   /** follow-create only: the owner was proven by the IM message this instance saw arrive (live) or by reading the session log (log). */
   proof?: 'live' | 'log'
+  /** follow-command only: how the `/follow` was found, dsh-im's parse (command) or the text with its leading slash (text). */
+  path?: 'command' | 'text'
   level?: 'info' | 'warn' | 'error'
 }
 

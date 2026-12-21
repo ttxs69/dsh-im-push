@@ -2,7 +2,7 @@ import { chmodSync, closeSync, mkdirSync, openSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { resolveConfig, type RawConfig } from './config.ts'
-import { cancelInputOf, commandOfText, FOLLOW_USAGE, parseFollowCommand } from './command.ts'
+import { cancelInputOf, commandOfText, followCommand, FOLLOW_USAGE, type FollowCommand } from './command.ts'
 import { cancelFollowJobs, imChatHeader, listFollowJobs, registerFollowTools, startCheckTimer } from './follow.ts'
 import { isQuietText } from './gate.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
@@ -244,7 +244,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       turnStartedAt: (sessionId: string) => turnStarted.get(sessionId),
       pushReport: (job: Job, text: string) => pushReport(job, text),
       // The owner just wrote, so the passive window is open and the confirmation is a reply to that message: no gate, one send, op unique per job.
-      tellUser: (text, n) => send(`follow-create:${n}:${now()}`, text, undefined, undefined, quoteFor(), n),
+      // The calling turn has then said its piece: its own end text is dropped (see pluginSent).
+      tellUser: (text, n, sessionId) => {
+        if (typeof sessionId === 'string') pluginSent.add(sessionId)
+        return send(`follow-create:${n}:${now()}`, text, undefined, undefined, quoteFor(), n)
+      },
       reportRejected: (sessionId: string, _job: Job, code: string) => {
         lastReject.set(sessionId, code)
       },
@@ -275,6 +279,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   }
   /** Sessions whose current turn got a report through follow_report: the turn's own text is dropped. */
   const reported = new Set<string>()
+  /** Sessions whose current turn already sent the owner a message through the plugin (the read-back of a new job): its end text is dropped. */
+  const pluginSent = new Set<string>()
   const cleanup: (() => void)[] = []
   const quietRange = parseQuietHours(config.quietHours)
   const key = chatKey(config.bot, config.ownerOpenId)
@@ -285,7 +291,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   /** Passive replies are allowed only inside the platform window after the owner's last message (QQ: 60 min, 4 replies). */
   const PASSIVE_WINDOW_MS = 55 * 60_000
   const quoteFor = (): string | undefined => (state.inbound && now() - state.inbound.at < PASSIVE_WINDOW_MS ? state.inbound.key : undefined)
-  const send = (op: string, text: string, session?: string, turn?: number, quote?: string, job?: number): Promise<boolean> =>
+  const send = (op: string, text: string, session?: string, turn?: number, quote?: string, job?: number, command = false): Promise<boolean> =>
     deliver(
       {
         send: (id, body) => ctx.im!.send(key, body, quote === undefined ? { operationId: id } : { operationId: id, quote }),
@@ -295,6 +301,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         sleep,
         disposed: () => disposed,
         canRetry: () => state.day.count < config.dailyLimit && state.circuitOpenAt === undefined && !inQuiet(now(), quietRange, config.timeZone),
+        command,
         session,
         turn,
         job,
@@ -455,12 +462,12 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   }
 
   /** Push one gated text: send now, hold for a digest, or log why it was skipped. */
-  const dispatch = (decision: Decision, outcome: TurnOutcome, quote?: string, job?: number, after?: { op?: string; done?(reached: boolean): void }): void => {
+  const dispatch = (decision: Decision, outcome: TurnOutcome, quote?: string, job?: number, after?: { op?: string; command?: boolean; done?(reached: boolean): void }): void => {
     if (decision.kind === 'send') {
       if (decision.truncated > 0) emit({ ts: now(), event: 'truncated', session: outcome.sessionId, turn: outcome.turn, truncated: decision.truncated, job })
-      const sent = send(after?.op ?? decision.op, decision.text, outcome.sessionId, outcome.turn, quote, job)
+      const sent = send(after?.op ?? decision.op, decision.text, outcome.sessionId, outcome.turn, quote, job, after?.command === true)
       // The last push of the day spends the limit: let the timer tell the owner now.
-      if (state.day.count + 1 >= config.dailyLimit) pokeTimer?.()
+      if (after?.command !== true && state.day.count + 1 >= config.dailyLimit) pokeTimer?.()
       if (after?.done) void sent.then(after.done, () => after.done?.(false))
     } else if (decision.kind === 'hold') {
       if (state.held.length >= HELD_MAX) {
@@ -487,7 +494,9 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     if (job.sessionId !== undefined) reported.add(job.sessionId)
     const outcome: TurnOutcome = { sessionId, turn: 0, completed: true, text, inputTokens: 0 }
     releaseHeld()
-    const decision = decide({ ...gateInput(text, sessionId, 0, true), outcome, requested: true })
+    // A job hit is not a reply to something the owner just wrote: quiet hours hold it and the daily limit drops it; only the
+    // cooldown (the owner may have just been told something) and the token-budget skip are waived, as before ae0a1ba.
+    const decision = decide({ ...gateInput(text, sessionId, 0, true), outcome, cooldownFree: true })
     if (decision.kind === 'skip') return Promise.resolve({ kind: 'skip', reason: decision.reason })
     if (decision.kind === 'hold') {
       dispatch(decision, outcome, undefined, job.n)
@@ -607,6 +616,12 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     }
     // Not forced here: the owner's message itself triggers the passive digest (im/stored); a turn only follows the clock.
     releaseHeld()
+    // The turn already told the owner through the plugin (a new job's read-back): its end text is a second word on it.
+    if (pluginSent.delete(outcome.sessionId)) {
+      save()
+      emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: outcome.turn, reason: 'plugin-sent-this-turn', chars: outcome.text.length })
+      return
+    }
     // The owner's own message started this turn: its text is the answer they asked for, not an unprompted push, so the cooldown does not hold it.
     const decision = decide({ ...gateInput(outcome.text, outcome.sessionId, outcome.turn, paid), outcome, requested: ownerAsked(outcome.sessionId) })
     dispatch(decision, outcome, quoteFor())
@@ -653,7 +668,10 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   ctx.effect(() => {
     const offEvent = ctx.on('session/event', (session: any, event: any) => {
       try {
-        if (event?.type === 'turn/start' && typeof session?.id === 'string') turnStarted.set(session.id, now())
+        if (event?.type === 'turn/start' && typeof session?.id === 'string') {
+          turnStarted.set(session.id, now())
+          pluginSent.delete(session.id)
+        }
         if (tracker.manages(session) && typeof session?.id === 'string') managedSessions.add(session.id)
         if (event?.type === 'user/message' && event?.data?.source?.kind === 'im') rememberIm(session?.id, event.data)
         const outcome = tracker.observe(session, event)
@@ -689,7 +707,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         if (message?.chat?.key !== key || message?.sender?.self || message?.sender?.id !== config.ownerOpenId) return
         state.boundTo = key
         if (typeof message.key === 'string') state.inbound = { key: message.key, at: now() }
-        if (typeof message.text === 'string') inboundText = message.text.slice(0, 500)
+        // A `/follow` command never starts a turn, so it is not the text a tool call has to match: the last non-command message stays.
+        if (typeof message.text === 'string' && message.command?.name.toLowerCase() !== 'follow' && commandOfText(message.text) === undefined) inboundText = message.text.slice(0, 500)
         onRollover()
         if (state.circuitOpenAt === undefined) {
           save()
@@ -711,20 +730,24 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     })
     // The owner's `/follow …` commands are answered here, before any model turn: a leading-slash command is the control
     // channel (DESIGN-v3 §4), and a mistyped one gets the usage text rather than a turn that might guess. Everything else
-    // goes on down the waterfall (dsh-im-session-commands passes /follow through; the dispatcher is the innermost fallback).
+    // goes on down the waterfall (the dispatcher is the innermost fallback). Listener order is load-order dependent: this hook
+    // and dsh-im-session-commands both prepend, so the one loaded later runs first; the command path is safe only while
+    // 'follow' is not in that plugin's passthrough list (it returns next() for a name it does not know).
     const jobDeps = { jobs, checksDir: checks, now, save: saveJobsNow, emit, timeZone: config.timeZone, timerRunning: () => timerRunning() }
-    const commandText = (cmd: Exclude<ReturnType<typeof parseFollowCommand>, undefined>, messageKey: string): string => {
+    const usage = (cmd: Extract<FollowCommand, { kind: 'usage' }>): string => (cmd.said === undefined ? FOLLOW_USAGE : `没看懂：${cmd.said}\n${FOLLOW_USAGE}`)
+    const commandText = (cmd: FollowCommand, messageKey: string): string => {
       if (cmd.kind === 'list') return listFollowJobs(jobDeps)
-      if (cmd.kind === 'usage') return FOLLOW_USAGE
+      if (cmd.kind === 'usage') return usage(cmd)
       if (cmd.kind === 'stop' && cmd.n === undefined && !cmd.all) {
         // A bare stop names the one job there is; with none or several the owner has to say which.
         const active = jobs.jobs.filter((j) => j.status === 'active')
         if (active.length !== 1) return active.length === 0 ? `现在没有在盯的任务\n${FOLLOW_USAGE}` : `${FOLLOW_USAGE}\n在盯的任务：${active.map((j) => `#${j.n}`).join(' ')}`
         return cancelFollowJobs(jobDeps, { n: active[0]!.n }, messageKey, 'by-command').text
       }
-      const input = cancelInputOf(cmd)
-      return input === undefined ? FOLLOW_USAGE : cancelFollowJobs(jobDeps, input, messageKey, 'by-command').text
+      return cancelFollowJobs(jobDeps, cancelInputOf(cmd)!, messageKey, 'by-command').text
     }
+    /** The job a command answer is about, for the log: a stop or a feedback names it; stop all and list name none. */
+    const jobOfCommand = (cmd: FollowCommand): number | undefined => cmd.kind === 'feedback' ? cmd.n : cmd.kind === 'stop' ? cmd.n : undefined
     const offCommand = ctx.on('im/message', async (event: any, next: () => Promise<any>) => {
       const message = event?.message
       // Only the owner, in their own private chat: the same check im/stored makes; anyone else's message goes on unchanged.
@@ -734,17 +757,21 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         if (looksLikeCommand) emit({ ts: now(), event: 'follow-command', outcome: 'not-owner' })
         return next()
       }
-      const cmd = parseFollowCommand(message.command ?? commandOfText(message.text))
-      if (cmd === undefined) {
-        if (looksLikeCommand) emit({ ts: now(), event: 'follow-command', outcome: 'unparsed', reason: message.command === undefined ? 'text' : 'parsed' })
+      const found = followCommand(message)
+      if (found === undefined) {
+        if (looksLikeCommand) emit({ ts: now(), event: 'follow-command', outcome: 'not-a-command' })
         return next()
       }
+      const { path, command: cmd } = found
       try {
-        const outcome: TurnOutcome = { sessionId: 'follow-command', turn: 0, completed: true, text: commandText(cmd, String(message.key ?? '')), inputTokens: 0 }
+        emit({ ts: now(), event: 'follow-command', outcome: cmd.kind, path })
+        const text = commandText(cmd, String(message.key ?? ''))
+        const outcome: TurnOutcome = { sessionId: 'follow-command', turn: 0, completed: true, text, inputTokens: 0 }
         // The owner asked for this answer: nothing holds or drops it except the circuit. It is not charged to any turn.
+        const job = jobOfCommand(cmd)
         const decision = decide({ ...gateInput(outcome.text, outcome.sessionId, 0, true), outcome, requested: true, command: true })
-        if (decision.kind === 'skip') emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: 0, reason: decision.reason })
-        else dispatch(decision, outcome, quoteFor(), undefined, { op: `follow-command:${String(message.key ?? '')}:${now()}` })
+        if (decision.kind === 'skip') emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: 0, reason: decision.reason, job })
+        else dispatch(decision, outcome, quoteFor(), job, { op: `follow-command:${String(message.key ?? '')}:${now()}`, command: true })
       } catch (e) {
         emit({ ts: now(), event: 'error', reason: redact(String((e as Error)?.message ?? e)), level: 'error' })
       }

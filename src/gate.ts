@@ -15,8 +15,9 @@ export interface GateInput {
   bound: boolean
   /** The caller already charged this turn and it hit the cap: the content is paid for, let it through. */
   paid?: boolean
-  /** The owner asked for it (a follow job's result, or the reply to the owner's own message): the cooldown, quiet hours and the
-   *  daily limit (all meant for unsolicited pushes) neither hold nor drop it. The circuit still does. */
+  /** The owner just wrote and this is the reply (a turn's text, a command answer, the read-back of a new job): the cooldown,
+   *  quiet hours and the daily limit (all meant for unsolicited pushes) neither hold nor drop it. The circuit still does.
+   *  Not for a follow job's hit: the owner did not just write, so it keeps the quiet-hours hold and the daily limit. */
   requested?: boolean
   /** A notice the plugin owes the owner without being asked (the day's budget ran out with jobs still active): the cooldown
    *  does not hold it; quiet hours and the daily limit still do, since the owner did not just write. */

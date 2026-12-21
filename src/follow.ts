@@ -57,7 +57,8 @@ export interface FollowDeps {
    * Send the owner the read-back of a created job straight from the plugin (DESIGN-v3 §2.1: one message, no model turn).
    * Resolves false when nothing was sent; the tool then hands the text to the model to relay.
    */
-  tellUser?(text: string, n: number): Promise<boolean>
+  /** The plugin's own message to the owner (the read-back of a new job); sessionId is the turn that called the tool. */
+  tellUser?(text: string, n: number, sessionId?: string): Promise<boolean>
 }
 
 /** What `deps` needs for closing and listing jobs: shared by the follow_cancel / follow_list tools and the `/follow` commands. */
@@ -504,7 +505,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         deps.save()
         deps.jobAdded?.()
         deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'ok', job: job.n, reason: `every ${args.everyMinutes}m ${run.status}`, ...(caller.proof ? { proof: caller.proof } : {}) })
-        return created(deps, job, run, quietNow(), replaced?.n)
+        return created(deps, job, run, quietNow(), replaced?.n, sessionId)
       } catch (e) {
         if (e instanceof ArgError) {
           if (!logged) failed(redactShort(e.message))
@@ -690,23 +691,30 @@ export function cancelFollowJobs(deps: JobDeps, input: CancelInput, messageKey: 
     return { ok: true, n: job.n, text: `已记下：跟进任务 #${job.n} ${feedback === 'done' ? '做完了' : '的结果没用'}` }
   }
   if (job.status === 'reported') return { ok: true, n: job.n, text: `#${job.n} 已经结束（已出过结果）` }
+  // A job that was closed (stopped, replaced, ended without a result) still takes the owner's word about its result.
+  if (job.status !== 'active' && feedback) {
+    job.feedback = { kind: feedback, at: deps.now(), messageKey }
+    deps.save()
+    return { ok: true, n: job.n, text: `已记下：跟进任务 #${job.n} ${feedback === 'done' ? '做完了' : '的结果没用'}（#${job.n} 已经关闭）` }
+  }
   if (job.status !== 'active') return { ok: true, n: job.n, text: `#${job.n} 已经关闭` }
   closeFollowJob(deps, job, why, feedback, messageKey)
   return { ok: true, n: job.n, text: `跟进任务 #${job.n} 已关闭` }
 }
 
-/** The text of follow_list: active jobs, then at most three ended ones. */
+/** The text of follow_list: active jobs, then at most three ended ones; each group newest first. */
 export function listFollowJobs(deps: JobDeps): string {
   const opts = { timeZone: deps.timeZone, today: dateKey(deps.now(), tzOf(deps)) }
-  const active = deps.jobs.jobs.filter((j) => j.status === 'active')
-  const ended = deps.jobs.jobs.filter((j) => j.status === 'reported').sort((a, b) => b.n - a.n)
+  const newest = (a: Job, b: Job) => b.n - a.n
+  const active = deps.jobs.jobs.filter((j) => j.status === 'active').sort(newest)
+  const ended = deps.jobs.jobs.filter((j) => j.status === 'reported').sort(newest)
   const lines: string[] = []
   // The timer is an internal; it is mentioned only when it is not running, which is the one case the user must act on.
   if (deps.timerRunning?.() === false) lines.push('注意：检查没在跑，重启 dsh 后恢复')
   lines.push(...active.map((j) => describeJob(j, opts)))
   lines.push(...ended.slice(0, ENDED_SHOWN).map((j) => describeJob(j, opts)))
   if (active.length === 0 && ended.length === 0) lines.push('没有在盯的任务')
-  if (ended.length > ENDED_SHOWN) lines.push(`另有 ${ended.length - ENDED_SHOWN} 个已结束`)
+  if (ended.length > ENDED_SHOWN) lines.push(`另有 ${ended.length - ENDED_SHOWN} 个未显示`)
   return lines.join('\n')
 }
 
@@ -733,14 +741,14 @@ export function readbackText(n: number, a: { watch: string; check: { kind: strin
   return [
     `在盯：${a.watch}${a.replaces ? `（接替 #${a.replaces}）` : ''}，每 ${everyText(a.everyMinutes)}${a.check.kind === 'model' ? '看' : '查'}一次`,
     `现在：${now}${quiet ? '（现在是静默期，命中也等静默期结束一起发）' : ''}`,
-    `有动静会以「#${n}」开头发你。不想盯了直接说。`,
+    `有动静会以「#${n}」开头发你。不想盯了发 /follow stop ${n}`,
   ].join('\n')
 }
 
 /** The user is told by the plugin; the model gets one sentence, or the read-back to relay when the send failed. */
-async function created(deps: FollowDeps, job: Job, run: FirstRun, quiet: boolean, replaces?: number): Promise<{ ok: true; n: number; text: string }> {
+async function created(deps: FollowDeps, job: Job, run: FirstRun, quiet: boolean, replaces?: number, sessionId?: string): Promise<{ ok: true; n: number; text: string }> {
   const text = readbackText(job.n, { watch: job.watch, everyMinutes: job.everyMinutes, replaces, check: job.check.kind === 'script' ? { kind: 'script', emptyNote: job.check.emptyNote } : { kind: 'model' } }, run, quiet)
-  const told = deps.tellUser === undefined ? false : await deps.tellUser(text, job.n)
+  const told = deps.tellUser === undefined ? false : await deps.tellUser(text, job.n, sessionId)
   return { ok: true, n: job.n, text: told ? TOLD : text + '\n（这条确认没有发出去，请原样转告用户）' }
 }
 
