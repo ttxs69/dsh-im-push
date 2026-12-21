@@ -787,16 +787,5 @@ function cleanup() {
 }
 
 // Ctrl-C or a termination signal: the host and the gateway must not outlive the driver.
-for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
-  process.on(sig, () => {
-    log('cleanup', sig)
-    // A second signal must not cut the cleanup short: this handler is replaced, the first one finishes.
-    process.on(sig, () => log('cleanup', `${sig} again: cleanup still running`))
-    cleanup().finally(() => process.exit(130))
-  })
-}
-process.on('uncaughtException', (e) => {
-  log('fatal', e?.stack ?? String(e))
-  process.exitCode = 1
-  cleanup().finally(() => process.exit(1))
-})
+
+main().catch((e) => { log('fatal', e?.stack ?? String(e)); process.exitCode = 1 })
