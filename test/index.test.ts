@@ -798,3 +798,33 @@ test('the exhausted notice is held, not lost, when the owner is in quiet hours',
   assert.equal(h.sent.length, 0)
   assert.ok(h.state().held.some((item: any) => item.text === '今天额度用完了，#2 零点接着盯'), JSON.stringify(h.state().held))
 })
+
+test('the caller proof takes the IM message this instance saw live: the session log may still lack it', async (t) => {
+  const h = host(t, {})
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-1', text: '盯一下 CI' })
+  h.emit('session/event', { id: 's1' }, { type: 'user/message', data: { source: { kind: 'im' }, content: [{ type: 'text', text: '<im-chat key="stub:1|user:owner" source="stub" type="direct" />\n<im-message>盯一下 CI</im-message>' }] } })
+  const readEvents = async () => []
+  const out = await h.tools.get('follow_create')!.execute({ watch: 'CI', goal: 'CI 绿', check: { kind: 'model', question: 'CI 红了吗' }, everyMinutes: 30, notify: { rules: [{ text: 'CI 连续红了 3 次' }] }, end: { kind: 'result' } }, { agent: { session: { id: 's1', header: { cwd: '/tmp/wd' }, readEvents } } })
+  assert.equal(out.text, '已告知用户，不要再复述')
+  assert.equal(jobRow(h, 1).origin?.messageKey, 'm-1')
+})
+
+test('the dispatch session\'s bare turn text (a dot or nothing) is dropped before it reaches the owner; anything else, and every own send, goes on', async (t) => {
+  const h = host(t, {})
+  const hook = h.handlers.get('im/before-send')!
+  let next = 0
+  for (const content of ['.', '。 ', '', [{ type: 'text', text: '.' }]]) {
+    const outgoing: any = { chat: 'stub:1|user:owner', options: { session: 's-dispatch' }, content }
+    await hook(outgoing, async () => { next++ })
+    assert.equal(outgoing.drop, 'im-push: empty turn text')
+  }
+  assert.equal(next, 0)
+  const real: any = { chat: 'stub:1|user:owner', options: { session: 's-dispatch' }, content: '建好了' }
+  await hook(real, async () => { next++ })
+  const own: any = { chat: 'stub:1|user:owner', options: { operationId: 'follow-create:1:1' }, content: '.' }
+  await hook(own, async () => { next++ })
+  const otherChat: any = { chat: 'stub:1|group:1', options: {}, content: '.' }
+  await hook(otherChat, async () => { next++ })
+  assert.deepEqual([real.drop, own.drop, otherChat.drop, next], [undefined, undefined, undefined, 3])
+  assert.equal(h.log().filter((l) => l.event === 'send' && l.op === 'turn-text' && l.outcome === 'dropped').length, 4)
+})

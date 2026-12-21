@@ -310,3 +310,20 @@ test('a v1 file with a pending first-report wake loads as version 2 and the wake
   saveJobs(h.file, loaded)
   assert.equal(JSON.parse(readFileSync(h.file, 'utf8')).version, 2, 'the next save writes the current version')
 })
+
+test('output that goes silent after the baseline is not a change: it becomes the baseline and the next words are', async (t) => {
+  const h = home(t)
+  const out = join(h.dir, 'out.txt')
+  writeFileSync(out, 'first note')
+  const j = job({ check: h.landed('check.sh', 'cat ' + JSON.stringify(out)) })
+  const first = await checkJob(j, h.checks, 0)
+  assert.equal(first.reason, 'baseline')
+  j.baseline = first.digest
+  writeFileSync(out, '')
+  const silent = await checkJob(j, h.checks, 0)
+  assert.deepEqual([silent.changed, silent.reason, silent.output], [false, 'same', undefined])
+  j.baseline = silent.digest
+  assert.equal((await checkJob(j, h.checks, 0)).reason, 'same')
+  writeFileSync(out, 'changed for real')
+  assert.equal((await checkJob(j, h.checks, 0)).reason, 'changed')
+})

@@ -332,6 +332,9 @@ export async function checkJob(job: Job, dir: string, now: number): Promise<Chec
   const r = await runScript(path, c.args ?? [], { cwd: c.cwd })
   if (!r.ok) return { changed: true, reason: 'script-failed', digest: r.digest, ...scrubbed(r.error ?? 'script failed', (error) => ({ error: error.slice(0, 200) })) }
   if (job.baseline !== undefined && r.digest === job.baseline) return { changed: false, reason: 'same', digest: r.digest }
+  // Silence after a baseline is not a change: the contract is to print only when something is worth saying, so an output
+  // that went from words to nothing (a first-run note, then a steady state) becomes the baseline without waking anyone.
+  if (job.baseline !== undefined && r.output.trim() === '') return { changed: false, reason: 'same', digest: r.digest }
   return { changed: true, reason: job.baseline === undefined ? 'baseline' : 'changed', digest: r.digest, ...scrubbed(r.output, (output) => ({ output: output.length > OUTPUT_MAX ? output.slice(0, OUTPUT_MAX) + '\n…（已截断）' : output })) }
 }
 

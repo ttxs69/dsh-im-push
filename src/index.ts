@@ -197,6 +197,30 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   }
   // The model's handle on follow jobs. Registered in the plugin's own scope.
   let pokeTimer: (() => void) | undefined
+  const refuse = (reason: string) => ({ ok: false as const, reason: `跟进任务只能由 owner 在 IM 里发起：${reason}` })
+  // Latest IM message this instance saw arrive on a session, by session id. It is the same evidence the session log holds, read
+  // while it is certain to exist.
+  const imSeen = new Map<string, { data: any; at: number }>()
+  const rememberIm = (sessionId: unknown, data: any) => {
+    if (typeof sessionId !== 'string') return
+    if (imSeen.size >= 50) imSeen.delete(imSeen.keys().next().value as string)
+    imSeen.set(sessionId, { data, at: now() })
+  }
+  type Proof = { ok: true; origin: { chat: string; messageKey: string; at: number; text: string } } | { ok: false; reason: string }
+  const prove = (data: any): Proof => {
+    if (data?.source?.kind !== 'im') return refuse(`这轮输入不是 IM 消息（来源 ${JSON.stringify(data?.source ?? null).slice(0, 60)}）`)
+    const header = imChatHeader(data.content)
+    if (header?.key !== key) return refuse(`消息来自聊天 ${header?.key ?? '未知'}，不是 owner 私聊 ${key}`)
+    // Only the owner's messages are recorded from that chat; a body that is not the latest of them cannot be proven to be the owner's.
+    if (state.boundTo !== key || !state.inbound || inboundText !== header.body) return refuse('对不上 owner 最近发的那条消息，无法确认发送者')
+    return { ok: true, origin: { chat: key, messageKey: state.inbound.key, at: state.inbound.at, text: inboundText } }
+  }
+  // The QQ renderer publishes a session's own turn text. The dispatch session answers a successful follow_create with a bare
+  // period (the tool asks for that), which would reach the owner as a lone dot: a send without an operation id (ours always
+  // carry one) whose text is empty or only dots is dropped.
+  const DOT_ONLY = /^[.。．…]*$/
+  const fragmentText = (fragment: any): string =>
+    typeof fragment === 'string' ? fragment : Array.isArray(fragment) ? fragment.map(fragmentText).join('') : Array.isArray(fragment?.children) ? fragment.children.map(fragmentText).join('') : ''
   if (ctx.tools?.register) {
     registerFollowTools(ctx as any, {
      jobs, checksDir: checks, now, schedule: ctx.get('schedule'),
@@ -215,8 +239,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         lastReject.set(sessionId, code)
       },
       caller: async (exec) => {
-        const refuse = (reason: string) => ({ ok: false as const, reason: `跟进任务只能由 owner 在 IM 里发起：${reason}` })
         const session = exec.agent?.session
+        // The live record first: this instance saw the IM message arrive on that session. The session log below did not always
+        // show it seconds later (0.3.0 refused the owner's first request for that reason).
+        const seen = typeof session?.id === 'string' ? imSeen.get(session.id) : undefined
+        if (seen?.data?.source?.kind === 'im') return prove(seen.data)!
         if (typeof session?.readEvents !== 'function') return refuse('这个会话没有可读的消息记录')
         let events: readonly any[]
         try {
@@ -225,16 +252,9 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
           return refuse(`读不到会话消息：${redact(String((e as Error)?.message ?? e)).slice(0, 120)}`)
         }
         // Runtime context (skills, clock) also arrives as user/message after the IM turn; the proof is the latest IM-sourced one.
-        const last = [...events].reverse().find((e) => e?.type === 'user/message' && e?.data?.source?.kind === 'im')
-        const data = last?.data
-        if (!last) return refuse('这个会话还没有用户消息')
-        if (!last) return refuse('这个会话还没有 IM 消息')
-        if (data?.source?.kind !== 'im') return refuse(`这轮输入不是 IM 消息（来源 ${JSON.stringify(data?.source ?? null).slice(0, 60)}）`)
-        const header = imChatHeader(data.content)
-        if (header?.key !== key) return refuse(`消息来自聊天 ${header?.key ?? '未知'}，不是 owner 私聊 ${key}`)
-        // Only the owner's messages are recorded from that chat; a body that is not the latest of them cannot be proven to be the owner's.
-        if (state.boundTo !== key || !state.inbound || inboundText !== header.body) return refuse('对不上 owner 最近发的那条消息，无法确认发送者')
-        return { ok: true as const, origin: { chat: key, messageKey: state.inbound.key, at: state.inbound.at, text: inboundText } }
+        const data = [...events].reverse().find((e) => e?.type === 'user/message' && e?.data?.source?.kind === 'im')?.data
+        if (!data) return refuse('这个会话还没有用户消息')
+        return prove(data)
       },
       save: saveJobsNow, emit,
     })
@@ -634,6 +654,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   ctx.effect(() => {
     const offEvent = ctx.on('session/event', (session: any, event: any) => {
       try {
+        if (event?.type === 'user/message' && event?.data?.source?.kind === 'im') rememberIm(session?.id, event.data)
         const outcome = tracker.observe(session, event)
         if (outcome) handle(outcome)
         // A reload between turn/start and turn/end leaves this instance without the entry: say so instead of losing the turn silently.
@@ -643,6 +664,16 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       } catch (e) {
         emit({ ts: now(), event: 'error', reason: redact(String((e as Error)?.message ?? e)), level: 'error' })
       }
+    })
+    // A lone dot or nothing from the dispatch session's own turn text is not a message (see DOT_ONLY).
+    const offTurnText = ctx.on('im/before-send', (outgoing: any, next: () => Promise<void>) => {
+      const own = outgoing?.chat === key && outgoing?.options?.operationId === undefined
+      if (own && DOT_ONLY.test(fragmentText(outgoing?.content).trim())) {
+        outgoing.drop = 'im-push: empty turn text'
+        emit({ ts: now(), event: 'send', op: 'turn-text', outcome: 'dropped', session: outgoing?.options?.session, chars: 0 })
+        return
+      }
+      return next()
     })
     const offDisposed = ctx.on('session/disposed', (session: any) => tracker.forget(session?.id))
     // 「做了 n」 is answered by the im/stored receipt; the dispatch session spends no turn on it when that receipt went out.
@@ -761,6 +792,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         inFlight = undefined
       }
       offEvent()
+      offTurnText()
       offMessage()
     offStored()
       offDisposed()
