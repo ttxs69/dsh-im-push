@@ -2,7 +2,8 @@ import { chmodSync, closeSync, mkdirSync, openSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { resolveConfig, type RawConfig } from './config.ts'
-import { imChatHeader, registerFollowTools, startCheckTimer } from './follow.ts'
+import { cancelInputOf, commandOfText, FOLLOW_USAGE, parseFollowCommand } from './command.ts'
+import { cancelFollowJobs, imChatHeader, listFollowJobs, registerFollowTools, startCheckTimer } from './follow.ts'
 import { isQuietText } from './gate.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
 import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
@@ -26,7 +27,7 @@ export interface ContextLike {
   }
   get(name: string): any
   tools?: { register(tool: unknown): unknown }
-  on(event: string, handler: (...args: any[]) => any): () => void
+  on(event: string, handler: (...args: any[]) => any, options?: { prepend?: boolean }): () => void
   effect(body: () => () => void): unknown
   logger?: { error(...args: unknown[]): void }
   config: RawConfig
@@ -708,6 +709,47 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         emit({ ts: now(), event: 'error', reason: redact(String((e as Error)?.message ?? e)), level: 'error' })
       }
     })
+    // The owner's `/follow …` commands are answered here, before any model turn: a leading-slash command is the control
+    // channel (DESIGN-v3 §4), and a mistyped one gets the usage text rather than a turn that might guess. Everything else
+    // goes on down the waterfall (dsh-im-session-commands passes /follow through; the dispatcher is the innermost fallback).
+    const jobDeps = { jobs, checksDir: checks, now, save: saveJobsNow, emit, timeZone: config.timeZone, timerRunning: () => timerRunning() }
+    const commandText = (cmd: Exclude<ReturnType<typeof parseFollowCommand>, undefined>, messageKey: string): string => {
+      if (cmd.kind === 'list') return listFollowJobs(jobDeps)
+      if (cmd.kind === 'usage') return FOLLOW_USAGE
+      if (cmd.kind === 'stop' && cmd.n === undefined && !cmd.all) {
+        // A bare stop names the one job there is; with none or several the owner has to say which.
+        const active = jobs.jobs.filter((j) => j.status === 'active')
+        if (active.length !== 1) return active.length === 0 ? `现在没有在盯的任务\n${FOLLOW_USAGE}` : `${FOLLOW_USAGE}\n在盯的任务：${active.map((j) => `#${j.n}`).join(' ')}`
+        return cancelFollowJobs(jobDeps, { n: active[0]!.n }, messageKey, 'by-command').text
+      }
+      const input = cancelInputOf(cmd)
+      return input === undefined ? FOLLOW_USAGE : cancelFollowJobs(jobDeps, input, messageKey, 'by-command').text
+    }
+    const offCommand = ctx.on('im/message', async (event: any, next: () => Promise<any>) => {
+      const message = event?.message
+      // Only the owner, in their own private chat: the same check im/stored makes; anyone else's message goes on unchanged.
+      const looksLikeCommand = commandOfText(message?.text) !== undefined
+      if (message?.chat?.key !== key || message?.sender?.self || message?.sender?.id !== config.ownerOpenId) {
+        // Diagnostic only (no text, no openid): a `/follow` from someone who is not the owner goes on unchanged.
+        if (looksLikeCommand) emit({ ts: now(), event: 'follow-command', outcome: 'not-owner' })
+        return next()
+      }
+      const cmd = parseFollowCommand(message.command ?? commandOfText(message.text))
+      if (cmd === undefined) {
+        if (looksLikeCommand) emit({ ts: now(), event: 'follow-command', outcome: 'unparsed', reason: message.command === undefined ? 'text' : 'parsed' })
+        return next()
+      }
+      try {
+        const outcome: TurnOutcome = { sessionId: 'follow-command', turn: 0, completed: true, text: commandText(cmd, String(message.key ?? '')), inputTokens: 0 }
+        // The owner asked for this answer: nothing holds or drops it except the circuit. It is not charged to any turn.
+        const decision = decide({ ...gateInput(outcome.text, outcome.sessionId, 0, true), outcome, requested: true, command: true })
+        if (decision.kind === 'skip') emit({ ts: now(), event: 'skip', session: outcome.sessionId, turn: 0, reason: decision.reason })
+        else dispatch(decision, outcome, quoteFor(), undefined, { op: `follow-command:${String(message.key ?? '')}:${now()}` })
+      } catch (e) {
+        emit({ ts: now(), event: 'error', reason: redact(String((e as Error)?.message ?? e)), level: 'error' })
+      }
+      return { kind: 'handled', by: name }
+    }, { prepend: true })
     // No turn may come for hours; the day must still roll over at local midnight.
     const scheduleMidnight = (): void => {
       let wait = nextLocalMidnight(now(), config.timeZone) - now() + 1000
@@ -756,7 +798,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       }
       offEvent()
       offTurnText()
-    offStored()
+      offStored()
+      offCommand()
       offDisposed()
       for (const wake of sleepers) wake()
       for (const t of timers) clearTimeout(t)

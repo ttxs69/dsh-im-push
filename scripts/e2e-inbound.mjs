@@ -18,8 +18,10 @@
 //   2. the check output goes empty after the first run → no follow-wake, no turn (lastCheckReason=same).
 //   3. the check output changes → follow-wake → one turn → one outbound 「#n …」 push.
 //   4. the owner answers 「都取消吧」 (no word list ever had it) → the dispatch session closes the job through follow_cancel, one reply.
+//   4b. the owner asks for the job again, then sends `/follow stop all` → the plugin's im/message listener answers before the
+//      dispatcher: follow-cancel reason by-command, one reply 「已关闭 #n」, ZERO dispatch turns since that message.
 //   5. the same request from another user → no job (the admission rule names the owner only).
-//   Last: the whole run published exactly three messages, all to the owner (fake gateway REST, no time window).
+//   Last: the whole run published exactly five messages, all to the owner (fake gateway REST, no time window).
 //
 // Steps: npm run check → npm pack → fresh DSH_HOME → dsh plugin add <bundle> <tarball> → one patch (deploy
 // fragments, the real QQ adapter row pointed at the fake gateway, the admission-rule plugin, im-push, the provider)
@@ -513,7 +515,7 @@ const READBACK_RE = /^在盯：(.+)，每 (\d+) (分钟|小时)查一次\n现在
 
 const pluginEvents = () => readJsonl(PLUGIN_LOG)
 // What the scenarios found: job number and sessions, for the table and the report.
-let n, dispatchSession, taskSession
+let n, n2, dispatchSession, taskSession
 // The host this run started; the cleanup stops it from any exit path, signals included.
 let host
 const tableOf = () => ['| group | # | assertion | evidence | verdict |', '|---|---|---|---|---|', ...rows.map((r) => `| ${r.group} | ${r.scenario} | ${r.assertion} | ${r.evidence.replace(/\|/g, '\\|')} | ${r.pass === null ? 'NOT RUN' : r.pass ? 'PASS' : 'FAIL'} |`)].join('\n')
@@ -649,6 +651,34 @@ async function main() {
     check('4', 'plugin', `the owner gets one reply to 「${STOP_TEXT}」: one dispatch turn, one outbound, not held by the cooldown`, turns4.length === 1 && out4.length === 1 && bodyText(out4[0]).trim() !== '' && !held4.length, `dispatch turns since: ${turns4.length}; outbound: ${out4.map((o) => JSON.stringify(bodyText(o).slice(0, 60))).join(' | ') || 'none'}; held: ${held4.length}`)
     const dropped4 = pluginEvents().filter((e) => e.event === 'send' && e.op === 'turn-text' && e.outcome === 'dropped' && e.ts >= s4)
     check('4', 'plugin', 'the renderer\'s copy of that reply is dropped (the plugin is the one sender): one turn-text drop after the request', dropped4.length === 1, `turn-text drops since the request: ${dropped4.length}`)
+    // ---- Scenario 4b: the owner stops by command → the plugin answers, no model turn --------------------------------------
+    // The job of scenario 4 is closed, so a second one goes through the model first. Then `/follow stop all`: the plugin's
+    // im/message listener runs ahead of the dispatcher (dsh-im-session-commands passes /follow through), so the dispatch
+    // session gets no turn for it; the session log is checked for it after the host stops (the wire row in report()).
+    const s4a = Date.now()
+    deliver(OWNER, OWNER_TEXT)
+    const created2 = await waitFor(() => {
+      const last = creates().at(-1)
+      if (!last || last.ts < s4a) return false
+      if (last.outcome !== 'ok') throw new Error(`follow-create failed: ${last.reason}`)
+      return last
+    }, { timeoutMs: 300_000, label: 'scenario 4b: follow-create ok', everyMs: 1000 })
+    n2 = created2.job
+    await waitFor(() => { const t = turnsOf(dispatchSession).filter((x) => x.ts >= s4a); return t.length >= 1 && Date.now() - t.at(-1).ts > 8_000 ? t : false }, { timeoutMs: 240_000, label: 'scenario 4b: the create turn to end', everyMs: 2000 })
+    await waitFor(() => sendsTo(OWNER, s4a).length >= 1, { timeoutMs: 60_000, label: 'scenario 4b: the read-back', everyMs: 1000 })
+    await sleep(10_000)
+    const CMD_TEXT = '/follow stop all'
+    const s4b = Date.now()
+    deliver(OWNER, CMD_TEXT)
+    const cancel2 = await waitFor(() => pluginEvents().find((e) => e.event === 'follow-cancel' && e.job === n2 && e.ts >= s4b) ?? false, { timeoutMs: 60_000, label: 'scenario 4b: follow-cancel', everyMs: 500 })
+    await waitFor(() => sendsTo(OWNER, s4b).length >= 1, { timeoutMs: 60_000, label: 'scenario 4b: the reply', everyMs: 1000 })
+    await sleep(15_000)
+    const turns4b = turnsOf(dispatchSession).filter((x) => x.ts >= s4b)
+    const out4b = sendsTo(OWNER, s4b)
+    const held4b = pluginEvents().filter((e) => (e.event === 'hold' || e.event === 'skip') && e.ts >= s4b)
+    check('4b', 'plugin', `「${CMD_TEXT}」 closes job #${n2} by command: follow-cancel reason by-command`, jobOf(n2)?.status === 'closed' && cancel2.reason === 'by-command', `status ${jobOf(n2)?.status}; follow-cancel reason ${cancel2.reason}`)
+    check('4b', 'plugin', `the owner gets exactly one reply to 「${CMD_TEXT}」: 「已关闭 #${n2}」, not held, nothing skipped`, out4b.length === 1 && bodyText(out4b[0]).trim() === `已关闭 #${n2}` && !held4b.length, `${out4b.length} outbound: ${out4b.map((o) => JSON.stringify(bodyText(o).slice(0, 60))).join(' | ') || 'none'}; held/skipped: ${held4b.length}`)
+    check('4b', 'plugin', `ZERO dispatch turns since 「${CMD_TEXT}」: the plugin consumed the message before the dispatcher`, turns4b.length === 0, `dispatch turns since: ${turns4b.length}`)
     // ---- Scenario 5: another user cannot create a job --------------------------------------------------------------
     const s5 = Date.now()
     const sessionsBefore = sessionIds().length
@@ -661,10 +691,11 @@ async function main() {
 
     // ---- Last: the whole run's outbound traffic, no time window --------------------------------------------------------
     // The per-scenario rows sample their own window. This one counts everything the fake gateway was asked to publish: a
-    // retry, a digest or a second push that arrives late shows up here and nowhere else. Expected: read-back, push, reply.
+    // retry, a digest or a second push that arrives late shows up here and nowhere else. Expected: read-back, push, reply,
+    // read-back of the second job, the command's reply.
     const every = GW.sends
     const judged = Boolean(ran3 && loneDot)
-    check('last', 'plugin', 'the whole run published exactly 3 messages, all to the owner (read-back, push, reply)', judged ? every.length === 3 && every.every((s) => s.kind === 'users' && s.openid === OWNER) : null, judged ? `${every.length} message(s): ${every.map((s) => `${s.kind}:${s.openid} ${JSON.stringify(bodyText(s).slice(0, 40))}`).join(' | ') || 'none'}` : `not judged: ${ran3 ? 'the dispatch turn did not end with a lone dot' : 'scenario 3 did not run'}`)
+    check('last', 'plugin', 'the whole run published exactly 5 messages, all to the owner (read-back, push, reply, read-back, command reply)', judged ? every.length === 5 && every.every((s) => s.kind === 'users' && s.openid === OWNER) : null, judged ? `${every.length} message(s): ${every.map((s) => `${s.kind}:${s.openid} ${JSON.stringify(bodyText(s).slice(0, 40))}`).join(' | ') || 'none'}` : `not judged: ${ran3 ? 'the dispatch turn did not end with a lone dot' : 'scenario 3 did not run'}`)
 
     process.exitCode = await report()
   } catch (e) {
@@ -696,9 +727,11 @@ async function report() {
     if (dispatchSession) {
       dispatchLog.turns = tabulate(sessionEvents(dispatchSession)).turns
       const inboundTurns = dispatchLog.turns.filter((t) => t.imInbound > 0)
+      // The session log is the last word on scenario 4b: a `/follow` message that reached the model would be a user/message here.
+      const slashTurns = sessionEvents(dispatchSession).filter((e) => e.type === 'user/message' && textOf(e.data).includes('/follow')).length
       const first = dispatchLog.turns[0]?.tools[0]
       check('1', 'plugin', 'follow_create was the FIRST tool call of the dispatch session (session log)', first === 'follow_create', `tool calls of turn 1: ${JSON.stringify(dispatchLog.turns[0]?.tools ?? [])}`)
-      check('wire', 'plugin', 'both dispatch turns (create, cancel) show the owner message as user/message with source.kind=im (the evidence the log fallback reads)', inboundTurns.length === 2, `${dispatchLog.turns.length} turn(s) in ${sid(dispatchSession)}, ${inboundTurns.length} with an IM-sourced user/message`)
+      check('wire', 'plugin', 'the three model turns (create, cancel, create) show the owner message as user/message with source.kind=im (the evidence the log fallback reads); no turn ever saw `/follow`', inboundTurns.length === 3 && slashTurns === 0, `${dispatchLog.turns.length} turn(s) in ${sid(dispatchSession)}, ${inboundTurns.length} with an IM-sourced user/message, ${slashTurns} user/message with /follow`)
     }
   } catch (e) {
     check('wire', 'plugin', 'the session logs were read after the host stopped', false, String(e?.message ?? e))
@@ -728,6 +761,7 @@ function writeNotes(verdict, code, why, sessions, dispatchLog) {
     `- verdict: ${verdict} (exit ${code}) — ${rows.filter((r) => r.pass === true).length}/${rows.length} rows pass, ${rows.filter((r) => r.group === 'plugin' && r.pass === false).length} plugin rows failed`,
     `- why: ${why}`,
     `- job: #${n ?? '-'}, dispatch session ${dispatchSession ?? '(none)'}, task session ${taskSession ?? '(none)'}`,
+    `- job: #${n ?? '-'} (second job for the command: #${n2 ?? '-'}), dispatch session ${dispatchSession ?? '(none)'}, task session ${taskSession ?? '(none)'}`,
     '',
     '## Assertions',
     '',

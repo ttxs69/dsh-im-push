@@ -47,7 +47,21 @@ owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `foll
 
 脚本无 shell 运行，环境变量只有 `PATH`、`HOME`、`LANG`，其余一概不继承（没有 API key、没有 DSH 的变量）。脚本里跑 git 时，插件用 `GIT_CONFIG_*` 钉住会执行命令的配置项（`core.sshCommand`、`core.gitProxy`、`credential.helper`、`core.askPass`、`gpg.program` 等），再用环境变量 `GIT_ALLOW_PROTOCOL=file:http:https:ssh` 封掉 `git://`、`ext::` 这类会触发它们的传输，`GIT_SSH_COMMAND=/usr/bin/ssh`——仓库自己的 `.git/config` 对 `core.gitProxy` 这类项先于命令级配置生效，只靠配置项钉不住。钉不住的还有仓库自己 `.git/config` 里的 `diff.external`、`remote.*.uploadpack`、`alias.*`：脚本在不受信任的仓库里跑相应的 git 子命令时它们照样执行命令，所以检查脚本只在自己写的仓库里跑 git。注意反向的一条：有写文件工具的会话可以往 `checks/` 里写脚本，脚本以宿主用户身份执行，所以这个目录只给自己信任的会话用，不要把它开放给不信任的会话或群。
 
-到点先跑脚本：输出（stdout+stderr 的 sha-256 前 16 位）没变只推进下一次检查时间，不打扰；变了或脚本失败才唤醒任务的会话叫模型判断，值得说才推（过门控，带 operationId，记事件），推送以「#n 」开头，不带规则后缀（命中的规则编号只记在日志 follow-report 的 op 里）：「#3 CI 连续红了 3 次」；`count` 型只数命中规则（rule ≥ 1）的推送；推送成功后工具替模型结束本轮，模型不用再回「。」；model 型每次到点都叫模型。脚本连续失败只唤醒一次，之后按 2 倍指数退避（上限 6 小时）且不唤醒，成功一次清零。唤醒发出去 15 分钟会话还没轮到，就当作没醒：不计失败、不退避，下一次检查到点再试。任务自己结束时说原因：`result` 型就是命中那条推送；`count` 型推「#3 已推满 5 次，停止盯：<watch>」；`until` 型推「#3 到了 12/25，停止盯：<watch>」。owner 想停、说做完了、说结果没用，怎么说都行（「都取消吧」「不想盯了」「#2 没用」），插件不认词：每条 owner 消息都进分派会话，由模型调 `follow_cancel`（`n` 或 `all: true`，`feedback: done | useless` 记到任务行上）再回一句。插件自己只保证工具答得对：编号不存在回「没有 #n」，已关闭回「#n 已经关闭」，任务已汇报后带 feedback 只记反馈不重复关。回读末句是「不想盯了直接说」，插件不承诺任何「回某个词立刻停」的词：任务只在分派会话的模型调了 `follow_cancel` 时才停；模型只回话没调工具，任务照跑，owner 想确认就用 `follow_list` 查。一轮里最多建 3 个任务，超过工具拒「本轮建的跟进任务已到上限」，下一轮再建。`follow_list` 用 owner 看得懂的中文列出进行中的任务和最近 3 条已结束的（盯着什么、多久查一次、下次什么时候、会推什么、今天推了几条），计时器只在停了的时候才提。
+到点先跑脚本：输出（stdout+stderr 的 sha-256 前 16 位）没变只推进下一次检查时间，不打扰；变了或脚本失败才唤醒任务的会话叫模型判断，值得说才推（过门控，带 operationId，记事件），推送以「#n 」开头，不带规则后缀（命中的规则编号只记在日志 follow-report 的 op 里）：「#3 CI 连续红了 3 次」；`count` 型只数命中规则（rule ≥ 1）的推送；推送成功后工具替模型结束本轮，模型不用再回「。」；model 型每次到点都叫模型。脚本连续失败只唤醒一次，之后按 2 倍指数退避（上限 6 小时）且不唤醒，成功一次清零。唤醒发出去 15 分钟会话还没轮到，就当作没醒：不计失败、不退避，下一次检查到点再试。任务自己结束时说原因：`result` 型就是命中那条推送；`count` 型推「#3 已推满 5 次，停止盯：<watch>」；`until` 型推「#3 到了 12/25，停止盯：<watch>」。owner 想停、说做完了、说结果没用，怎么说都行（「都取消吧」「不想盯了」「#2 没用」），插件不认词：每条 owner 消息都进分派会话，由模型调 `follow_cancel`（`n` 或 `all: true`，`feedback: done | useless` 记到任务行上）再回一句。插件自己只保证工具答得对：编号不存在回「没有 #n」，已关闭回「#n 已经关闭」，任务已汇报后带 feedback 只记反馈不重复关。回读末句是「不想盯了直接说」，插件不承诺任何「回某个词立刻停」的词：用自然语言说，任务只在分派会话的模型调了 `follow_cancel` 时才停；模型只回话没调工具，任务照跑，owner 想确认就用 `/follow list` 查。想不花一轮就停，用下面的命令。一轮里最多建 3 个任务，超过工具拒「本轮建的跟进任务已到上限」，下一轮再建。`follow_list` 用 owner 看得懂的中文列出进行中的任务和最近 3 条已结束的（盯着什么、多久查一次、下次什么时候、会推什么、今天推了几条），计时器只在停了的时候才提。
+
+## 命令（不叫模型）
+
+owner 私聊里以 `/follow` 开头的消息由插件直接处理，不进分派会话，一轮模型都不花；停、查、记反馈都走和 `follow_cancel` / `follow_list` 同一段代码，答的话一样。不分大小写。
+
+| 发什么 | 回什么 |
+|---|---|
+| `/follow` 或 `/follow 后面写错了` | 用法（下面三行）；写错的命令不会交给模型 |
+| `/follow list` | 在盯的任务和最近 3 条已结束的（同 `follow_list`） |
+| `/follow stop` | 只有一个在盯的任务就停掉它；没有任务或不止一个时回用法并列出编号 |
+| `/follow stop n`、`/follow stop all` | 关 #n / 全部：「#n 已关闭」或「已关闭 #a #b」；已经关了的回「#n 已经关闭」 |
+| `/follow done n`、`/follow useless n` | 关 #n 并记下「做完了」/「结果没用」（已汇报过结果的任务只记反馈） |
+
+命令回复是 owner 自己要的：不看静默期、冷却、日上限，也不按重复内容合并；熔断打开时照常压着不发（任务照样关，熔断解除后的合并里带上这条）。别人发、群里发都不算命令，消息照常走。
 
 ## 门控与默认值
 
@@ -67,7 +81,7 @@ owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `foll
 
 已知限制：热重载期间在途的暂停不会记入 state，这类任务要手动启用（日志里 `pause` 行带任务 id，可对照）；跨重载的在途发送成功后新实例不计数，每次重载最多少计一条；重载落在 turn 中间的那一轮记 `skip:untracked-turn`，不推。多个宿主共用同一个 `DSH_HOME` 时，第二个实例拒绝加载并记 error。
 
-决策顺序：disabled → 静默（空或只有一个点）→ 预算 → 熔断 → 静默期 → 冷却 → 60 分钟内重复 → 日上限 → 未绑定 → 聊天记录不存在 → 发送。由 owner 自己那条消息开的 turn 跳过静默期、冷却和日上限（owner 醒着、刚写过）；熔断、未绑定、没有聊天记录照常拦。预算耗尽通知只免冷却，静默期照常 hold。
+决策顺序：disabled → 静默（空或只有一个点）→ 预算 → 熔断 → 静默期 → 冷却 → 60 分钟内重复 → 日上限 → 未绑定 → 聊天记录不存在 → 发送。由 owner 自己那条消息开的 turn 跳过静默期、冷却和日上限（owner 醒着、刚写过）；`/follow` 命令的回复另外不受预算和 60 分钟内重复的判定（同一条 `/follow list` 问两次答两次）；熔断、未绑定、没有聊天记录照常拦。预算耗尽通知只免冷却，静默期照常 hold。
 
 ## 发送与重试
 
@@ -121,7 +135,7 @@ spike/im-push-stub.ts 保留真实 ImService，只替换实例上的 chat/send�
 
 走真实入站链路的 e2e（`npm run e2e:inbound`，scripts/e2e-inbound.mjs，约 12 分钟，会花模型的 token）：在隔离宿主（全新 DSH_HOME、`npm pack` 装本插件、`@deepseek-ai/dsh-im-bundle`）上挂真实的 `@deepseek-ai/cordis-plugin-im-adapter-qq`，baseUrl / tokenUrl 指向脚本自己起的假 QQ 平台（HTTP + WebSocket：HELLO / IDENTIFY / READY / C2C_MESSAGE_CREATE，REST 的 token、/gateway、/users/@me、/v2/users/<openid>/messages）。owner 的消息经真实 adapter → satori intake（ImIntake.receive）→ im/message 分派进 `im-push` 预设，出站全部经 ctx.im.send（im/before-send 照常运行）落到假平台被记录；ctx.im、分派器、adapter 都不是桩。不用 dsh-im-connector：它的 adapterConfig 不能把 baseUrl 指到假平台，所以准入规则（`im.sources.provide`，只认 owner）由脚本生成的小插件提供，形状与 connector 给的一样。分派会话自己的 turn 文本只有 output renderer 才会发布，已装的插件没有一个注册 renderer，所以脚本再生成一个小插件，经公开的 `ctx.im.outputs.register` 注册一个文本 renderer，准入规则的 dispatch 指向它（`output: e2e-text`）：分派会话回复的「.」于是真的被送到 `ctx.im.send`，`im/before-send` 在那里丢掉它。场景 4 里分派会话真回复一句时，renderer 的那份也丢（插件管着的会话由插件经门控发，只发一次），断言 owner 恰好收到一条。
 
-断言：①「帮我盯 …，每 5 分钟查一次」第一次工具调用就 follow-create ok（事件带 `proof: live`，会话日志里分派会话的第一个 tool call 就是 `follow_create`），分派会话回复的孤点在 im/before-send 被丢弃（插件日志恰好一条 `send op=turn-text outcome=dropped`），owner 只收到一条回读（DESIGN-v3 §2.1 格式）；②检查输出在基线之后变空 → 不唤醒、不推；③输出变化 → 一次唤醒、一轮、一条「#n …」；④owner 回一句旧词表从不匹配的话（「都取消吧」）→ 分派会话调 follow_cancel 关任务（follow-cancel 事件 reason 以 by-model 开头）、owner 收到恰好一条回复（这一轮是 owner 要的，不受冷却门控）；⑤别的用户发同样的话建不了任务；最后一行数整场的出站：假网关共收到 3 条（回读、推送、回复），全部发给 owner，不看时间窗，晚到的重试或第二条推送在这里被判。表分两组：`plugin` 行是插件做了什么；`precondition` 行是模型写出的东西（检查脚本读 E2E home 下的文件、`sh -n`、单行 `cat`，文件清空后驱动自己跑一遍脚本、stdout 为空，分派 turn 以孤点结尾），`plugin` 行依赖它们。`plugin` 行失败才是 FAIL，退出 1；`plugin` 行全过而 `precondition` 行失败或没跑到时记 INCONCLUSIVE，退出 2：换模型、改话术、模型波动都会落到这里，重跑即可，它不说明插件坏了。驱动中途抛错（等超时、宿主没起来）记一条失败的 `plugin` 行，退出 1，不落 INCONCLUSIVE。每条断言打印一行证据，末尾先出表再写报告；每条退出路径（含 Ctrl-C、SIGHUP，退出 130；第二次信号不会截断清理）都停宿主、停网关、删 DSH_HOME。
+断言：①「帮我盯 …，每 5 分钟查一次」第一次工具调用就 follow-create ok（事件带 `proof: live`，会话日志里分派会话的第一个 tool call 就是 `follow_create`），分派会话回复的孤点在 im/before-send 被丢弃（插件日志恰好一条 `send op=turn-text outcome=dropped`），owner 只收到一条回读（DESIGN-v3 §2.1 格式）；②检查输出在基线之后变空 → 不唤醒、不推；③输出变化 → 一次唤醒、一轮、一条「#n …」；④owner 回一句旧词表从不匹配的话（「都取消吧」）→ 分派会话调 follow_cancel 关任务（follow-cancel 事件 reason 以 by-model 开头）、owner 收到恰好一条回复（这一轮是 owner 要的，不受冷却门控）；④b owner 再建一次任务，然后发 `/follow stop all` → 插件自己关任务（follow-cancel 事件 reason `by-command`）、owner 收到恰好一条「已关闭 #n」、分派会话自此零轮（宿主停下后会话日志里也没有一条带 `/follow` 的用户消息：命令没到过模型）；⑤别的用户发同样的话建不了任务；最后一行数整场的出站：假网关共收到 5 条（回读、推送、回复、回读、命令回复），全部发给 owner，不看时间窗，晚到的重试或第二条推送在这里被判。表分两组：`plugin` 行是插件做了什么；`precondition` 行是模型写出的东西（检查脚本读 E2E home 下的文件、`sh -n`、单行 `cat`，文件清空后驱动自己跑一遍脚本、stdout 为空，分派 turn 以孤点结尾），`plugin` 行依赖它们。`plugin` 行失败才是 FAIL，退出 1；`plugin` 行全过而 `precondition` 行失败或没跑到时记 INCONCLUSIVE，退出 2：换模型、改话术、模型波动都会落到这里，重跑即可，它不说明插件坏了。驱动中途抛错（等超时、宿主没起来）记一条失败的 `plugin` 行，退出 1，不落 INCONCLUSIVE。每条断言打印一行证据，末尾先出表再写报告；每条退出路径（含 Ctrl-C、SIGHUP，退出 130；第二次信号不会截断清理）都停宿主、停网关、删 DSH_HOME。
 
 ```sh
 ZAI_CODING_CN_API_KEY=… npm run e2e:inbound

@@ -21,6 +21,8 @@ export interface GateInput {
   /** A notice the plugin owes the owner without being asked (the day's budget ran out with jobs still active): the cooldown
    *  does not hold it; quiet hours and the daily limit still do, since the owner did not just write. */
   cooldownFree?: boolean
+  /** The answer to an owner command: the same text twice in a minute is two answers, not a duplicate push. */
+  command?: boolean
 }
 
 /** "No text", "." and whitespace-only are the one silence token. */
@@ -58,7 +60,7 @@ export function decide(input: GateInput): Decision {
   const last = state.day.lastConfirmedAt
   if (!input.requested && !input.cooldownFree && last !== undefined && now - last < config.cooldownMinutes * 60_000) return { kind: 'hold', reason: 'cooldown' }
   // Duplicate means the same body confirmed within the last 60 minutes, not any time today.
-  if (state.day.recent.some((r) => now - r.ts < DUPLICATE_WINDOW_MS && r.hash === bodyHash(outcome.text))) return { kind: 'skip', reason: 'duplicate' }
+  if (!input.command && state.day.recent.some((r) => now - r.ts < DUPLICATE_WINDOW_MS && r.hash === bodyHash(outcome.text))) return { kind: 'skip', reason: 'duplicate' }
   if (!input.requested && state.day.count >= config.dailyLimit) return { kind: 'skip', reason: 'daily-limit' }
   if (!input.bound) return { kind: 'skip', reason: 'unbound' }
   if (!input.hasChat) return { kind: 'skip', reason: 'no-chat' }

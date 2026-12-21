@@ -826,3 +826,150 @@ test('a disposed session forgets its turn start and its managed mark', async (t)
   assert.deepEqual([text.drop, next], [undefined, 1], 'a disposed session is no longer managed: its text is not dropped')
 })
 
+// ---- `/follow` commands: answered by the plugin, no model turn ----
+
+import { FOLLOW_USAGE } from '../src/command.ts'
+import { bodyHash } from '../src/deliver.ts'
+
+/** One `/follow …` message through the im/message waterfall hook; `next` is what the dispatcher (the model) would be. */
+const slash = (h: ReturnType<typeof host>, text: string, who: { id: string; self?: boolean; chat?: string; command?: false } = { id: 'owner' }) => {
+  let next = 0
+  const m = /^\/([^\s]+)([\s\S]*)$/.exec(text)!
+  const event = { message: { key: 'm-cmd', chat: { key: who.chat ?? 'stub:1|user:owner' }, sender: { self: who.self ?? false, id: who.id }, text, ...(who.command === false ? {} : { command: { name: m[1], rawInput: m[2] } }) } }
+  const p = (h.handlers.get('im/message') as (e: any, n: () => Promise<any>) => Promise<any>)(event, async () => {
+    next++
+    return { kind: 'ignored' }
+  })
+  return { p, next: () => next, event }
+}
+const settle = () => new Promise((r) => setTimeout(r, 25))
+const cancels = (h: ReturnType<typeof host>) => h.log().filter((l: any) => l.event === 'follow-cancel').map((l: any) => [l.job, l.reason])
+
+test('/follow stop all from the owner closes every job, answers once, and the message never reaches the model', async (t) => {
+  const h = host(t, {}, [], (home) => writeJobs(home, [row(1), row(2), row(3, { status: 'closed' })]))
+  ownerSays(h)
+  const { p, next } = slash(h, '/follow stop all')
+  assert.deepEqual(await p, { kind: 'handled', by: 'im-push' }, 'the handled outcome the waterfall settles on')
+  assert.equal(next(), 0, 'no next(): the dispatcher is never asked')
+  await settle()
+  assert.deepEqual(h.sent.map((s: any) => s.text), ['已关闭 #1 #2'])
+  assert.match(String(h.sent[0]?.quote), /^m-/, 'a reply to the command message')
+  assert.match(String(h.sent[0]?.op), /^follow-command:m-cmd:/)
+  assert.deepEqual([jobRow(h, 1).status, jobRow(h, 2).status], ['closed', 'closed'])
+  assert.deepEqual(cancels(h), [[1, 'by-command'], [2, 'by-command']])
+  assert.deepEqual([h.state().day.count, h.state().day.turns], [1, 0], 'one send, no turn charged')
+})
+
+test('a bare /follow stop names the only job; with none or several it answers the numbers', async (t) => {
+  const one = host(t, {}, [], (home) => writeJobs(home, [row(1)]))
+  ownerSays(one)
+  assert.deepEqual(await slash(one, '/follow stop').p, { kind: 'handled', by: 'im-push' })
+  await settle()
+  assert.deepEqual([one.sent.map((s: any) => s.text), jobRow(one, 1).status, cancels(one)], [['跟进任务 #1 已关闭'], 'closed', [[1, 'by-command']]])
+
+  const none = host(t, {}, [], (home) => writeJobs(home, []))
+  ownerSays(none)
+  const r0 = slash(none, '/follow stop')
+  assert.equal(r0.next(), 0)
+  await settle()
+  assert.equal(none.sent.length, 1)
+  assert.ok(String(none.sent[0]?.text).startsWith('现在没有在盯的任务'), String(none.sent[0]?.text))
+  assert.ok(String(none.sent[0]?.text).includes('/follow stop n'))
+
+  const two = host(t, {}, [], (home) => writeJobs(home, [row(1), row(2)]))
+  ownerSays(two)
+  const r2 = slash(two, '/FOLLOW STOP')
+  assert.equal(r2.next(), 0)
+  await settle()
+  assert.ok(String(two.sent[0]?.text).endsWith('在盯的任务：#1 #2'), String(two.sent[0]?.text))
+  assert.deepEqual(cancels(two), [], 'nothing closed: the owner has to say which')
+})
+
+test('/follow list, done, useless and a mistyped sub-command: one answer each, no turn', async (t) => {
+  const h = host(t, {}, [], (home) => writeJobs(home, [row(1), row(2)]))
+  ownerSays(h)
+  for (const text of ['/follow list', '/follow list']) {
+    const r = slash(h, text)
+    assert.equal(r.next(), 0, text)
+    await r.p
+  }
+  await settle()
+  assert.equal(h.sent.length, 2, 'the same list twice in a minute is two answers, not a duplicate push')
+  assert.ok(h.sent.every((s: any) => String(s.text).includes('#1') && String(s.text).includes('盯着：')), String(h.sent[0]?.text))
+
+  assert.equal(slash(h, '/follow done 1').next(), 0)
+  await settle()
+  assert.equal(h.sent.at(-1)?.text, '跟进任务 #1 已关闭')
+  assert.deepEqual([jobRow(h, 1).status, jobRow(h, 1).feedback], ['closed', { kind: 'done', at: jobRow(h, 1).feedback.at, messageKey: 'm-cmd' }])
+
+  assert.equal(slash(h, '/follow useless 2').next(), 0)
+  await settle()
+  assert.equal(h.sent.at(-1)?.text, '跟进任务 #2 已关闭')
+  assert.deepEqual(cancels(h), [[1, 'by-command:done'], [2, 'by-command:useless']])
+
+  assert.equal(slash(h, '/follow done 9').next(), 0)
+  await settle()
+  assert.equal(h.sent.at(-1)?.text, '没有 #9')
+
+  const typo = slash(h, '/follow stopp')
+  assert.equal(typo.next(), 0, 'a mistyped command is answered, not forwarded')
+  await typo.p
+  await settle()
+  assert.equal(h.sent.at(-1)?.text, FOLLOW_USAGE)
+  assert.equal(h.state().day.turns, 0)
+
+  // The intake's parse may leave no `command` on the message: the leading slash in the text is then the only trace.
+  const bare = slash(h, '/follow list', { id: 'owner', command: false })
+  assert.equal(bare.next(), 0, 'a /follow without a parsed command is still consumed')
+  await bare.p
+  await settle()
+  assert.equal(h.sent.at(-1)?.text, '没有在盯的任务')
+  const plain = slash(h, 'hello there', { id: 'owner', command: false })
+  assert.equal(plain.next(), 1)
+})
+
+test('the answer to a command passes quiet hours, cooldown, the daily limit, the budget and the duplicate check; the circuit holds it', async (t) => {
+  const today = new Date().toISOString().slice(0, 10)
+  const day = { date: today, count: 1, recent: [{ ts: Date.now(), hash: bodyHash('跟进任务 #1 已关闭') }], inputTokens: 999_999, turns: 999, refusedStreak: 0 }
+  const writeState = (home: string, extra: Record<string, unknown> = {}) => {
+    mkdirSync(join(home, 'im-push'), { recursive: true })
+    writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, day, held: [], paused: { budget: [], circuit: [] }, sessions: [], boundTo: 'stub:1|user:owner', ...extra }))
+  }
+  const h = host(t, { quietHours: '00:00-23:59', cooldownMinutes: 30, dailyLimit: 1 }, [], (home) => { writeJobs(home, [row(1)]); writeState(home) })
+  assert.equal(slash(h, '/follow stop 1').next(), 0)
+  await settle()
+  assert.deepEqual([h.sent.length, h.log().filter((l: any) => l.event === 'skip' && l.session === 'follow-command').length, h.log().filter((l: any) => l.event === 'hold' && l.session === 'follow-command').length], [1, 0, 0], 'sent now: nothing of the push gate holds or drops it')
+  assert.ok(h.state().held.every((x: any) => x.text !== '跟进任务 #1 已关闭'), 'the answer is not among the held items (the budget notice is)')
+
+  const open = host(t, {}, [], (home) => { writeJobs(home, [row(1)]); writeState(home, { circuitOpenAt: Date.now() }) })
+  assert.deepEqual(await slash(open, '/follow stop 1').p, { kind: 'handled', by: 'im-push' })
+  await settle()
+  assert.deepEqual([open.sent.length, open.state().held.length, jobRow(open, 1).status], [0, 1, 'closed'], 'the job is closed, the answer waits for the circuit')
+  assert.ok(open.log().some((l: any) => l.event === 'hold' && l.reason === 'circuit'))
+})
+
+test('anyone else, another chat, the bot itself, or a message that is not a /follow command goes on to the model untouched', async (t) => {
+  const h = host(t, {}, [], (home) => writeJobs(home, [row(1)]))
+  ownerSays(h)
+  const others = [
+    slash(h, '/follow stop all', { id: 'someone-else' }),
+    slash(h, '/follow stop all', { id: 'owner', chat: 'stub:1|group:1' }),
+    slash(h, '/follow stop all', { id: 'owner', self: true }),
+  ]
+  for (const o of others) {
+    assert.deepEqual(await o.p, { kind: 'ignored' }, "next()'s outcome is passed through")
+  }
+  // Not a parsed command: the slash only in the text is not enough (the model decides, as before).
+  let next = 0
+  const plain = (h.handlers.get('im/message') as (e: any, n: () => Promise<any>) => Promise<any>)({ message: { key: 'm-plain', chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, text: '都取消吧' } }, async () => {
+    next++
+    return { kind: 'handled', by: 'dispatcher' }
+  })
+  assert.deepEqual(await plain, { kind: 'handled', by: 'dispatcher' })
+  const other = slash(h, '/stop')
+  assert.equal((await other.p).kind, 'ignored')
+  await settle()
+  assert.equal([next, others[0]!.next(), others[1]!.next(), others[2]!.next(), other.next()].join(), '1,1,1,1,1')
+  assert.deepEqual([h.sent.length, jobRow(h, 1).status, cancels(h)], [0, 'active', []], 'nothing sent, nothing closed')
+})
+
