@@ -1,14 +1,14 @@
 // follow_create / follow_report / follow_list / follow_cancel: the model's handle on follow jobs, plus the check timer.
 // Tool definitions are hand-built (name, description, raw JSON Schema, output, execute): this plugin has no runtime
 // dependency on @deepseek-ai/dsh-tools, which is not resolvable from a profile's node_modules.
-import { isAbsolute } from 'node:path'
+import { basename, isAbsolute } from 'node:path'
 import {
   ANSWER_MAX, ARGS_MAX, ARG_LEN_MAX, CHECK_INTERVAL_MS, COLD_TURN_TOKENS, CREATE_MIN_TURNS, CREATE_CHECK_TIMEOUT_MS, EVERY_MAX, EVERY_MIN, JOB_PUSH_PER_DAY, NOTIFY_RULES_MAX, REJECT_PER_TURN_MAX,
   REPORT_TEXT_MAX, RULE_TEXT_MAX, RULE_TEXT_MIN, WAKE_TTL_MS, allocateJob, expireWake, failWake, wakeExpired, assertInsideChecks, backoffMs, checkJob, exhausted, expired, fmtLocal, nextCheckAt, resolveCheckPath,
   jobForSession, type Check, type CheckOutcome, type Job, type JobEnd, type JobsFile,
 } from './jobs.ts'
 import { dateKey } from './quiet.ts'
-import { removeScript, runScript, scriptIntegrity, writeScript, type RunFailure } from './script.ts'
+import { jobScriptPath, removeScript, runScript, scriptIntegrity, syntaxCheck, writeScript, SYNTAX_INTERPRETERS, type RunFailure } from './script.ts'
 import { scrubReport } from './scrub.ts'
 import type { EventRecord, PushConfig, PushState } from './types.ts'
 
@@ -352,7 +352,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
     description:
       'Create a follow job when the user asks to watch something and be told when there is a result (「盯着 X，有结果告诉我」). Use it instead of schedule_create: one sentence from the user is enough; you decide the script, the interval and the rules, never ask the user for them. '
       + 'Script: anything this machine can read directly (files, git, HTTP APIs, processes). Model: a question asked every check, one model call each. '
-      + 'Write the whole script in check.source: first line a shebang with an absolute path; print only when something is worth saying, print nothing otherwise; end with a line `# empty: …` saying what empty output means; use absolute paths; write the key numbers so a model that did not run it can judge; read files by absolute path, but never read credential files and never write under $HOME or ~/.dsh; use git ls-remote or an HTTP API rather than cloning. '
+      + 'Write the whole script in check.source: first line a shebang naming bash, sh, zsh, node or python3 by absolute path (the script is parsed with it before the job exists; one that does not parse is refused, so keep quotes balanced); print only when something is worth saying, print nothing otherwise; end with a line `# empty: …` saying what empty output means; use absolute paths; write the key numbers so a model that did not run it can judge; read files by absolute path, but never read credential files and never write under $HOME or ~/.dsh; use git ls-remote or an HTTP API rather than cloning. '
       + 'To compare with the value seen last time, write what you saw to a state file named after the job under /tmp or $TMPDIR (never under ~/.dsh or $HOME) and compare against it on the next run; local and remote values are compared and written back separately, never through one shared value, or a local commit alone makes every run report; the script must not print secrets; when a source cannot be read, write the reason to stderr and exit non-zero instead of printing nothing. '
       + 'notify.rules say which results are worth interrupting the user: 1–5 concrete outcomes, each tied to a word the user used; never 「有变化就推」. '
       + 'The plugin runs the check once now, tells the user itself what it saw, then checks on a timer and wakes a model only when the check says something. '
@@ -435,12 +435,8 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
           pushes: { date: dateKey(now, tzOf(deps)), count: 0 },
         })
         if (parsed.source !== undefined) {
-          try {
-            job.check = writeScript(deps.checksDir, job.n, parsed.source, { args: parsed.args, cwd: parsed.cwd })
-          } catch (e) {
-            job.status = 'closed'
-            job.nextCheckAt = undefined
-            // The row goes too: a job that never stood is not a closed job.
+          // A job that never stood leaves no row, no file and no number behind.
+          const rollback = (): void => {
             const row = deps.jobs.jobs.lastIndexOf(job)
             if (row >= 0) deps.jobs.jobs.splice(row, 1)
             try {
@@ -449,7 +445,25 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
               // Nothing was landed; the original error is the one to report.
             }
             deps.jobs.nextN = job.n
+          }
+          try {
+            job.check = writeScript(deps.checksDir, job.n, parsed.source, { args: parsed.args, cwd: parsed.cwd })
+          } catch (e) {
+            rollback()
             throw new ArgError(String((e as Error)?.message ?? e))
+          }
+          // A script that does not parse would pass its first run only by accident and fail on the second; refuse it here instead.
+          // writeScript always lands a script here (parsed.source is set), but Check is still the union.
+          const interpreter = (job.check as Extract<Check, { kind: 'script' }>).interpreter
+          const syntax = await syntaxCheck(interpreter, jobScriptPath(deps.checksDir, job.n))
+          if (!syntax.ok) {
+            rollback()
+            deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'script-syntax', reason: `${syntax.kind} ${basename(interpreter)}` })
+            return fail(syntax.kind === 'unknown'
+              ? `没有建任务：解释器 ${syntax.error} 不受支持，脚本无法在创建时做语法检查。换用 ${SYNTAX_INTERPRETERS.join(' / ')} 的 shebang 后重新 follow_create`
+              : syntax.kind === 'invalid'
+                ? `没有建任务：脚本没有通过语法检查。\n${scrubReport(syntax.error).text.slice(0, 300)}\n修正脚本后重新 follow_create`
+                : `没有建任务：脚本的语法检查没能完成（${syntax.kind}: ${scrubReport(syntax.error).text.slice(0, 300)}），稍后重新 follow_create`)
           }
         }
         // One check runs now and its output is the read-back (§2.1). A script that cannot run still gets its job.

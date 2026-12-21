@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
-import { BASELINE_CHARS, CHECK_TIMEOUT_MS, resolveCheckPath, type Check } from './jobs.ts'
+import { basename, join } from 'node:path'
+import { BASELINE_CHARS, CHECK_TIMEOUT_MS, CREATE_CHECK_TIMEOUT_MS, resolveCheckPath, type Check } from './jobs.ts'
 
 /** Fixed file name of job n's script inside the checks directory; the extension does not depend on the shebang. */
 export const scriptFile = (n: number): string => `job-${n}.run`
@@ -90,6 +90,59 @@ export function removeScript(dir: string, n: number): void {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
   }
+}
+
+const FILE = '{file}'
+/** Interpreter basename → argv that parses a script without running it; `{file}` is replaced by the script path. */
+const SYNTAX_CHECK: Record<string, string[]> = {
+  bash: ['-n', FILE],
+  sh: ['-n', FILE],
+  zsh: ['-n', FILE],
+  node: ['--check', FILE],
+  python: ['-c', 'import ast, sys; ast.parse(open(sys.argv[1]).read())', FILE],
+  python3: ['-c', 'import ast, sys; ast.parse(open(sys.argv[1]).read())', FILE],
+}
+/** The interpreters a script may name, in the order the refusal lists them. */
+export const SYNTAX_INTERPRETERS = Object.keys(SYNTAX_CHECK).filter((k) => k !== 'python')
+const SYNTAX_OUTPUT_MAX = 64 * 1024
+
+export type SyntaxResult = { ok: true } | { ok: false; kind: 'unknown' | 'spawn' | 'timeout' | 'invalid'; error: string }
+
+/**
+ * Parse a landed script with its own interpreter, the way the run does it (no shell, the whitelist env, a bounded wait). An
+ * interpreter without an entry is refused: a script the plugin cannot vouch for is not watched. `ast.parse` writes no bytecode.
+ */
+export function syntaxCheck(interpreter: string, file: string): Promise<SyntaxResult> {
+  const argv = SYNTAX_CHECK[basename(interpreter)]
+  if (argv === undefined) return Promise.resolve({ ok: false, kind: 'unknown', error: basename(interpreter) })
+  return new Promise((resolve) => {
+    const chunks: string[] = []
+    let bytes = 0
+    let settled = false
+    const finish = (r: SyntaxResult): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(r)
+    }
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(interpreter, argv.map((a) => (a === FILE ? file : a)), { detached: true, stdio: ['ignore', 'ignore', 'pipe'], env: { ...scriptEnv(), PYTHONDONTWRITEBYTECODE: '1' }, cwd: '/' })
+    } catch (e) {
+      return resolve({ ok: false, kind: 'spawn', error: String((e as Error)?.message ?? e) })
+    }
+    const timer = setTimeout(() => {
+      try { process.kill(-child.pid!, 'SIGKILL') } catch { child.kill('SIGKILL') }
+    }, CREATE_CHECK_TIMEOUT_MS)
+    child.stderr!.on('data', (d: Buffer) => { bytes += d.length; if (bytes <= SYNTAX_OUTPUT_MAX) chunks.push(d.toString('utf8')) })
+    child.on('error', (e) => finish({ ok: false, kind: 'spawn', error: String(e.message) }))
+    child.on('close', (code, signal) => {
+      if (code === 0) return finish({ ok: true })
+      const error = chunks.join('').trim()
+      if (error === '' && (signal === 'SIGKILL' || code === null)) return finish({ ok: false, kind: 'timeout', error: `timeout after ${CREATE_CHECK_TIMEOUT_MS}ms` })
+      finish({ ok: false, kind: 'invalid', error: error.slice(0, SYNTAX_OUTPUT_MAX) })
+    })
+  })
 }
 
 /** Why the file on disk no longer is the script that was created, or undefined. Compared before every run. */

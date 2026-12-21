@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { ACTIVE_MAX, REPORT_TEXT_HARD_MAX, clipReport, type FollowDeps, type ReportPush, type ReportReject, registerFollowTools, runDueChecks, startCheckTimer, type TimerDeps, describeJob, wakePrompt, NOT_INSTRUCTION, readbackText, TOLD, failureText, type FailureKind } from '../src/follow.ts'
 import { jobForSession } from '../src/jobs.ts'
@@ -191,6 +191,30 @@ test('a landing script that cannot be written rolls the row and the number back'
   const thrown = await h.create({ check: { kind: 'script', source: '#!/bin/sh\necho a\n' }, everyMinutes: 5 })
   assert.equal(thrown.ok, false, thrown.text)
   assert.deepEqual([h.jobs.jobs.length, h.jobs.nextN], [0, 1])
+})
+
+test('a script that does not parse is refused at creation: no row, no file, no first run; a script under an interpreter without a syntax check is refused too', async (t) => {
+  const h = host(t)
+  // The e2e case (2026-12-21): one extra quote. bash -n rejects it; running it might not.
+  const bad = await h.create({ check: { kind: 'script', source: '#!/bin/bash\necho "v1\n', everyMinutes: 5 } })
+  assert.equal(bad.ok, false)
+  assert.match(bad.text, /^没有建任务：脚本没有通过语法检查。\n[^\n]*unexpected EOF/m, bad.text)
+  assert.match(bad.text, /\n修正脚本后重新 follow_create$/)
+  assert.equal(h.render('follow_create', {}, bad), bad.text, 'the model sees the refusal as the tool result')
+  assert.deepEqual(h.jobs, { version: 2, nextN: 1, jobs: [] }, 'no row, the number is handed back')
+  assert.deepEqual(readdirSync(h.checksDir), [], 'no file left in the checks dir')
+  assert.deepEqual(h.told, [], 'the owner is not told about a job that never stood')
+  assert.deepEqual(h.events.filter((e) => e.event === 'follow-create').map((e) => [e.outcome, e.reason]), [['script-syntax', 'invalid ' + basename(realpathSync('/bin/bash'))]])
+
+  const unknown = await h.create({ check: { kind: 'script', source: '#!/bin/cat\nprintf v1\\n\n', everyMinutes: 5 } })
+  assert.equal(unknown.ok, false)
+  assert.equal(unknown.text, '没有建任务：解释器 cat 不受支持，脚本无法在创建时做语法检查。换用 bash / sh / zsh / node / python3 的 shebang 后重新 follow_create')
+  assert.equal(h.events.at(-1)!.reason, 'unknown cat')
+  assert.deepEqual([h.jobs.jobs.length, readdirSync(h.checksDir).length], [0, 0])
+
+  const good = await h.create({ check: { kind: 'script', source: '#!/bin/bash\necho "v1"\n', everyMinutes: 5 } })
+  assert.equal(good.ok, true, good.text)
+  assert.deepEqual([good.n, h.deps.jobs.jobs[0]?.baseline?.length, h.events.at(-1)!.outcome], [1, 16, 'ok'], 'a valid script passes the check, runs once, and takes number 1')
 })
 
 test('a model job created in quiet hours is created the same way; the read-back says pushes wait for the quiet period; replaces closes the old job', async (t) => {

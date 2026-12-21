@@ -34,6 +34,7 @@
 | 模型写检查：follow_create 一次交上 watch、goal、check（脚本源码或问题）、everyMinutes、notify.rules（≤5 条）、end | 可用 0.2.0 | src/follow.ts follow_create、src/jobs.ts upgradeJob | test/follow.test.ts、test/jobs.test.ts |
 | 默认不推：follow_report 必须引用规则原文，推送是「#n <text>」不带规则后缀（命中的规则只记日志 op rule=k），每任务普通 2 条/天。text 超过 200 字时按句子边界（。！？；换行，退而求其次逗号）截到 200 字加「…」照常发送，follow-report 事件记 truncated:true；超过 600 字才拒绝（text-too-long） | 可用 | src/follow.ts follow_report、src/index.ts pushReport | test/follow.test.ts |
 | 建任务回读：follow_create 落脚本后立刻跑一次检查，输出前 300 字（无输出用 emptyNote，失败说会按间隔重试）并进插件自己发的确认里；没有会话、没有首轮 | 可用 | src/follow.ts runFirstCheck/readbackText | test/follow.test.ts |
+| 落脚本后、首次运行前先用解释器只做语法检查（bash/sh/zsh `-n`、node `--check`、python3 `ast.parse`），不执行；不通过就撤掉脚本和任务行、不跑首次检查，拒绝文本带解释器 stderr 前 300 字（脱敏）；解释器不在表内（按 basename：bash sh zsh node python python3）直接拒绝并列出支持的几个 | 可用 0.3.2 | src/script.ts syntaxCheck、src/follow.ts follow_create | test/follow.test.ts |
 | follow_report 成功后调 exec.concludeTurn() 替模型结束本轮，模型不必再回「。」；提醒正文删掉与工具描述重复的句子 | 可用 | src/follow.ts follow_report/wakePrompt | test/follow.test.ts |
 | 生成脚本的沙箱：解释器白名单、realpath+sha256、杀进程组、git 传输与 ssh 钉死、输出脱敏 | 可用 | src/script.ts、src/scrub.ts | test/script.test.ts、test/scrub.test.ts |
 | 隔离验证六步（建任务、首报、两次无变化、变化唤醒并推送、别盯了） | 已验证 2026-12-20 | spike/x2-e2e-stub.ts | 笔记 research/personal-agent/notes/x2-e2e.md |

@@ -1,6 +1,7 @@
 # EVENTS
 
 ## 2026-12-21
+- e2e 入站测试（f09b2b0）发现：模型写的脚本多了一个引号，第一次运行退出 0 于是建了任务，第二次运行退出 2，任务以 script-failed 唤醒并退避 10 分钟，owner 还以为有人在盯。根因是首次运行只看退出码，一个语法坏掉的脚本也可能碰巧跑成。改法：写完脚本、首次运行之前用它的解释器只做语法检查（无 shell、白名单 env、10 秒），失败就删脚本、撤任务行、不记首次检查，拒绝文本带解释器 stderr 前 300 字；解释器不在表内直接拒绝，不静默跳过。事件 follow-create outcome=script-syntax reason=<kind> <解释器 basename>。
 - 15:24 0.3.1（b3fe77f）修三处首测问题。14:58 owner 在 QQ 建任务，第一次 follow_create 被拒「这个会话还没有用户消息」：会话日志在消息到达 20 秒后仍读不到那条 IM 消息，原因没查明；现在先用本实例在 session/event 里看到的 IM 消息做调用者证明，读日志只是退路。15:09 天气任务被空输出唤醒：建任务那次的「首次记录」成了基线，之后脚本按约定不输出，摘要不同就被当成变化，模型花 2,218t 后只能填规则 0 被拒；现在已有基线后的空输出算「无变化」并成为新基线。14:59:03 QQ 多收到一条「.」：分派会话按工具说明回句点，被回合正文渲染器发出；现在 im/before-send 丢弃 owner 聊天里不带 operationId 且正文只有句点的发送。另：check.source 指引要求取不到数据时 stderr 加非零退出。
 
 - e2e 成本 bug：不命中的变化唤醒后模型回一段非句号文本、不调 follow_report，wakeTurn 记 no-tool-call 失败并恢复旧基线，于是每 5 分钟再唤醒一次（每 5 分钟一轮模型）。根因是把「没调工具」当失败，而任务预设的 allowlist 里只有 follow_report，模型没别的可调——沉默就是它的结论。改法：有文本且未被拒 = silent 成功；失败只剩 tool-rejected 与空轮 no-output。顺带核实 deliver：failed 只在非 refused/dropped/uncertain/partial 时重试一次（op 加 :r1），测试用新增 seam skipWaits 跳过 60s。
