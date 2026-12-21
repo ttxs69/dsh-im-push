@@ -14,11 +14,12 @@
 // Scenarios (each prints one evidence line, the table at the end is the verdict):
 //   1. owner asks 「帮我盯 …，每 5 分钟查一次」 → follow-create ok on the FIRST tool call, proven by the live IM record,
 //      exactly ONE outbound message (the read-back of DESIGN-v3 §2.1): the dispatch session's lone-dot turn text reaches
-//      im/before-send and is dropped there.
+//      im/before-send and is dropped there. follow_create is the session's first tool call (session log).
 //   2. the check output goes empty after the first run → no follow-wake, no turn (lastCheckReason=same).
 //   3. the check output changes → follow-wake → one turn → one outbound 「#n …」 push.
 //   4. the owner answers 「停」 → job closed, one reply 「已停 #n」, no dispatch-session turn.
 //   5. the same request from another user → no job (the admission rule names the owner only).
+//   Last: the whole run published exactly three messages, all to the owner (fake gateway REST, no time window).
 //
 // Steps: npm run check → npm pack → fresh DSH_HOME → dsh plugin add <bundle> <tarball> → one patch (deploy
 // fragments, the real QQ adapter row pointed at the fake gateway, the admission-rule plugin, im-push, the provider)
@@ -31,7 +32,8 @@
 //
 // Verdict: the table has `plugin` rows (what the plugin did) and `precondition` rows (what the model wrote, which the plugin
 // rows depend on). A failing plugin row exits 1. When every plugin row passed but a precondition row failed or was not run,
-// the run is INCONCLUSIVE and exits 2: it says nothing about the plugin, rerun it. Ctrl-C cleans up and exits 130.
+// the run is INCONCLUSIVE and exits 2: it says nothing about the plugin, rerun it. A fatal error (a wait that timed out,
+// a host that did not start) is recorded as a failed plugin row and exits 1. Ctrl-C cleans up and exits 130.
 //
 // Needs the provider key in this process's environment (ZAI_CODING_CN_API_KEY, or E2E_API_KEY_ENV's name). It
 // reaches the host through the environment only: never written to disk, never printed. A shell that lacks it may
@@ -288,6 +290,7 @@ function stopGateway() {
 
 /** The text of an outbound body: QQ text mode carries `content`; markdown carries `markdown`. */
 const bodyText = (s) => typeof s.body?.content === 'string' ? s.body.content : s.body?.markdown ? JSON.stringify(s.body.markdown) : JSON.stringify(s.body)
+const sid = (id) => String(id).replace(/^session-/, '').slice(0, 8)
 const sendsTo = (openid, since = 0, until = Infinity) => GW.sends.filter((s) => s.kind === 'users' && s.openid === openid && s.ts >= since && s.ts < until)
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -498,8 +501,8 @@ function usageTable(sessions) {
       const steps = Object.keys(t.usage).sort((a, b) => a - b)
       const tools = t.tools.join(', ') || '–'
       const end = t.end?.kind ?? JSON.stringify(t.end)
-      if (steps.length === 0) out.push(`| ${id.slice(0, 8)} | ${s.header.agentPreset ?? '?'} | ${t.turn} | ${t.steps} | – | – | – | – | ${tools} | ${end} |`)
-      for (const st of steps) { const u = t.usage[st]; out.push(`| ${id.slice(0, 8)} | ${s.header.agentPreset ?? '?'} | ${t.turn} | ${t.steps} | ${st} | ${u.inputTokens} | ${u.cacheReadTokens} | ${u.outputTokens} | ${tools} | ${end} |`) }
+      if (steps.length === 0) out.push(`| ${sid(id)} | ${s.header.agentPreset ?? '?'} | ${t.turn} | ${t.steps} | – | – | – | – | ${tools} | ${end} |`)
+      for (const st of steps) { const u = t.usage[st]; out.push(`| ${sid(id)} | ${s.header.agentPreset ?? '?'} | ${t.turn} | ${t.steps} | ${st} | ${u.inputTokens} | ${u.cacheReadTokens} | ${u.outputTokens} | ${tools} | ${end} |`) }
     }
   }
   return out.join('\n')
@@ -571,7 +574,7 @@ async function main() {
     const out1 = sendsTo(OWNER, s1)
     const readback = out1.length === 1 ? READBACK_RE.exec(bodyText(out1[0])) : null
     check('1', 'precondition', 'the model ended the dispatch turn with a lone dot, and the test renderer offered it to ctx.im.send', loneDot, `${offered.length} turn text(s) offered${offered.map((o) => ` (${JSON.stringify(o.sent.slice(0, 40))}, ${o.status}${o.dropped ? ' dropped' : ''})`).join('')}`)
-    check('1', 'plugin', 'im/before-send dropped that turn text: exactly one send event op=turn-text outcome=dropped, and it was not published', whenLoneDot(dropped.length === 1 && dropped[0].outcome === 'dropped' && dropped[0].session === dispatchSession && sent === 0), `${dropped.length} turn-text send event(s)${dropped.map((d) => ` (${d.outcome}, session ${String(d.session).slice(0, 8)})`).join('') || 'none'}; offered ${offered.length}, published ${sent}`)
+    check('1', 'plugin', 'im/before-send dropped that turn text: exactly one send event op=turn-text outcome=dropped, and it was not published', whenLoneDot(dropped.length === 1 && dropped[0].outcome === 'dropped' && dropped[0].session === dispatchSession && sent === 0), `${dropped.length} turn-text send event(s)${dropped.map((d) => ` (${d.outcome}, session ${sid(d.session)})`).join('') || 'none'}; offered ${offered.length}, published ${sent}`)
     check('1', 'plugin', 'exactly ONE outbound message to the owner (the read-back; no 「.」, no second message)', whenLoneDot(out1.length === 1 && !DOT_ONLY.test(bodyText(out1[0]).trim())), `${out1.length} message(s) to ${OWNER} since the request${out1.map((o) => ` — ${JSON.stringify(bodyText(o).slice(0, 60))}`).join('')}`)
     check('1', 'plugin', 'the read-back text matches DESIGN-v3 §2.1 (在盯 / 现在 / 有动静会以「#n」开头)', whenLoneDot(Boolean(readback) && Number(readback[4]) === n && Number(readback[2]) === job?.everyMinutes), readback ? `在盯：${readback[1]}，每 ${readback[2]} ${readback[3]}查一次; now-line present; #${readback[4]}` : `text ${JSON.stringify(out1[0] ? bodyText(out1[0]).slice(0, 120) : '(none)')}`)
     const checkScript = job?.check?.path ? readText(job.check.path.startsWith('/') ? job.check.path : join(HOME, 'im-push', 'checks', job.check.path)) : ''
@@ -589,6 +592,7 @@ async function main() {
     const baselineAt = job.lastCheckAt ?? created.ts
     const intervalMs = job.everyMinutes * 60_000
     const lastCheck = () => jobOf(n)?.lastCheckAt ?? 0
+    let ran3 = false
     if (!scriptParses) {
       check('2', 'plugin', 'an empty output after the baseline is not a change: no follow-wake, no follow-check, no turn, no outbound', null, 'not run: the check script does not parse (row above), every later check would be script-failed')
       check('3', 'plugin', 'a changed output wakes the job once: one follow-wake, one turn, one outbound 「#n …」 push', null, 'not run: the check script does not parse (row above)')
@@ -596,6 +600,11 @@ async function main() {
     // ---- Scenario 2: the output goes empty after the first run → nothing happens -------------------------------------
     // The first run (at creation) was the baseline; the next check is one interval later.
     writeFileSync(VALUE, '')
+    // Scenario 2 judges jobs.ts's "an empty output is not a change" only if the check's output really is empty now. Run the
+    // script the way the job does and look at its stdout: a script with a state file still prints a line after the file is
+    // emptied (seen on 2026-12-21, run 2), and its row below would pass without that code path ever running.
+    const dry = scriptParses ? spawnSync(job.check.interpreter, [...(job.check.args ?? []), checkPath], { encoding: 'utf8' }) : null
+    const emptyOut = check('2', 'precondition', 'run by the driver on the emptied file, the check script prints nothing (stdout is empty)', dry ? dry.status === 0 && dry.stdout === '' : null, dry ? `exited ${dry.status}, stdout ${JSON.stringify(dry.stdout.slice(0, 80))}, stderr ${JSON.stringify(dry.stderr.slice(0, 80))}` : 'not run: the check script does not parse (row above)')
     const s2At = Date.now()
     log('scenario2', `value.txt emptied; waiting for the next check (interval ${job.everyMinutes}m)`)
     await waitFor(() => lastCheck() > baselineAt + 1000, { timeoutMs: intervalMs + 120_000, label: 'scenario 2: the next check to run', everyMs: 5000 })
@@ -605,7 +614,7 @@ async function main() {
     // turns after the file was emptied: the dispatch session's own turn (scenario 1) ended before that
     const turns2 = pluginEvents().filter((e) => e.event === 'turn' && e.ts > s2At)
     const out2 = sendsTo(OWNER).filter((o) => o.ts > lastCheck() - 1000)
-    check('2', 'plugin', 'an empty output after the baseline is not a change: no follow-wake, no follow-check, no turn, no outbound', jobOf(n)?.lastCheckReason === 'same' && wakes2.length === 0 && checks2.length === 0 && turns2.length === 0 && out2.length === 0, `lastCheckReason=${jobOf(n)?.lastCheckReason}; follow-wake ${wakes2.length}; follow-check ${checks2.map((c) => c.reason).join(', ') || 'none'} (reason=same is only recorded on the job); turns since: ${turns2.length}; outbound since: ${out2.length}`)
+    check('2', 'plugin', 'an empty output after the baseline is not a change: no follow-wake, no follow-check, no turn, no outbound', emptyOut === false ? null : emptyOut && jobOf(n)?.lastCheckReason === 'same' && wakes2.length === 0 && checks2.length === 0 && turns2.length === 0 && out2.length === 0, `lastCheckReason=${jobOf(n)?.lastCheckReason}; follow-wake ${wakes2.length}; follow-check ${checks2.map((c) => c.reason).join(', ') || 'none'} (reason=same is only recorded on the job); turns since: ${turns2.length}; outbound since: ${out2.length}`)
 
     // ---- Scenario 3: the output changes → wake → one turn → one push -------------------------------------------------
     const s3 = Date.now()
@@ -620,8 +629,9 @@ async function main() {
     const turns3 = turnsOf(taskSession).filter((t) => t.ts >= s3)
     const out3 = sendsTo(OWNER, s3)
     const reports = pluginEvents().filter((e) => e.event === 'follow-report' && e.job === n && e.ts >= s3)
-    check('3', 'plugin', 'a changed output wakes the job once: one follow-wake, one turn, one outbound 「#n …」 push', wakes3.length === 1 && turns3.length === 1 && out3.length === 1 && bodyText(out3[0]).startsWith(`#${n}`), `follow-wake ${wakes3.length} (reason ${wakes3[0]?.reason}); turns of ${taskSession.slice(0, 8)}: ${turns3.length}; follow-report ${reports.map((r) => r.outcome ?? '').join(', ') || 'none'}; outbound: ${out3.map((o) => JSON.stringify(bodyText(o).slice(0, 80))).join(' | ') || 'none'}`)
+    check('3', 'plugin', 'a changed output wakes the job once: one follow-wake, one turn, one outbound 「#n …」 push', wakes3.length === 1 && turns3.length === 1 && out3.length === 1 && bodyText(out3[0]).startsWith(`#${n}`), `follow-wake ${wakes3.length} (reason ${wakes3[0]?.reason}); turns of ${sid(taskSession)}: ${turns3.length}; follow-report ${reports.map((r) => r.outcome ?? '').join(', ') || 'none'}; outbound: ${out3.map((o) => JSON.stringify(bodyText(o).slice(0, 80))).join(' | ') || 'none'}`)
     log('scenario3', `job #${n} after the push: status ${jobOf(n)?.status}, end ${JSON.stringify(jobOf(n)?.end)}`)
+    ran3 = true
     }
 
     // ---- Scenario 4: 「停」 → closed, one receipt, no dispatch turn ---------------------------------------------------
@@ -647,11 +657,21 @@ async function main() {
     const out5 = sendsTo(STRANGER, s5)
     check('5', 'plugin', `the same request from another user (${STRANGER}) creates no job: no follow-create, no turn, no session, no outbound`, creates5.length === 0 && turns5.length === 0 && sessionIds().length === sessionsBefore && out5.length === 0, `follow-create ${creates5.length}; turns ${turns5.length}; sessions ${sessionIds().length} (before ${sessionsBefore}); outbound to ${STRANGER}: ${out5.length}`)
 
+    // ---- Last: the whole run's outbound traffic, no time window --------------------------------------------------------
+    // The per-scenario rows sample their own window. This one counts everything the fake gateway was asked to publish: a
+    // retry, a digest or a second push that arrives late shows up here and nowhere else. Expected: read-back, push, receipt.
+    const every = GW.sends
+    const judged = Boolean(ran3 && loneDot)
+    check('last', 'plugin', 'the whole run published exactly 3 messages, all to the owner (read-back, push, receipt)', judged ? every.length === 3 && every.every((s) => s.kind === 'users' && s.openid === OWNER) : null, judged ? `${every.length} message(s): ${every.map((s) => `${s.kind}:${s.openid} ${JSON.stringify(bodyText(s).slice(0, 40))}`).join(' | ') || 'none'}` : `not judged: ${ran3 ? 'the dispatch turn did not end with a lone dot' : 'scenario 3 did not run'}`)
+
     process.exitCode = await report()
   } catch (e) {
     log('fatal', e?.stack ?? String(e))
+    // A fatal error is a failed plugin row, never INCONCLUSIVE: the row of the step that threw was never recorded, so
+    // report() would otherwise see only missing precondition rows and call the run inconclusive.
+    check('fatal', 'plugin', 'every scenario ran to its end', false, String(e?.message ?? e).slice(0, 200))
     process.exitCode = 1
-    try { await report() } catch (e2) { log('report', `no table: ${e2?.message ?? e2}`) }
+    try { process.exitCode = await report() } catch (e2) { log('report', `no table: ${e2?.message ?? e2}`) }
   } finally {
     await cleanup()
   }
@@ -674,7 +694,9 @@ async function report() {
     if (dispatchSession) {
       dispatchLog.turns = tabulate(sessionEvents(dispatchSession)).turns
       const inboundTurns = dispatchLog.turns.filter((t) => t.imInbound > 0)
-      check('wire', 'plugin', 'the dispatch session log shows the owner message as user/message with source.kind=im (the evidence the log fallback reads)', inboundTurns.length === 1, `${dispatchLog.turns.length} turn(s) in ${dispatchSession.slice(0, 8)}, ${inboundTurns.length} with an IM-sourced user/message`)
+      const first = dispatchLog.turns[0]?.tools[0]
+      check('1', 'plugin', 'follow_create was the FIRST tool call of the dispatch session (session log)', first === 'follow_create', `tool calls of turn 1: ${JSON.stringify(dispatchLog.turns[0]?.tools ?? [])}`)
+      check('wire', 'plugin', 'the dispatch session log shows the owner message as user/message with source.kind=im (the evidence the log fallback reads)', inboundTurns.length === 1, `${dispatchLog.turns.length} turn(s) in ${sid(dispatchSession)}, ${inboundTurns.length} with an IM-sourced user/message`)
     }
   } catch (e) {
     check('wire', 'plugin', 'the session logs were read after the host stopped', false, String(e?.message ?? e))
@@ -715,7 +737,7 @@ function writeNotes(verdict, code, why, sessions, dispatchLog) {
     '',
     '## What the test renderer was offered (e2e/turn-text.jsonl)',
     '',
-    ...readJsonl(OUTPUT_LOG).map((e) => `- session ${String(e.session).slice(0, 8)} turn ${e.turn}: ${JSON.stringify({ ...e, session: undefined, ts: undefined })}`),
+    ...readJsonl(OUTPUT_LOG).map((e) => `- session ${sid(e.session)} turn ${e.turn}: ${JSON.stringify({ ...e, session: undefined, ts: undefined })}`),
     '',
     '## Every outbound message the host published (fake gateway REST)',
       '',
@@ -765,11 +787,16 @@ function cleanup() {
 }
 
 // Ctrl-C or a termination signal: the host and the gateway must not outlive the driver.
-for (const sig of ['SIGINT', 'SIGTERM']) {
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(sig, () => {
     log('cleanup', sig)
+    // A second signal must not cut the cleanup short: this handler is replaced, the first one finishes.
+    process.on(sig, () => log('cleanup', `${sig} again: cleanup still running`))
     cleanup().finally(() => process.exit(130))
   })
 }
-
-main().catch((e) => { log('fatal', e?.stack ?? String(e)); process.exitCode = 1 })
+process.on('uncaughtException', (e) => {
+  log('fatal', e?.stack ?? String(e))
+  process.exitCode = 1
+  cleanup().finally(() => process.exit(1))
+})
