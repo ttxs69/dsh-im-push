@@ -106,3 +106,11 @@
 - m3 只处理 SIGINT/SIGTERM：加 SIGHUP 和 uncaughtException；第一次信号后处理器换成空操作，第二次 Ctrl-C 不再截断清理。
 - m5 会话 id 截 8 位对 `session-…` 形式的任务会话只会打出 `session-`：统一经 `sid()` 去掉前缀再截。
 - 跑了一次 e2e 的结果见 research/personal-agent/notes/e2-inbound.md 新表。
+
+
+## 2026-12-21 /help 列出 /follow
+
+- 用户发现 /help 的回执只有内置命令（连 /compact 也没有）。原因：dsh-im-session-commands 的 help() 只列内置命令加 ctx.commands 里名字在 passthrough 配置里的注册命令；passthrough 默认只有 compact；/follow 只由本插件的 im/message 监听处理，没注册进 ctx.commands，也不在 passthrough。
+- 改法：插件 apply 时用 ctx.get('commands').register 注册 follow（name、description、handler 走与 IM 同一条 parseFollowCommand/commandText 路径；disposer 随插件卸载清理）。IM 里仍由本插件的 im/message 监听（prepend，后加载先跑）接走，不进模型。
+- 生产：~/.dsh/profiles/web/cordis.patch.yml（备份 .bak-20261221-2305-help）加 `- id: im-session-commands` / `config.passthrough: [compact, follow]`（config 整块替换；未给的字段走 schema 默认），dsh --dump-config 显示 compact、follow。0.3.9 已装并 set_plugin 关开 include:im-push 热载；include:im-session-commands 也关开重载。
+- e2e：scripts/e2e-inbound.mjs 的隔离宿主 patch 同样给 im-session-commands 配 passthrough [compact, follow]；新增场景 6：发 /help → 回执含 `\/follow — …` 行且分派会话零轮；整场出站 5 → 6 条。
