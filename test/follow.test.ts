@@ -192,6 +192,7 @@ test('bad arguments fail the creation with the model-facing message and store no
   assert.equal(h.creates.length, 0)
   assert.deepEqual(readdirSync(h.checksDir), [], 'no script landed under any extension')
   assert.equal(h.events.filter((e) => e.event === 'follow-create' && e.outcome === 'failed').length, bad.length, 'one event per failure')
+  assert.ok(h.events.filter((e) => e.event === 'follow-create').every((e) => e.cause === 'input'), "every refusal of the model's arguments says so")
 })
 
 test('no schedule service, a caller that is not the owner IM, a spent budget, or 20 active jobs: refused, logged, nothing stored', async (t) => {
@@ -201,15 +202,18 @@ test('no schedule service, a caller that is not the owner IM, a spent budget, or
   const noSchedule = await h.create()
   assert.match(noSchedule.text, /schedule service/)
   assert.equal(h.events.at(-1)!.reason, 'the host has no schedule service; follow jobs need dsh-schedule')
+  assert.equal(h.events.at(-1)!.cause, 'internal', "a missing service is the plugin's fault, not the model's")
   h.deps.schedule = { create: async () => ({}) }
   const other = await h.create({}, 'web-session')
   assert.match(other.text, /owner/)
   assert.equal(h.events.at(-1)!.outcome, 'failed')
+  assert.equal(h.events.at(-1)!.cause, 'caller', "a refused caller proof is the plugin's to answer for")
   h.deps.schedule = good
   h.state.day.turns = 50
   const turns = await h.create()
   assert.match(turns.text, /^今天的额度不够再建任务（剩余 0 轮 \/ \d+ token），零点恢复/)
   assert.equal(h.events.at(-1)!.reason, 'budget')
+  assert.equal(h.events.at(-1)!.cause, 'budget', 'the event says whose refusal: a configured cap')
   h.state.day.turns = 0
   h.state.day.inputTokens = 1_000_000 - 10_000
   assert.match((await h.create()).text, /剩余 50 轮 \/ 10000 token/)
@@ -244,7 +248,7 @@ test('a script that does not parse is refused at creation: no row, no file, no f
   assert.deepEqual(h.jobs, { version: 2, nextN: 1, jobs: [] }, 'no row, the number is handed back')
   assert.deepEqual(readdirSync(h.checksDir), [], 'no file left in the checks dir')
   assert.deepEqual(h.told, [], 'the owner is not told about a job that never stood')
-  assert.deepEqual(h.events.filter((e) => e.event === 'follow-create').map((e) => [e.outcome, e.reason]), [['script-syntax', 'invalid ' + basename(realpathSync('/bin/bash'))]])
+  assert.deepEqual(h.events.filter((e) => e.event === 'follow-create').map((e) => [e.outcome, e.reason, e.cause]), [['script-syntax', 'invalid ' + basename(realpathSync('/bin/bash')), 'input']])
 
   const unknown = await h.create({ check: { kind: 'script', source: '#!/bin/cat\nprintf v1\\n\n', everyMinutes: 5 } })
   assert.equal(unknown.ok, false)

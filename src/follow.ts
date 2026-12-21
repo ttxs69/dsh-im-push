@@ -8,7 +8,7 @@ import {
   jobForSession, type Check, type CheckOutcome, type Job, type JobEnd, type JobsFile,
 } from './jobs.ts'
 import { dateKey } from './quiet.ts'
-import { jobScriptPath, removeScript, runScript, scriptIntegrity, syntaxCheck, writeScript, SYNTAX_INTERPRETERS, type RunFailure } from './script.ts'
+import { ScriptError, jobScriptPath, removeScript, runScript, scriptIntegrity, syntaxCheck, writeScript, SYNTAX_INTERPRETERS, type RunFailure } from './script.ts'
 import { scrubReport } from './scrub.ts'
 import type { CancelInput, EventRecord, JobFeedback, PushConfig, PushState } from './types.ts'
 
@@ -143,7 +143,13 @@ const OK_SCHEMA = {
 const VAGUE_RULE_RE = /^(有(变化|更新|进展|动静|输出)|任何|每次|一律|只要)/
 
 /** Argument errors are reported to the model, never thrown. */
-class ArgError extends Error {}
+class ArgError extends Error {
+  cause: 'input' | 'internal' = 'input'
+  constructor(message: string, cause: 'input' | 'internal' = 'input') {
+    super(message)
+    this.cause = cause
+  }
+}
 
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v)
 
@@ -408,18 +414,18 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
     },
     async execute(args: any, exec: ToolRunLike) {
       let logged = false
-      const failed = (reason: string, extra: Record<string, unknown> = {}, level: EventRecord['level'] = 'warn'): void => {
+      const failed = (reason: string, extra: Record<string, unknown> = {}, level: EventRecord['level'] = 'warn', cause: EventRecord['cause'] = 'input'): void => {
         logged = true
-        deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'failed', reason, level, ...extra })
+        deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'failed', reason, level, cause, ...extra })
       }
       try {
         if (typeof args?.watch !== 'string' || args.watch.trim() === '') throw new ArgError('watch is required')
         if (typeof args?.goal !== 'string' || args.goal.trim() === '') throw new ArgError('goal is required: 一句话，什么算有结果')
         // No session is created here (that would spend a cold turn): the first wake creates it. The service must exist by then.
-        if (!deps.schedule) throw new ArgError('the host has no schedule service; follow jobs need dsh-schedule')
+        if (!deps.schedule) throw new ArgError('the host has no schedule service; follow jobs need dsh-schedule', 'internal')
         const caller = await deps.caller(exec)
         if (!caller.ok) {
-          failed(caller.reason)
+          failed(caller.reason, {}, 'warn', 'caller')
           return fail(caller.reason)
         }
         if (deps.jobs.jobs.filter((j) => j.status === 'active').length >= ACTIVE_MAX) throw new ArgError(`${ACTIVE_MAX} follow jobs are already active; close some with 「做了 n」 or follow_cancel first`)
@@ -427,13 +433,13 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         // Three jobs per turn: a fourth is a model looping over the owner's one sentence. The count is kept per session per turn.
         const sessionId = exec.agent?.session?.id ?? ''
         if (ceiling.full(sessionId, deps.turnStartedAt?.(sessionId))) {
-          failed('per-turn-ceiling')
+          failed('per-turn-ceiling', {}, 'warn', 'limit')
           return fail(`本轮建的跟进任务已到上限（${CREATE_PER_TURN_MAX} 个），下一轮再建`)
         }
         const turnsLeft = deps.config.maxTurnsPerDay - deps.state.day.turns
         const tokensLeft = deps.config.dailyInputTokens - deps.state.day.inputTokens
         if (turnsLeft < CREATE_MIN_TURNS || tokensLeft < COLD_TURN_TOKENS) {
-          failed('budget')
+          failed('budget', {}, 'warn', 'budget')
           return fail(`今天的额度不够再建任务（剩余 ${Math.max(0, turnsLeft)} 轮 / ${Math.max(0, tokensLeft)} token），零点恢复`)
         }
         const now = deps.now()
@@ -474,7 +480,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
             job.check = writeScript(deps.checksDir, job.n, parsed.source, { args: parsed.args, cwd: parsed.cwd })
           } catch (e) {
             rollback()
-            throw new ArgError(String((e as Error)?.message ?? e))
+            throw new ArgError(String((e as Error)?.message ?? e), e instanceof ScriptError ? 'input' : 'internal')
           }
           // A script that does not parse would pass its first run only by accident and fail on the second; refuse it here instead.
           // writeScript always lands a script here (parsed.source is set), but Check is still the union.
@@ -482,7 +488,8 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
           const syntax = await syntaxCheck(interpreter, jobScriptPath(deps.checksDir, job.n, interpreter, parsed.source))
           if (!syntax.ok) {
             rollback()
-            deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'script-syntax', reason: `${syntax.kind} ${basename(interpreter)}` })
+            const cause = syntax.kind === 'invalid' || syntax.kind === 'unknown' ? 'input' : 'internal'
+            deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'script-syntax', reason: `${syntax.kind} ${basename(interpreter)}`, cause })
             return fail(syntax.kind === 'unknown'
               ? `没有建任务：解释器 ${syntax.error} 不受支持，脚本无法在创建时做语法检查。换用 ${SYNTAX_INTERPRETERS.join(' / ')} 的 shebang 后重新 follow_create`
               : syntax.kind === 'invalid'
@@ -511,7 +518,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         return result
       } catch (e) {
         if (e instanceof ArgError) {
-          if (!logged) failed(redactShort(e.message))
+          if (!logged) failed(redactShort(e.message), {}, 'warn', e.cause)
           return fail(e.message)
         }
         throw e

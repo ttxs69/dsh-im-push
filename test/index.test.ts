@@ -813,7 +813,7 @@ test('follow_create stops at three jobs per session per turn; a new turn starts 
   assert.deepEqual([fourth.ok, fourth.text], [false, '本轮建的跟进任务已到上限（3 个），下一轮再建'])
   assert.equal(jobRow(h, 4), undefined)
   assert.equal(h.sent.length, 3, 'nothing was told to the owner about the refused one')
-  assert.ok(h.log().some((l: any) => l.event === 'follow-create' && l.outcome === 'failed' && l.reason === 'per-turn-ceiling'))
+  assert.ok(h.log().some((l: any) => l.event === 'follow-create' && l.outcome === 'failed' && l.reason === 'per-turn-ceiling' && l.cause === 'limit'), 'the per-turn cap is recorded as a limit, not a plugin fault')
   h.emit('session/event', { id: 's1' }, { type: 'turn/start', data: { turn: 2 } })
   assert.equal((await createFrom(h, 's1', true)).ok, true, 'the next turn may create again')
 })

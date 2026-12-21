@@ -120,3 +120,4 @@
 
 - 00:07 help4（4283a5c 之后，782.6s，exit 1，notes/e2-inbound-help4.md）：24 行里只有一行 FAIL——模型第一次 follow_create 的脚本没有 shebang，被插件拒（「脚本首行必须是指向绝对路径的解释器，例如 #!/bin/sh」），重试 ok proof=live。其余全过：场景 1 探针 dropped、只回一条回读、2 空输出不唤醒、3 变化唤醒推 #1、4「都取消吧」关任务、4b /follow stop all 零模型轮、5 非 owner 建不了、6 /help 列出 /follow 且零轮、wire 0 条 /follow 进模型、6 条出站全给 owner。
 - 判定修正：把「第一次 follow_create 就被接受」拆成 precondition（模型第一次写对脚本，被模型侧理由拒 → INCONCLUSIVE exit 2），plugin 行改为「follow-create 被接受且 proof=live；没有一条以「跟进任务只能由 owner 在 IM 里发起：」被拒」（caller 证明失败仍 FAIL）。为什么：模型波动不该算插件坏了，但 0.3.1 的 caller 证明修复仍须由 plugin 行盯住。
+- 判定改为按字段：follow-create 的 failed / script-syntax 事件带 `cause`（caller / internal 归插件，input / limit / budget 归模型）；e2e 的 plugin 行看 proof=live 且没有插件侧失败，precondition 行看没有模型侧失败。不再按 reason 的中文前缀判类（r4-e2e-class 的 B1/M1/M2：script-syntax 不在任一桶、插件侧 failed 被算成模型侧、文案一改判类就翻）。
