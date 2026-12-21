@@ -64,3 +64,14 @@
 - 快捷关闭：「停」「别盯了」「不盯了」「不要盯了」带编号直接关；不带编号只盯一件也关，盯多件回「在盯的有 #2 #3，回「停 2」」。这些由插件在 im/stored 直接处理，不进分派会话。
 - 偏离设计：设计写 follow_create 时就 new_once 建任务会话；实现改为第一次需要叫模型时才建。理由：建任务那一刻不花宿主的会话配额，脚本一直没变化的任务永远不会产生会话；回读由插件直接发，不依赖会话。代价是 Job.sessionId 在第一次唤醒前为空，pauseAll 扫不到它（它也还没有 schedule 任务）。
 - 回执文案以 src/index.ts 为准：「已记下：跟进任务 #n 做完了」「已记下：跟进任务 #n 的结果没用」「已停 #n」「#n 已经关闭了」「现在没有在盯的任务」。
+
+## 2026-12-21 入站链路 e2e：真实 adapter + 假 QQ 网关
+
+- 缺口：0.3.1 的三处修复（follow_create 的调用者证明改读会话事件里的 IM 消息、基线后变空的输出不算变化、分派会话的「.」在 im/before-send 丢弃）只有单测，scripts/e2e-v3.mjs 的桩绕过了真实分派器。新增 scripts/e2e-inbound.mjs（
+> dsh-im-push@0.3.1 e2e:inbound
+> node scripts/e2e-inbound.mjs
+
+[   0.0s] fatal: Error: port 3142 is busy
+    at startGateway (file:///Users/sarace/dev/dsh-im-push/scripts/e2e-inbound.mjs:227:41)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async main (file:///Users/sarace/dev/dsh-im-push/scripts/e2e-inbound.mjs:474:3)）：隔离宿主上挂真实的 ，baseUrl / tokenUrl 指向脚本自己起的假 QQ 平台（token、/gateway、WebSocket HELLO/IDENTIFY/READY/C2C_MESSAGE_CREATE、/v2/users/<openid>/messages）；owner 消息走 adapter → satori → ImIntake.receive → im/message 分派进 im-push 预设，出站全部经 ctx.im.send。五条断言全部通过（建任务第一次工具调用 ok、只一条回读、变空不唤醒、变化一唤醒一轮一条推送、「停」不进分派会话、陌生用户建不了任务）。\n- 为什么不挂 dsh-im-connector：它给 adapter 的 adapterConfig（dsh-im-connector-qq/src/platform.ts）只有 appId/secret/sandbox/markdown/keyboard/stream，没有 baseUrl / tokenUrl，真 connector 跑起来会去连 api.sgroup.qq.com。所以准入规则改由脚本生成的小插件  提供，形状与 connector 给的一样（chats 空、users 只认 owner、dispatch 指向 im-push 预设）。connector 那一段（凭据存储、bot 启停）仍未在隔离宿主上跑过。\n- 发现 1（插件 bug，未修）：follow_create 接受了一个后面分支不能解析的脚本——模型写的 echo 行多了一个引号，首跑在基线分支就返回、exit 0，建任务 ok；第二次检查走到变化分支 exit 2，follow-wake reason=script-failed，再往后 follow-check reason=exit 2 退避 10 分钟。建议：src/jobs.ts 落脚本前跑 ，不过就拒绝并回原因。e2e 驱动先加了一道  门。\n- 发现 2（驱动设计）：0.3.1「变空不算变化」只覆盖检查脚本的**输出**为空。模型倾向写状态文件 diff 脚本，文件清空时它输出「原为 X，现为空」——不是空输出，是合法的变化推送。要让场景 ② 成立，检查脚本必须是单行 cat（输出即文件内容），owner 话术改成这样并加了一道「单行 cat」门。\n- 踩坑：驱动数「场景 ② 之后的 turn」时用任务建立时刻做窗口，把分派会话自己的那一轮（话术回复，已丢弃）算了进去；改成从清空文件那一刻起数。假平台被动回复带 msg_id（引用入站消息）与 msg_seq 递增，adapter 的 passive 票据逻辑在 e2e 里走通；真实 QQ 的被动回复窗口（c2c 60 分钟、4 条）语义未核实。\n- 凭据：模型的 key 只从环境来；shell 里没有时驱动可以用 E2E_CREDENTIALS_FILE 把 DSH 凭据文件  里那一条读进自己的进程环境，只在内存里。\n

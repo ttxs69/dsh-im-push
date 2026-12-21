@@ -118,3 +118,15 @@ DSH_HOME=/tmp/im-push-home dsh web --patch spike/e2e.patch.yml --port 3139 --no-
 ```
 
 spike/im-push-stub.ts 保留真实 ImService，只替换实例上的 chat/send，并发一条 owner 入站消息完成绑定。
+
+走真实入站链路的 e2e（`npm run e2e:inbound`，scripts/e2e-inbound.mjs，约 12 分钟，会花模型的 token）：在隔离宿主（全新 DSH_HOME、`npm pack` 装本插件、`@deepseek-ai/dsh-im-bundle`）上挂真实的 `@deepseek-ai/cordis-plugin-im-adapter-qq`，baseUrl / tokenUrl 指向脚本自己起的假 QQ 平台（HTTP + WebSocket：HELLO / IDENTIFY / READY / C2C_MESSAGE_CREATE，REST 的 token、/gateway、/users/@me、/v2/users/<openid>/messages）。owner 的消息经真实 adapter → satori intake（ImIntake.receive）→ im/message 分派进 `im-push` 预设，出站全部经 ctx.im.send（im/before-send 照常运行）落到假平台被记录；ctx.im、分派器、adapter 都不是桩。不用 dsh-im-connector：它的 adapterConfig 不能把 baseUrl 指到假平台，所以准入规则（`im.sources.provide`，只认 owner）由脚本生成的小插件提供，形状与 connector 给的一样。
+
+断言：①「帮我盯 …，每 5 分钟查一次」第一次工具调用就 follow-create ok，owner 只收到一条回读（DESIGN-v3 §2.1 格式，没有「.」）；②检查输出在基线之后变空 → 不唤醒、不推；③输出变化 → 一次唤醒、一轮、一条「#n …」；④owner 回「停」→ 关任务、回一条「已停 #n」、分派会话没有新 turn；⑤别的用户发同样的话建不了任务。每条断言打印一行证据，末尾出表，任一失败退出非 0；结束时停宿主、删 DSH_HOME。
+
+```sh
+ZAI_CODING_CN_API_KEY=… npm run e2e:inbound
+# E2E_PORT=3141 E2E_GW_PORT=3142 E2E_HOME=/tmp/im-push-inbound-home E2E_KEEP=1 E2E_SKIP_CHECK=1
+# E2E_NOTES=<path.md>  把断言表、每轮 token 用量（会话日志）、出站消息、REST 记录写成一份报告
+```
+
+key 只从启动它的环境来（`E2E_API_KEY_ENV` 可换名字），不落盘、不打印；shell 里没有时可以 `E2E_CREDENTIALS_FILE=<DSH 凭据文件>` 让驱动把 `refs:` 里那一条读进自己的环境（只在内存里）。检查脚本由模型写：驱动对它做两道门（`sh -n` 能解析；是单行 `cat`，输出即文件内容），不过门时场景 ②③ 不再有意义，表里直接记 FAIL。

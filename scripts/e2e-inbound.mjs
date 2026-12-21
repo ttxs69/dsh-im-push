@@ -1,0 +1,661 @@
+#!/usr/bin/env node
+// The REAL inbound path, end to end on an isolated host: the owner's message enters through the real
+// @deepseek-ai/cordis-plugin-im-adapter-qq (gateway WebSocket + REST) from a fake QQ gateway the driver runs on
+// E2E_GW_PORT, goes through the real satori intake (dsh-im ImIntake.receive), the real im/message waterfall and
+// dispatcher into the im-push preset, and every outbound message leaves through ctx.im.send (im/before-send runs)
+// to the fake gateway's REST endpoint, where the driver records it.
+//
+// Not stubbed: ctx.im, the intake, the dispatcher, im/before-send, the adapter. Stubbed: the QQ platform (a local
+// HTTP + RFC 6455 server that speaks HELLO / IDENTIFY / READY / DISPATCH / HEARTBEAT and answers the REST routes the
+// adapter calls). The real dsh-im-connector is not used: its adapterConfig cannot point baseUrl / tokenUrl at a fake
+// (platform.ts adapterConfig), so the adapter is mounted as a patch row and the admission rule is provided by a tiny
+// generated plugin with the same shape the connector gives im.sources.provide.
+//
+// Scenarios (each prints one evidence line, the table at the end is the verdict):
+//   1. owner asks 「帮我盯 …，每 5 分钟查一次」 → follow-create ok on the FIRST tool call, exactly ONE outbound
+//      message (the read-back of DESIGN-v3 §2.1; no 「.」, no second message).
+//   2. the check output goes empty after the first run → no follow-wake, no turn (lastCheckReason=same).
+//   3. the check output changes → follow-wake → one turn → one outbound 「#n …」 push.
+//   4. the owner answers 「停」 → job closed, one reply 「已停 #n」, no dispatch-session turn.
+//   5. the same request from another user → no job (the admission rule names the owner only).
+//
+// Steps: npm run check → npm pack → fresh DSH_HOME → dsh plugin add <bundle> <tarball> → one patch (deploy
+// fragments, the real QQ adapter row pointed at the fake gateway, the admission-rule plugin, im-push, the provider)
+// → fake gateway → dsh web on E2E_PORT → scenarios → table → host and gateway stopped, DSH_HOME deleted.
+//
+// Needs the provider key in this process's environment (ZAI_CODING_CN_API_KEY, or E2E_API_KEY_ENV's name). It
+// reaches the host through the environment only: never written to disk, never printed. A shell that lacks it may
+// point E2E_CREDENTIALS_FILE at a DSH credentials file: the driver reads the `refs:` entry into its own environment
+// (memory only) and nothing else. Nothing leaves the machine:
+// the adapter's baseUrl / tokenUrl are the fake gateway, so no request goes to api.sgroup.qq.com.
+//
+//   ZAI_CODING_CN_API_KEY=… node scripts/e2e-inbound.mjs
+//   E2E_PORT=3141 E2E_GW_PORT=3142 E2E_HOME=/tmp/im-push-inbound-home E2E_KEEP=1 E2E_SKIP_CHECK=1 \
+//   E2E_NOTES=/Users/sarace/dev/research/personal-agent/notes/e2-inbound-run.md
+
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
+import { createServer } from 'node:net'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { zstdDecompressSync } from 'node:zlib'
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const HOME = process.env.E2E_HOME ?? '/tmp/im-push-inbound-home'
+const PORT = Number(process.env.E2E_PORT ?? 3141)
+const GW_PORT = Number(process.env.E2E_GW_PORT ?? 3142)
+const PROVIDER = process.env.E2E_PROVIDER ?? 'zai-coding-cn'
+const MODEL = process.env.E2E_MODEL ?? 'glm-5.4'
+const KEY_ENV = process.env.E2E_API_KEY_ENV ?? 'ZAI_CODING_CN_API_KEY'
+const NOTES = process.env.E2E_NOTES ?? '/Users/sarace/dev/research/personal-agent/notes/e2-inbound-run.md'
+const KEEP = process.env.E2E_KEEP === '1'
+const SKIP_CHECK = process.env.E2E_SKIP_CHECK === '1'
+// E2E_INSTALL=link installs the repo path (whatever lib/ holds now) instead of packing it: harness debugging only.
+const LINK = process.env.E2E_INSTALL === 'link'
+// E2E_TARBALL=<path.tgz> installs an existing npm pack tarball (a build that was green earlier) instead of packing.
+const TARBALL = process.env.E2E_TARBALL
+const IM_BUNDLE = process.env.E2E_IM_BUNDLE ?? '@deepseek-ai/dsh-im-bundle@0.3.0-rc.4'
+// The fake application. The adapter's bot id is `qq:${APP_ID}`; the owner's chat is `user:${OWNER}`.
+const APP_ID = 'e2e-app'
+const BOT_ID = `qq:${APP_ID}`
+const OWNER = 'owner-o'
+const STRANGER = 'stranger-o'
+const GW_BASE = `http://127.0.0.1:${GW_PORT}/`
+const E2E = join(HOME, 'e2e')
+// What the job's check reads: the driver changes this file between checks, never the script's bytes.
+const VALUE = join(E2E, 'value.txt')
+const VALUE_BASE = 'baseline v1'
+const VALUE_CHANGED = 'CHANGED v2: build failed in package foo'
+const PLUGIN_LOG = join(HOME, 'logs', 'im-push.jsonl')
+const JOBS_FILE = join(HOME, 'im-push', 'jobs.json')
+const T0 = Date.now()
+const driverLog = []
+/** One row per assertion: { scenario, assertion, evidence, pass }. */
+const rows = []
+
+const log = (step, msg) => {
+  const line = `[${((Date.now() - T0) / 1000).toFixed(1).padStart(6)}s] ${step}: ${msg}`
+  console.log(line)
+  driverLog.push(line)
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const readText = (p) => { try { return readFileSync(p, 'utf8') } catch { return '' } }
+const readJsonl = (p) => readText(p).split('\n').flatMap((l) => { try { return [JSON.parse(l)] } catch { return [] } })
+/** Record one assertion; a failed one is printed at once and fails the run at the end. */
+function check(scenario, assertion, pass, evidence) {
+  rows.push({ scenario, assertion, pass: Boolean(pass), evidence })
+  log(pass ? 'pass' : 'FAIL', `[${scenario}] ${assertion} — ${evidence}`)
+  return Boolean(pass)
+}
+
+/** Poll until fn returns a truthy value; throws otherwise. */
+async function waitFor(fn, { timeoutMs, label, everyMs = 1000 }) {
+  const end = Date.now() + timeoutMs
+  while (Date.now() < end) {
+    let last
+    try { last = await fn() } catch (e) { last = undefined; log('wait', `${label}: probe error ${e?.message ?? e}`) }
+    if (last) return last
+    await sleep(everyMs)
+  }
+  throw new Error(`timeout after ${timeoutMs / 1000}s waiting for ${label}`)
+}
+
+function portFree(port) {
+  return new Promise((r) => {
+    const s = createServer()
+    s.once('error', () => r(false))
+    s.listen(port, '127.0.0.1', () => s.close(() => r(true)))
+  })
+}
+const httpStatus = (port) => new Promise((r) => {
+  const req = http.get({ host: '127.0.0.1', port, path: '/' }, (res) => { res.resume(); r(res.statusCode ?? 0) })
+  req.on('error', () => r(0))
+})
+
+function run(cmd, args, { cwd = ROOT, env = process.env } = {}) {
+  const r = spawnSync(cmd, args, { cwd, env, encoding: 'utf8' })
+  if (r.status !== 0) throw new Error(`${cmd} ${args.join(' ')} exited ${r.status}\n${(r.stdout + r.stderr).slice(-3000)}`)
+  return r
+}
+
+/** A deploy/ fragment without comments and blank lines: the insert list's entries (4-space indented), verbatim. */
+const fragment = (file) => {
+  const lines = readText(join(ROOT, 'deploy', file)).split('\n').filter((l) => !l.startsWith('#') && l.trim() !== '')
+  if (lines[0]?.trim() !== '- insert:') throw new Error(`deploy/${file} does not start with - insert:`)
+  const body = lines.slice(1).join('\n')
+  if (!body.trim()) throw new Error(`deploy/${file} has no entries`)
+  return body
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The fake QQ platform: the REST routes the adapter calls plus one gateway WebSocket (RFC 6455, text frames only).
+
+const GW = {
+  server: null,
+  socket: null, // the live gateway connection
+  seq: 0,
+  ready: false,
+  identifies: 0,
+  resumes: 0,
+  heartbeats: 0,
+  inbound: 0,
+  /** Every REST request: { ts, method, path, auth, body }. */
+  rest: [],
+  /** Every message the host published through the adapter: { ts, kind, openid, body }. */
+  sends: [],
+}
+
+const json = (res, code, body) => {
+  res.writeHead(code, { 'content-type': 'application/json' })
+  res.end(JSON.stringify(body))
+}
+const readBody = (req) => new Promise((r) => { let s = ''; req.on('data', (c) => { s += c }); req.on('end', () => r(s)) })
+
+/** One unmasked server frame (text or control). */
+function wsSend(conn, op, payload = '') {
+  if (!conn || conn.destroyed) return
+  const data = Buffer.from(payload)
+  const head = data.length < 126 ? Buffer.from([0x80 | op, data.length]) : Buffer.concat([Buffer.from([0x80 | op, 126]), (() => { const b = Buffer.alloc(2); b.writeUInt16BE(data.length); return b })()])
+  conn.write(Buffer.concat([head, data]))
+}
+const wsJson = (conn, frame) => wsSend(conn, 0x1, JSON.stringify(frame))
+
+/** Every complete frame in the buffer (client frames are masked per RFC 6455); leaves the partial tail in place. */
+function wsFrames(state, chunk) {
+  state.buf = Buffer.concat([state.buf, chunk])
+  const out = []
+  for (;;) {
+    const b = state.buf
+    if (b.length < 2) break
+    const op = b[0] & 0x0f
+    const masked = (b[1] & 0x80) !== 0
+    let len = b[1] & 0x7f
+    let off = 2
+    if (len === 126) { if (b.length < 4) break; len = b.readUInt16BE(2); off = 4 }
+    else if (len === 127) { if (b.length < 10) break; len = Number(b.readBigUInt64BE(2)); off = 10 }
+    if (masked) off += 4
+    if (b.length < off + len) break
+    const payload = Buffer.from(b.subarray(off, off + len))
+    if (masked) { const mask = b.subarray(off - 4, off); for (let i = 0; i < len; i++) payload[i] ^= mask[i & 3] }
+    state.buf = b.subarray(off + len)
+    out.push({ op, payload })
+  }
+  return out
+}
+
+function gwReady(conn) {
+  GW.seq += 1
+  wsJson(conn, { op: 0, s: GW.seq, id: 'ready-1', t: 'READY', d: { session_id: 'sess-e2e-1', user: { id: 'e2e-bot', username: 'e2e-bot', bot: true } } })
+  GW.ready = true
+  log('gateway', `READY sent after ${GW.identifies} IDENTIFY / ${GW.resumes} RESUME`)
+}
+
+function gwFrame(conn, { op, payload }) {
+  if (op === 0x8) { wsSend(conn, 0x8); conn.end(); if (GW.socket === conn) { GW.socket = null; GW.ready = false } return }
+  if (op === 0x9) { wsSend(conn, 0xA, payload); return }
+  if (op !== 0x1) return
+  let frame
+  try { frame = JSON.parse(payload.toString('utf8')) } catch { return }
+  if (frame.op === 2) {
+    GW.identifies += 1
+    log('gateway', `IDENTIFY token=${String(frame.d?.token ?? '').replace(/[A-Za-z0-9_-]{8,}/g, '…')} intents=${frame.d?.intents} shard=${JSON.stringify(frame.d?.shard)}`)
+    gwReady(conn)
+  } else if (frame.op === 6) {
+    GW.resumes += 1
+    wsJson(conn, { op: 0, s: GW.seq, t: 'RESUMED', d: {} })
+    if (!GW.ready) gwReady(conn)
+  } else if (frame.op === 1) {
+    GW.heartbeats += 1
+    wsJson(conn, { op: 11, d: null })
+  } else log('gateway', `unexpected client op ${frame.op}`)
+}
+
+/** One C2C message from a platform user, delivered as a DISPATCH on the live gateway connection. */
+function deliver(openid, text) {
+  if (!GW.socket) throw new Error('the adapter has no gateway connection')
+  GW.inbound += 1
+  GW.seq += 1
+  const frame = { op: 0, s: GW.seq, id: `evt-${GW.inbound}`, t: 'C2C_MESSAGE_CREATE', d: { id: `msg-in-${GW.inbound}`, author: { id: openid, user_openid: openid, username: openid }, content: text, user_openid: openid, timestamp: Date.now() } }
+  wsJson(GW.socket, frame)
+  log('gateway', `delivered ${openid}: ${JSON.stringify(text).slice(0, 80)} (evt-${GW.inbound})`)
+  return `evt-${GW.inbound}`
+}
+
+async function startGateway() {
+  if (!(await portFree(GW_PORT))) throw new Error(`port ${GW_PORT} is busy`)
+  GW.server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, GW_BASE)
+    const body = await readBody(req)
+    const auth = req.headers.authorization ?? ''
+    const path = url.pathname
+    const rec = (extra = {}) => GW.rest.push({ ts: Date.now(), method: req.method, path, auth: auth ? 'QQBot …' : '', body, ...extra })
+    if (req.method === 'POST' && path === '/app/getAppAccessToken') { rec(); return json(res, 200, { access_token: 'e2e-access-token', expires_in: '7200' }) }
+    if (req.method === 'GET' && path === '/gateway') { rec(); return json(res, 200, { url: `ws://127.0.0.1:${GW_PORT}/ws` }) }
+    if (req.method === 'GET' && path === '/users/@me') { rec(); return json(res, 200, { id: 'e2e-bot', username: 'e2e-bot', union_openid: 'union-e2e-bot', avatar: '' }) }
+    const m = /^\/v2\/(users|groups)\/([^/]+)\/messages$/.exec(path)
+    if (m && req.method === 'POST') {
+      let parsed = {}
+      try { parsed = JSON.parse(body) } catch {}
+      const openid = decodeURIComponent(m[2])
+      GW.sends.push({ ts: Date.now(), kind: m[1], openid, body: parsed, auth })
+      const id = `ROBOT-${GW.sends.length}`
+      rec({ id })
+      log('gateway', `REST send #${GW.sends.length} to ${m[1]}:${openid} msg_type=${parsed.msg_type} msg_id=${parsed.msg_id ?? '-'} seq=${parsed.msg_seq ?? '-'}`)
+      return json(res, 200, { id, timestamp: new Date().toISOString() })
+    }
+    if (m && req.method === 'DELETE') { rec(); return json(res, 200, {}) }
+    rec({ unknown: true })
+    json(res, 404, { code: 404, message: 'e2e gateway: unknown route' })
+  })
+  GW.server.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key']
+    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    socket.setNoDelay(true)
+    const conn = socket
+    const state = { buf: Buffer.alloc(0) }
+    GW.socket = conn
+    log('gateway', 'gateway socket opened')
+    socket.on('error', (e) => log('gateway', `socket error ${e.message}`))
+    socket.on('close', () => { log('gateway', 'gateway socket closed'); if (GW.socket === conn) { GW.socket = null; GW.ready = false } })
+    socket.on('data', (chunk) => { for (const f of wsFrames(state, chunk)) gwFrame(conn, f) })
+    wsJson(conn, { op: 10, d: { heartbeat_interval: 20000 } })
+  })
+  await new Promise((r) => GW.server.listen(GW_PORT, '127.0.0.1', r))
+  log('gateway', `fake QQ platform listening on ${GW_BASE} (gateway ws://127.0.0.1:${GW_PORT}/ws)`)
+}
+
+function stopGateway() {
+  if (GW.socket) { try { wsSend(GW.socket, 0x8); GW.socket.destroy() } catch {} }
+  if (GW.server) { GW.server.closeAllConnections?.(); GW.server.close() }
+  log('cleanup', `gateway stopped: ${GW.rest.length} REST requests, ${GW.sends.length} published messages, ${GW.identifies} IDENTIFY, ${GW.heartbeats} heartbeats`)
+}
+
+/** The text of an outbound body: QQ text mode carries `content`; markdown carries `markdown`. */
+const bodyText = (s) => typeof s.body?.content === 'string' ? s.body.content : s.body?.markdown ? JSON.stringify(s.body.markdown) : JSON.stringify(s.body)
+const sendsTo = (openid, since = 0, until = Infinity) => GW.sends.filter((s) => s.kind === 'users' && s.openid === openid && s.ts >= since && s.ts < until)
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The admission rule, with the shape the connector gives im.sources.provide (dsh-im-connector sourceOf): the bot, the
+// owner as the only admitted user, writable, stored, dispatched to the im-push preset. It does not touch im.send.
+const DISPATCH = { agentPreset: 'im-push', provider: PROVIDER, model: MODEL }
+const SOURCE = `import { mkdirSync } from 'node:fs'
+export const name = 'e2e-qq-source'
+export const inject = ['im']
+const DISPATCH = __DISPATCH__
+const BOT = __BOT__
+const OWNER = __OWNER__
+export function apply(ctx) {
+  const home = process.env.DSH_HOME
+  mkdirSync(home + '/wd', { recursive: true })
+  const off = ctx.im.sources.provide({ id: 'e2e-qq', bot: BOT, users: [OWNER], writable: true, store: 'all', dispatch: { ...DISPATCH, cwd: home + '/wd' } })
+  ctx.effect(() => () => off())
+}
+`.replace('__DISPATCH__', JSON.stringify(DISPATCH)).replace('__BOT__', JSON.stringify(BOT_ID)).replace('__OWNER__', JSON.stringify(OWNER))
+
+function writePatch() {
+  return [
+    '# generated by scripts/e2e-inbound.mjs — isolated host only',
+    // New entries go under one `insert:` list (top-level `- id:` only patches entries that already exist).
+    '- insert:',
+    fragment('im-push.patch.yml'),
+    fragment('im-push-task.patch.yml'),
+    '    - id: e2e-qq-adapter',
+    "      name: '@deepseek-ai/cordis-plugin-im-adapter-qq'",
+    '      isolate:',
+    '        http: im',
+    '      config:',
+    `        appId: ${APP_ID}`,
+    '        secret: e2e-secret',
+    `        baseUrl: ${GW_BASE}`,
+    `        tokenUrl: ${GW_BASE}app/getAppAccessToken`,
+    '        markdown: false',
+    '        keyboard: false',
+    '        stream: false',
+    '    - id: e2e-qq-source',
+    `      name: ${JSON.stringify(join(HOME, 'e2e-qq-source.mjs'))}`,
+    '      inject: [im]',
+    '    - id: im-push',
+    "      name: 'dsh-im-push'",
+    '      inject: [im, schedule, tools]',
+    '      config:',
+    `        bot: '${BOT_ID}'`,
+    `        ownerOpenId: ${OWNER}`,
+    '        preset: im-push',
+    '        taskPreset: im-push-task',
+    '        timeZone: Asia/Hong_Kong',
+    '',
+    '- id: llm-pi-ai',
+    "  name: '@deepseek-ai/dsh-llm-pi-ai'",
+    '  config:',
+    '    providers:',
+    `      ${PROVIDER}:`,
+    '        models:',
+    `          - id: ${MODEL}`,
+    `            name: ${MODEL}`,
+    '            contextWindow: 1000000',
+    '            maxTokens: 131072',
+    '            input:',
+    '              - text',
+    `        apiKeyEnv: ${KEY_ENV}`,
+    '- id: agent-default-model',
+    "  name: '@deepseek-ai/dsh-agent-default-model'",
+    '  config:',
+    `    provider: ${PROVIDER}`,
+    `    model: ${MODEL}`,
+  ].join('\n')
+}
+
+function preflight() {
+  if (!process.env[KEY_ENV]) throw new Error(`${KEY_ENV} is not set; the isolated host takes the provider key from the launching environment`)
+  if (SKIP_CHECK || LINK) log('preflight', 'npm run check skipped')
+  else {
+    const r = spawnSync('npm', ['run', 'check'], { cwd: ROOT, encoding: 'utf8' })
+    log('preflight', `npm run check exited ${r.status}`)
+    if (r.status !== 0) throw new Error(`npm run check exited ${r.status}; the workspace does not compile yet\n${(r.stdout + r.stderr).slice(-2000)}`)
+  }
+  return portFree(PORT).then((free) => {
+    if (!free) throw new Error(`port ${PORT} is busy`)
+    rmSync(HOME, { recursive: true, force: true })
+    mkdirSync(E2E, { recursive: true })
+    writeFileSync(VALUE, VALUE_BASE + '\n')
+    const pkg = join(HOME, 'pkg')
+    mkdirSync(pkg)
+    let target = ROOT
+    if (TARBALL) log('preflight', `E2E_TARBALL: installing ${TARBALL}`)
+    else if (!LINK) {
+      run('npm', ['pack', '--pack-destination', pkg])
+      const tgz = readdirSync(pkg).find((f) => f.endsWith('.tgz'))
+      if (!tgz) throw new Error('npm pack produced no tarball')
+      log('preflight', `tarball ${tgz}`)
+      target = TARBALL ?? join(pkg, tgz)
+    } else log('preflight', 'E2E_INSTALL=link: installing the repo path, not a tarball')
+    const env = { ...process.env, DSH_HOME: HOME }
+    const add = run('dsh', ['plugin', '--profile', 'web', 'add', IM_BUNDLE, target], { env })
+    log('preflight', (add.stdout + add.stderr).trim().split('\n').slice(-3).join(' | '))
+  })
+}
+
+function startHost() {
+  writeFileSync(join(HOME, 'e2e-qq-source.mjs'), SOURCE)
+  const patch = join(HOME, 'e2e.patch.yml')
+  writeFileSync(patch, writePatch())
+  const env = { ...process.env, DSH_HOME: HOME }
+  const composed = run('dsh', ['--patch', patch, '--profile', 'web', '--dump-config'], { env }).stdout
+  for (const needle of ['im-push-task', 'agent-default-model', 'im-adapter-qq', 'e2e-qq-source', 'follow_report', `baseUrl: ${GW_BASE}`]) if (!composed.includes(needle)) throw new Error(`composed config lacks ${needle}`)
+  if (/api\.sgroup\.qq\.com|bots\.qq\.com/.test(composed)) throw new Error('composed config names the production QQ platform')
+  log('host', `composed config ${composed.length} chars, ${composed.split('\n').length} lines`)
+  const logFd = openSync(join(HOME, 'host.log'), 'w')
+  const child = spawn('dsh', ['web', '--patch', patch, '--port', String(PORT), '--no-open'], { cwd: HOME, env, stdio: ['ignore', logFd, logFd] })
+  const host = { child, exit: null }
+  child.on('exit', (code, signal) => { host.exit = { code, signal } })
+  return host
+}
+
+async function stopHost(host) {
+  if (!host) return
+  if (!host.exit) {
+    host.child.kill('SIGTERM')
+    for (let i = 0; i < 40 && !host.exit; i++) await sleep(250)
+    if (!host.exit) { host.child.kill('SIGKILL'); await sleep(1000) }
+  }
+  await waitFor(() => portFree(PORT), { timeoutMs: 15000, label: `port ${PORT} free`, everyMs: 500 })
+  log('cleanup', `host exited ${JSON.stringify(host.exit)}, port ${PORT} free`)
+}
+
+/** One session's events, decoded from its session.v4.jsonl.zstd. */
+function sessionEvents(sessionId) {
+  const root = join(HOME, 'sessions')
+  for (const slug of existsSync(root) ? readdirSync(root) : []) {
+    const file = join(root, slug, sessionId, 'session.v4.jsonl.zstd')
+    if (!existsSync(file)) continue
+    return zstdDecompressSync(readFileSync(file)).toString('utf8').split('\n').filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)] } catch { return [] } })
+  }
+  return []
+}
+const sessionIds = () => (existsSync(join(HOME, 'sessions')) ? readdirSync(join(HOME, 'sessions')).flatMap((slug) => readdirSync(join(HOME, 'sessions', slug))) : [])
+
+const textOf = (m) => typeof m === 'string' ? m : Array.isArray(m?.content) ? m.content.map((c) => c.text ?? '').join('') : ''
+
+/** Per turn: steps, per-step usage (max over attempts), tool calls, prompt sizes, tools offered. */
+function tabulate(events) {
+  const header = events.find((e) => e.type === 'session') ?? {}
+  const turns = []
+  let cur
+  for (const e of events) {
+    const d = e.data ?? {}
+    if (e.type === 'turn/start') { cur = { turn: d.turn, steps: 0, usage: {}, tools: [], headerTools: null, systemChars: 0, userChars: 0, end: null, texts: [], imInbound: 0 }; turns.push(cur); continue }
+    if (!cur) continue
+    if (e.type === 'step/start') { cur.steps++; cur.usage[d.step] = { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 } }
+    else if (e.type === 'assistant/message') {
+      const s = (cur.usage[d.step] ??= { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 })
+      if (d.usage) for (const k of Object.keys(s)) s[k] = Math.max(s[k], d.usage[k] ?? 0)
+      for (const c of d.message?.content ?? []) if (c.type === 'text' && c.text) cur.texts.push(c.text)
+    }
+    else if (e.type === 'tool/call') cur.tools.push(d.name)
+    else if (e.type === 'request/header' && !cur.headerTools) { cur.headerTools = (d.header?.tools ?? []).map((t) => t.name ?? t.function?.name).filter(Boolean) }
+    else if (e.type === 'system/message') cur.systemChars += textOf(d.message).length
+    else if (e.type === 'user/message') { cur.userChars += textOf(d).length; if (d.source?.kind === 'im') cur.imInbound++ }
+    else if (e.type === 'turn/end') cur.end = d.reason
+  }
+  return { header, turns }
+}
+
+function usageTable(sessions) {
+  const out = ['| session | preset | turn | steps | step | inputTokens | cacheRead | output | tool calls | end |', '|---|---|---|---|---|---|---|---|---|---|']
+  for (const [id, s] of sessions) {
+    for (const t of s.turns) {
+      const steps = Object.keys(t.usage).sort((a, b) => a - b)
+      const tools = t.tools.join(', ') || '–'
+      const end = t.end?.kind ?? JSON.stringify(t.end)
+      if (steps.length === 0) out.push(`| ${id.slice(0, 8)} | ${s.header.agentPreset ?? '?'} | ${t.turn} | ${t.steps} | – | – | – | – | ${tools} | ${end} |`)
+      for (const st of steps) { const u = t.usage[st]; out.push(`| ${id.slice(0, 8)} | ${s.header.agentPreset ?? '?'} | ${t.turn} | ${t.steps} | ${st} | ${u.inputTokens} | ${u.cacheReadTokens} | ${u.outputTokens} | ${tools} | ${end} |`) }
+    }
+  }
+  return out.join('\n')
+}
+
+const DOT_ONLY = /^[.。．…]*$/
+const READBACK_RE = /^在盯：(.+)，每 (\d+) (分钟|小时)查一次\n现在：.+\n有动静会以「#(\d+)」开头发你。回「停」结束。$/
+
+// E2E_CREDENTIALS_FILE=<path>: read KEY_ENV's `refs:` entry of a DSH credentials file into this process's
+// environment when the variable is absent. Memory only: the value is never written or printed.
+function loadKeyFromCredentials() {
+  if (process.env[KEY_ENV] || !process.env.E2E_CREDENTIALS_FILE) return
+  const refs = readText(process.env.E2E_CREDENTIALS_FILE).split('\nrecords:')[0]
+  const m = new RegExp('^\\s*' + KEY_ENV + ':\\s*(\\S+)\\s*$', 'm').exec(refs)
+  if (m) { process.env[KEY_ENV] = m[1]; log('preflight', KEY_ENV + ' read from E2E_CREDENTIALS_FILE into the environment (not written, not printed)') }
+}
+
+async function main() {
+  loadKeyFromCredentials()
+  await startGateway()
+  await preflight()
+  const host = startHost()
+  try {
+    log('host', `GET / → ${await waitFor(() => httpStatus(PORT), { timeoutMs: 120_000, label: 'host to answer HTTP', everyMs: 2000 })}`)
+    // The adapter connects at boot: token, /gateway, WebSocket, HELLO, IDENTIFY, READY.
+    await waitFor(() => GW.ready, { timeoutMs: 120_000, label: 'the adapter to IDENTIFY and receive READY', everyMs: 1000 })
+    const tokenCalls = GW.rest.filter((r) => r.path === '/app/getAppAccessToken')
+    check('wire', 'the adapter fetched a token, then /gateway, then opened the gateway WebSocket', tokenCalls.length >= 1 && GW.rest.some((r) => r.path === '/gateway' && r.auth.startsWith('QQBot ')) && GW.identifies === 1, `${tokenCalls.length} token call(s), ${GW.rest.filter((r) => r.path === '/gateway').length} /gateway (auth ${GW.rest.find((r) => r.path === '/gateway')?.auth ?? 'none'}), ${GW.identifies} IDENTIFY, READY ${GW.ready}`)
+
+    const pluginEvents = () => readJsonl(PLUGIN_LOG)
+    const jobs = () => (JSON.parse(readText(JOBS_FILE) || '{}').jobs ?? [])
+    const jobOf = (n) => jobs().find((j) => j.n === n)
+    const turnsOf = (session) => pluginEvents().filter((e) => e.event === 'turn' && e.session === session)
+
+    // ---- Scenario 1: the owner's request through the real inbound path ------------------------------------------------
+    // The script must be a plain cat, so that the check's OUTPUT is the file's content: emptying the file then
+    // empties the output (scenario 2), which is the 0.3.1 case. A script that prints "changed from A to B" never
+    // has an empty output and is a different job (seen on 2026-12-21, run 2: the model added a state file).
+    const OWNER_TEXT = `帮我盯 ${VALUE} 这个文件的内容有没有变化，每 5 分钟查一次。检查脚本只能是一行 cat ${VALUE}，输出就是文件内容本身，不要加状态文件或任何别的逻辑。文件内容跟上次不一样就推给我，最多推 3 次。`
+    const s1 = Date.now()
+    deliver(OWNER, OWNER_TEXT)
+    const creates = () => pluginEvents().filter((e) => e.event === 'follow-create')
+    const created = await waitFor(() => {
+      const last = creates().at(-1)
+      if (!last) return false
+      if (last.outcome !== 'ok') throw new Error(`follow-create failed: ${last.reason}`)
+      return last
+    }, { timeoutMs: 300_000, label: 'follow-create ok' })
+    const n = created.job
+    // The dispatch session is the one whose turn carried the follow_create call: the first turn the plugin saw after the request.
+    const dispatchSession = await waitFor(() => pluginEvents().find((e) => e.event === 'turn' && e.ts >= s1)?.session, { timeoutMs: 120_000, label: 'the dispatch session turn to end' })
+    // Let the dispatcher finish the chat (its own turn text, if any, follows the tool result), then count.
+    await waitFor(() => { const t = turnsOf(dispatchSession); return t.length >= 1 && Date.now() - t.at(-1).ts > 6000 }, { timeoutMs: 120_000, label: 'dispatch turn end + 6s', everyMs: 2000 })
+    const job = jobOf(n)
+    const createEvents = creates()
+    check('1', `follow-create ok on the FIRST tool call (no failed attempt for job #${n})`, createEvents.filter((e) => e.outcome === 'failed').length === 0 && createEvents.length === 1, `${createEvents.length} follow-create event(s): ${createEvents.map((c) => c.outcome + (c.reason ? ` (${c.reason})` : '')).join(', ') || 'none'}`)
+    const out1 = sendsTo(OWNER, s1)
+    const readback = out1.length === 1 ? READBACK_RE.exec(bodyText(out1[0])) : null
+    check('1', 'exactly ONE outbound message to the owner (no 「.」, no second message)', out1.length === 1 && !DOT_ONLY.test(bodyText(out1[0]).trim()), `${out1.length} message(s) to ${OWNER} since the request${out1.map((o) => ` — ${JSON.stringify(bodyText(o).slice(0, 60))}`).join('')}`)
+    check('1', 'the read-back text matches DESIGN-v3 §2.1 (在盯 / 现在 / 有动静会以「#n」开头)', Boolean(readback) && Number(readback[4]) === n && Number(readback[2]) === job?.everyMinutes, readback ? `在盯：${readback[1]}，每 ${readback[2]} ${readback[3]}查一次; now-line present; #${readback[4]}` : `text ${JSON.stringify(out1[0] ? bodyText(out1[0]).slice(0, 120) : '(none)')}`)
+    const dropped = pluginEvents().filter((e) => e.event === 'send' && e.op === 'turn-text')
+    const dispatchTurns = turnsOf(dispatchSession)
+    check('1', 'the dispatch session spent exactly one turn, whose lone-dot text was dropped in im/before-send (or it wrote nothing)', dispatchTurns.length === 1 && dispatchTurns[0].outcome !== 'failed', `${dispatchTurns.length} turn(s) of ${dispatchSession.slice(0, 8)}${dispatchTurns.map((t) => ` (${t.chars} chars, ${t.outcome})`).join('')}; turn-text send events: ${dropped.map((d) => d.outcome).join(', ') || 'none'}`)
+    const checkScript = job?.check?.path ? readText(job.check.path.startsWith('/') ? job.check.path : join(HOME, 'im-push', 'checks', job.check.path)) : ''
+    check('1', `the check reads a file under the E2E home (${VALUE})`, job?.check?.kind === 'script' && checkScript.includes(VALUE), `check ${job?.check?.kind} ${job?.check?.path ?? ''}: ${JSON.stringify(checkScript.slice(0, 160))}`)
+    // The script is the model's. One whose changed-branch does not parse passes at creation (the baseline run exits
+    // before that branch) and then fails every later check: seen on 2026-12-21 (stray quote → exit 2 → script-failed
+    // wake). Recorded here as its own row; scenarios 2 and 3 cannot mean anything behind it.
+    const checkPath = job?.check?.path?.startsWith('/') ? job.check.path : join(HOME, 'im-push', 'checks', job?.check?.path ?? '')
+    const parses = spawnSync('sh', ['-n', checkPath], { encoding: 'utf8' })
+    const scriptParses = check('1', 'the generated check script parses (sh -n)', parses.status === 0, parses.status === 0 ? 'sh -n ok' : `sh -n exited ${parses.status}: ${(parses.stderr || '').trim().split('\n')[0]}; script: ${checkPath}`)
+    const scriptLines = checkScript.split('\n').filter((l) => !l.startsWith('#!') && !l.trim().startsWith('#') && l.trim() !== '')
+    const plainCat = scriptLines.length === 1 && /^cat\s+\"?\S+\"?$/.test(scriptLines[0]) && scriptLines[0].includes(VALUE)
+    check('1', 'the check script is a plain cat of the file (its output is the file content)', plainCat, `${scriptLines.length} line(s): ${JSON.stringify(scriptLines.join(' / ').slice(0, 200))}`)
+
+    const baselineAt = job.lastCheckAt ?? created.ts
+    const intervalMs = job.everyMinutes * 60_000
+    const lastCheck = () => jobOf(n)?.lastCheckAt ?? 0
+    let taskSession
+    if (!scriptParses) {
+      check('2', 'an empty output after the baseline is not a change: no follow-wake, no follow-check, no turn, no outbound', false, 'not run: the check script does not parse (row above), every later check would be script-failed')
+      check('3', 'a changed output wakes the job once: one follow-wake, one turn, one outbound 「#n …」 push', false, 'not run: the check script does not parse (row above)')
+    } else {
+    // ---- Scenario 2: the output goes empty after the first run → nothing happens -------------------------------------
+    // The first run (at creation) was the baseline; the next check is one interval later.
+    writeFileSync(VALUE, '')
+    const s2At = Date.now()
+    log('scenario2', `value.txt emptied; waiting for the next check (interval ${job.everyMinutes}m)`)
+    await waitFor(() => lastCheck() > baselineAt + 1000, { timeoutMs: intervalMs + 120_000, label: 'scenario 2: the next check to run', everyMs: 5000 })
+    await sleep(10_000)
+    const wakes2 = pluginEvents().filter((e) => e.event === 'follow-wake' && e.job === n)
+    const checks2 = pluginEvents().filter((e) => e.event === 'follow-check' && e.job === n)
+    // turns after the file was emptied: the dispatch session's own turn (scenario 1) ended before that
+    const turns2 = pluginEvents().filter((e) => e.event === 'turn' && e.ts > s2At)
+    const out2 = sendsTo(OWNER).filter((o) => o.ts > lastCheck() - 1000)
+    check('2', 'an empty output after the baseline is not a change: no follow-wake, no follow-check, no turn, no outbound', jobOf(n)?.lastCheckReason === 'same' && wakes2.length === 0 && checks2.length === 0 && turns2.length === 0 && out2.length === 0, `lastCheckReason=${jobOf(n)?.lastCheckReason}; follow-wake ${wakes2.length}; follow-check ${checks2.map((c) => c.reason).join(', ') || 'none'} (reason=same is only recorded on the job); turns since: ${turns2.length}; outbound since: ${out2.length}`)
+
+    // ---- Scenario 3: the output changes → wake → one turn → one push -------------------------------------------------
+    const s3 = Date.now()
+    writeFileSync(VALUE, VALUE_CHANGED + '\n')
+    log('scenario3', 'value.txt changed; waiting for the next check')
+    const wake = await waitFor(() => pluginEvents().find((e) => e.event === 'follow-wake' && e.job === n && e.op !== undefined && e.ts >= s3) ?? false, { timeoutMs: intervalMs + 120_000, label: 'scenario 3: follow-wake', everyMs: 5000 })
+    taskSession = wake.session
+    await waitFor(() => { const t = turnsOf(taskSession); return t.length >= 1 && Date.now() - t.at(-1).ts > 8_000 }, { timeoutMs: 300_000, label: 'scenario 3: the task turn to end', everyMs: 3000 })
+    await waitFor(() => sendsTo(OWNER, s3).length >= 1, { timeoutMs: 60_000, label: 'scenario 3: the push', everyMs: 2000 })
+    await sleep(5_000)
+    const wakes3 = pluginEvents().filter((e) => e.event === 'follow-wake' && e.job === n && e.op !== undefined && e.ts >= s3)
+    const turns3 = turnsOf(taskSession).filter((t) => t.ts >= s3)
+    const out3 = sendsTo(OWNER, s3)
+    const reports = pluginEvents().filter((e) => e.event === 'follow-report' && e.job === n && e.ts >= s3)
+    check('3', 'a changed output wakes the job once: one follow-wake, one turn, one outbound 「#n …」 push', wakes3.length === 1 && turns3.length === 1 && out3.length === 1 && bodyText(out3[0]).startsWith(`#${n}`), `follow-wake ${wakes3.length} (reason ${wakes3[0]?.reason}); turns of ${taskSession.slice(0, 8)}: ${turns3.length}; follow-report ${reports.map((r) => r.outcome ?? '').join(', ') || 'none'}; outbound: ${out3.map((o) => JSON.stringify(bodyText(o).slice(0, 80))).join(' | ') || 'none'}`)
+    log('scenario3', `job #${n} after the push: status ${jobOf(n)?.status}, end ${JSON.stringify(jobOf(n)?.end)}`)
+    }
+
+    // ---- Scenario 4: 「停」 → closed, one receipt, no dispatch turn ---------------------------------------------------
+    const s4 = Date.now()
+    deliver(OWNER, '停')
+    const feedback = await waitFor(() => pluginEvents().find((e) => e.event === 'follow-feedback' && e.job === n && e.ts >= s4) ?? false, { timeoutMs: 120_000, label: 'scenario 4: follow-feedback', everyMs: 1000 })
+    await waitFor(() => sendsTo(OWNER, s4).length >= 1, { timeoutMs: 60_000, label: 'scenario 4: the receipt', everyMs: 1000 })
+    await sleep(30_000)
+    const ack = pluginEvents().find((e) => e.event === 'follow-feedback-ack' && e.ts >= s4)
+    const out4 = sendsTo(OWNER, s4)
+    const turns4 = pluginEvents().filter((e) => e.event === 'turn' && e.ts >= s4)
+    const intercept = pluginEvents().find((e) => e.event === 'follow-feedback' && e.outcome === 'intercepted' && e.ts >= s4)
+    check('4', `「停」 closes job #${n} and answers 「已停 #${n}」 once`, jobOf(n)?.status === 'closed' && feedback.outcome === 'cancel' && out4.length === 1 && bodyText(out4[0]).trim() === `已停 #${n}` && ack?.outcome === 'confirmed', `status ${jobOf(n)?.status}; follow-feedback ${feedback.outcome}; ack ${ack?.outcome ?? 'none'}; outbound: ${out4.map((o) => JSON.stringify(bodyText(o))).join(' | ') || 'none'}`)
+    check('4', 'no dispatch-session turn for 「停」 (the im/message waterfall returned handled)', turns4.length === 0 && Boolean(intercept), `turn events since 「停」: ${turns4.length}; follow-feedback intercepted: ${Boolean(intercept)}`)
+
+    // ---- Scenario 5: another user cannot create a job --------------------------------------------------------------
+    const s5 = Date.now()
+    const sessionsBefore = sessionIds().length
+    deliver(STRANGER, OWNER_TEXT)
+    await sleep(45_000)
+    const creates5 = creates().filter((e) => e.ts >= s5)
+    const turns5 = pluginEvents().filter((e) => e.event === 'turn' && e.ts >= s5)
+    const out5 = sendsTo(STRANGER, s5)
+    check('5', `the same request from another user (${STRANGER}) creates no job: no follow-create, no turn, no session, no outbound`, creates5.length === 0 && turns5.length === 0 && sessionIds().length === sessionsBefore && out5.length === 0, `follow-create ${creates5.length}; turns ${turns5.length}; sessions ${sessionIds().length} (before ${sessionsBefore}); outbound to ${STRANGER}: ${out5.length}`)
+
+    log('report', 'stopping the host so the session logs are flushed')
+    await stopHost(host)
+    await sleep(1500)
+    const sessions = sessionIds().map((id) => [id, tabulate(sessionEvents(id))]).filter(([, s]) => s.turns.length)
+    const dispatchLog = tabulate(sessionEvents(dispatchSession))
+    const inboundTurns = dispatchLog.turns.filter((t) => t.imInbound > 0)
+    check('wire', 'the dispatch session log shows the owner message as user/message with source.kind=im (the live proof follow_create used)', inboundTurns.length === 1, `${dispatchLog.turns.length} turn(s) in ${dispatchSession.slice(0, 8)}, ${inboundTurns.length} with an IM-sourced user/message`)
+
+    const failed = rows.filter((r) => !r.pass)
+    const pass = failed.length === 0
+    const git = (args) => run('git', args).stdout.trim()
+    const tableOf = () => ['| # | assertion | evidence | verdict |', '|---|---|---|---|', ...rows.map((r) => `| ${r.scenario} | ${r.assertion} | ${r.evidence.replace(/\|/g, '\\|')} | ${r.pass ? 'PASS' : 'FAIL'} |`)].join('\n')
+    const report = [
+      '# e2-inbound — the real inbound path on an isolated host',
+      '',
+      `- date: ${new Date().toISOString()}`,
+      `- repo: ${ROOT} @ ${git(['rev-parse', '--short', 'HEAD'])}, working tree ${git(['status', '--short']).split('\n').filter(Boolean).length} changed paths`,
+      `- host: dsh ${run('dsh', ['--version']).stdout.trim()}, DSH_HOME=${HOME}, web port ${PORT}, fake QQ platform ${GW_BASE}, ${PROVIDER}/${MODEL}`,
+      `- verdict: ${pass ? 'PASS' : 'FAIL'} — ${rows.length - failed.length}/${rows.length} assertions`,
+      `- job: #${n}, dispatch session ${dispatchSession}, task session ${taskSession ?? '(none)'}`,
+      '',
+      '## Assertions',
+      '',
+      tableOf(),
+      '',
+      '## Token cost per turn (session logs, read after the host stopped)',
+      '',
+      usageTable(sessions),
+      '',
+      '## Every outbound message the host published (fake gateway REST)',
+      '',
+      ...GW.sends.map((s, i) => `- #${i + 1} ${s.kind}:${s.openid} msg_type=${s.body?.msg_type} msg_id=${s.body?.msg_id ?? '-'} msg_seq=${s.body?.msg_seq ?? '-'} — ${JSON.stringify(bodyText(s).slice(0, 160))}`),
+      '',
+      '## Fake gateway REST log',
+      '',
+      ...GW.rest.map((r) => `- ${r.method} ${r.path} ${r.auth}${r.id ? ` → ${r.id}` : ''}`),
+      '',
+      '## Plugin events (logs/im-push.jsonl)',
+      '',
+      '```',
+      ...pluginEvents().map((e) => JSON.stringify(e).slice(0, 300)),
+      '```',
+      '',
+      '## Dispatch session, per turn (from the session log)',
+      '',
+      ...dispatchLog.turns.map((t) => `- turn ${t.turn}: ${t.steps} step(s), tools ${JSON.stringify(t.tools)}, IM-sourced user messages ${t.imInbound}, model text ${JSON.stringify(t.texts.join(' ').slice(0, 200))}, end ${t.end?.kind ?? JSON.stringify(t.end)}`),
+      '',
+      '## Driver log',
+      '',
+      '```',
+      ...driverLog,
+      '```',
+      ''].join('\n')
+    if (NOTES) { mkdirSync(dirname(NOTES), { recursive: true }); writeFileSync(NOTES, report); log('notes', `wrote ${NOTES}`) }
+    console.log('\n' + tableOf())
+    process.exitCode = pass ? 0 : 1
+  } finally {
+    await stopHost(host)
+    stopGateway()
+    // The model's check scripts keep their state in /tmp/follow-*.state (outside DSH_HOME): remove what this run
+    // created, or the next run's first check would compare against it.
+    for (const f of readdirSync('/tmp').filter((f) => f.startsWith('follow-') && f.endsWith('.state'))) {
+      const p = join('/tmp', f)
+      if (statSync(p).mtimeMs >= T0) rmSync(p)
+    }
+    if (!KEEP) { rmSync(HOME, { recursive: true, force: true }); log('cleanup', `removed ${HOME}`) }
+  }
+}
+
+main().catch((e) => { log('fatal', e?.stack ?? String(e)); process.exitCode = 1 })

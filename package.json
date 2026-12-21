@@ -16,7 +16,8 @@
     "test": "npm run check && npm run build && node --test test/",
     "check": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "e2e:inbound": "node scripts/e2e-inbound.mjs"
   },
   "private": true,
   "devDependencies": {
