@@ -337,8 +337,8 @@ export function apply(ctx) {
           const result = text ? await io.send(text) : { status: 'skipped' }
           record({ sent: text, status: result.status, dropped: result.dropped === true })
           // The model's last text varies (a lone dot on some runs, nothing on others). To exercise the drop without
-          // depending on it, offer one lone dot through the same io.send when the model's own text was not a lone dot.
-          const isDot = text !== '' && /^[.。．…]*$/.test(text)
+          // depending on it: when the model offered no text at all, this renderer offers one lone dot through the
+          // same io.send. One probe per host, decided on the first turn that ends here.
           if (!probed) {
             probed = true
             if (text === '') {
@@ -464,7 +464,10 @@ function applyLocalImPatch() {
   const prodFile = join(homedir(), '.dsh', 'profiles', 'web', 'node_modules', '@deepseek-ai', 'dsh-im', 'lib', 'index.js')
   try {
     if (!readFileSync(prodFile, 'utf8').includes(callSite)) log('preflight', 'WARNING: production dsh-im no longer carries the flattenBlocks patch; /help and slash commands in QQ rely on it')
-  } catch { /* no production install on this machine: only the isolated copy is checked */ }
+  } catch (e) {
+    if (e?.code !== 'ENOENT') throw e // unreadable is not the same as absent
+    /* no production install on this machine: only the isolated copy is checked */
+  }
 }
 
 function startHost() {
