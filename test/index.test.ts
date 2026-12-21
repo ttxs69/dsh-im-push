@@ -746,7 +746,7 @@ test('the caller proof takes the IM message this instance saw live: the session 
   assert.equal(h.log().find((l: any) => l.event === 'follow-create' && l.outcome === 'ok')?.proof, 'live', 'the event names the live proof')
 })
 
-test('the dispatch session\'s bare turn text (a dot or nothing) is dropped before it reaches the owner; anything else, and every own send, goes on', async (t) => {
+test('the dispatch session\'s bare turn text (a dot or nothing) is dropped before it reaches the owner; a managed session\'s turn text is dropped because the plugin sends it; anything else, and every own send, goes on', async (t) => {
   const h = host(t, {})
   const hook = h.handlers.get('im/before-send')!
   let next = 0
@@ -764,4 +764,9 @@ test('the dispatch session\'s bare turn text (a dot or nothing) is dropped befor
   await hook(otherChat, async () => { next++ })
   assert.deepEqual([real.drop, own.drop, otherChat.drop, next], [undefined, undefined, undefined, 3])
   assert.equal(h.log().filter((l) => l.event === 'send' && l.op === 'turn-text' && l.outcome === 'dropped').length, 4)
+  // The e2e host runs the dispatch session on the plugin's own preset with a renderer: without this the owner got the reply twice.
+  h.emit('session/event', { id: 's-managed', header: { agentPreset: 'p' } }, { type: 'turn/start', data: { turn: 1 } })
+  const managed: any = { chat: 'stub:1|user:owner', options: { session: 's-managed' }, content: '已取消，#1 已关闭' }
+  await hook(managed, async () => { next++ })
+  assert.deepEqual([managed.drop, next], ['im-push: turn text sent by the plugin', 3])
 })

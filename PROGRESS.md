@@ -1,6 +1,6 @@
 # PROGRESS
 
-- 2026-12-21（提交「refactor: drop the owner word list」）：删掉 owner 文本词表（parseFeedback、im/message 拦截、feedbackAck），follow_cancel 加 feedback done|useless 与 all，回读末句「不想盯了直接说」，owner 自己消息开的 turn 免冷却。为什么：见 EVENTS 同日；单测 172 → 167，e2e 场景 4 改说「都取消吧」（本次未跑：环境里没有 ZAI_CODING_CN_API_KEY）。
+- 2026-12-21（提交「refactor: drop the owner word list」）：删掉 owner 文本词表（parseFeedback、im/message 拦截、feedbackAck），follow_cancel 加 feedback done|useless 与 all，回读末句「不想盯了直接说」，owner 自己消息开的 turn 免冷却。为什么：见 EVENTS 同日；单测 172 → 167，e2e 场景 4 改说「都取消吧」。e2e-inbound（E2E_PORT=3146，经 E2E_CREDENTIALS_FILE 取 key）19/19 PASS，exit 0；第一次跑查出 owner 收到两条同样的回复（renderer 一份、插件一份），修为插件所管会话的 turn 文本只有插件一个发送者（见 EVENTS 同日）。
 - 2026-12-21：v3 实现审查（safety B1/M1、conform、taste）修复 8 项，分 8 个提交：task-preset 在 agent scope 盖掉 dsh-cua / file-reference 的两段；taskPreset 存在性校验与回退；pendingWake 先存后建调度；反馈正则；回读文案；预算耗尽通知；follow_report 未送达结束本轮；文档清理与 lib 重建。细节见 EVENTS 同日条目。
 - 2026-12-21：唤醒轮次结算改为「沉默即成功」（follow-wake silent），失败只剩 tool-rejected / no-output；修掉每 5 分钟重复唤醒的模型开销。deliver 同 op 至多两次尝试、到达一次由测试钉住。
 - 2026-12-20：v2 实现 0.2.0（3a7bd27）。模型用 follow_create 一次交上盯什么、检查方式、通知规则；follow_report 引用规则才推；建任务即发首报。设计 DESIGN-v2.md 经十路审查修订（a30bf02）；实现分三模块（fb8a644、06f0205、e67319f、803ad08）；实现审查第一批 Blocker 1 / Major 14 由 bf59214 修，验证 x1/x3 的 Major 8 由 3a7bd27 修。133 测试；隔离宿主闭环证据见 EVENTS。

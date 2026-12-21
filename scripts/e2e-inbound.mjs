@@ -644,9 +644,11 @@ async function main() {
     await sleep(10_000)
     const turns4 = turnsOf(dispatchSession).filter((x) => x.ts >= s4)
     const out4 = sendsTo(OWNER, s4)
-    check('4', 'plugin', `「${STOP_TEXT}」 (no stop word) closes job #${n} through follow_cancel`, jobOf(n)?.status === 'closed' && typeof cancel.reason === 'string' && cancel.reason.startsWith('by-model'), )
-    check('4', 'plugin', `the owner gets one reply to 「${STOP_TEXT}」: one dispatch turn, one outbound, not held by the cooldown`, turns4.length === 1 && out4.length === 1 && bodyText(out4[0]).trim() !== '', )
-
+    const held4 = pluginEvents().filter((e) => e.event === 'hold' && e.ts >= s4)
+    check('4', 'plugin', `「${STOP_TEXT}」 (no stop word) closes job #${n} through follow_cancel`, jobOf(n)?.status === 'closed' && typeof cancel.reason === 'string' && cancel.reason.startsWith('by-model'), `status ${jobOf(n)?.status}; follow-cancel reason ${cancel.reason}`)
+    check('4', 'plugin', `the owner gets one reply to 「${STOP_TEXT}」: one dispatch turn, one outbound, not held by the cooldown`, turns4.length === 1 && out4.length === 1 && bodyText(out4[0]).trim() !== '' && !held4.length, `dispatch turns since: ${turns4.length}; outbound: ${out4.map((o) => JSON.stringify(bodyText(o).slice(0, 60))).join(' | ') || 'none'}; held: ${held4.length}`)
+    const dropped4 = pluginEvents().filter((e) => e.event === 'send' && e.op === 'turn-text' && e.outcome === 'dropped' && e.ts >= s4)
+    check('4', 'plugin', 'the renderer\'s copy of that reply is dropped (the plugin is the one sender): one turn-text drop after the request', dropped4.length === 1, `turn-text drops since the request: ${dropped4.length}`)
     // ---- Scenario 5: another user cannot create a job --------------------------------------------------------------
     const s5 = Date.now()
     const sessionsBefore = sessionIds().length
@@ -696,7 +698,7 @@ async function report() {
       const inboundTurns = dispatchLog.turns.filter((t) => t.imInbound > 0)
       const first = dispatchLog.turns[0]?.tools[0]
       check('1', 'plugin', 'follow_create was the FIRST tool call of the dispatch session (session log)', first === 'follow_create', `tool calls of turn 1: ${JSON.stringify(dispatchLog.turns[0]?.tools ?? [])}`)
-      check('wire', 'plugin', 'the dispatch session log shows the owner message as user/message with source.kind=im (the evidence the log fallback reads)', inboundTurns.length === 1, `${dispatchLog.turns.length} turn(s) in ${sid(dispatchSession)}, ${inboundTurns.length} with an IM-sourced user/message`)
+      check('wire', 'plugin', 'both dispatch turns (create, cancel) show the owner message as user/message with source.kind=im (the evidence the log fallback reads)', inboundTurns.length === 2, `${dispatchLog.turns.length} turn(s) in ${sid(dispatchSession)}, ${inboundTurns.length} with an IM-sourced user/message`)
     }
   } catch (e) {
     check('wire', 'plugin', 'the session logs were read after the host stopped', false, String(e?.message ?? e))

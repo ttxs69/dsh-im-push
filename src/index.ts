@@ -222,8 +222,10 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   }
   // The QQ renderer publishes a session's own turn text. The dispatch session answers a successful follow_create with a bare
   // period (the tool asks for that), which would reach the owner as a lone dot: a send without an operation id (ours always
-  // carry one) whose text is empty or only dots is dropped.
+  // carry one) whose text is empty or only dots is dropped. A session the plugin manages (its own preset, or a job's)
+  // has its turn text delivered by the plugin through the gate, so the renderer's copy of that text is dropped too: one sender.
   const DOT_ONLY = /^[.。．…]*$/
+  const managedSessions = new Set<string>()
   const fragmentText = (fragment: any): string =>
     typeof fragment === 'string' ? fragment : Array.isArray(fragment) ? fragment.map(fragmentText).join('') : Array.isArray(fragment?.children) ? fragment.children.map(fragmentText).join('') : ''
   if (ctx.tools?.register) {
@@ -647,6 +649,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     const offEvent = ctx.on('session/event', (session: any, event: any) => {
       try {
         if (event?.type === 'turn/start' && typeof session?.id === 'string') turnStarted.set(session.id, now())
+        if (tracker.manages(session) && typeof session?.id === 'string') managedSessions.add(session.id)
         if (event?.type === 'user/message' && event?.data?.source?.kind === 'im') rememberIm(session?.id, event.data)
         const outcome = tracker.observe(session, event)
         if (outcome) handle(outcome)
@@ -658,11 +661,13 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         emit({ ts: now(), event: 'error', reason: redact(String((e as Error)?.message ?? e)), level: 'error' })
       }
     })
-    // A lone dot or nothing from the dispatch session's own turn text is not a message (see DOT_ONLY).
+    // A lone dot or nothing from the dispatch session's own turn text is not a message (see DOT_ONLY); a managed session's
+    // turn text is sent by the plugin, not twice.
     const offTurnText = ctx.on('im/before-send', (outgoing: any, next: () => Promise<void>) => {
       const own = outgoing?.chat === key && outgoing?.options?.operationId === undefined
-      if (own && DOT_ONLY.test(fragmentText(outgoing?.content).trim())) {
-        outgoing.drop = 'im-push: empty turn text'
+      const bare = DOT_ONLY.test(fragmentText(outgoing?.content).trim())
+      if (own && (bare || managedSessions.has(outgoing?.options?.session))) {
+        outgoing.drop = bare ? 'im-push: empty turn text' : 'im-push: turn text sent by the plugin'
         emit({ ts: now(), event: 'send', op: 'turn-text', outcome: 'dropped', session: outgoing?.options?.session, chars: 0 })
         return
       }
