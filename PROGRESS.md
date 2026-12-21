@@ -1,4 +1,5 @@
 # PROGRESS
+- 2026-12-22：e2e 的判定改按 cause 字段（0.3.10，3e8c305、4eb894c）。help5（0787ebb）25 pass / 0 fail exit 0（notes/e2-inbound-help5.md）：建任务只回一条、空输出不唤醒、变化推 #1、自然语言关闭、/follow stop all 零轮、/help 含 /follow 且零轮、非 owner 建不了。
 
 - 2026-12-22：真实入站 e2e（scripts/e2e-inbound.mjs，真实 adapter-qq + 假 QQ 网关 + 真实 ctx.im）跑到可判定。help3（d89fcce）24 pass / 0 fail，exit 0：孤点探针证实 im/before-send 丢弃；场景 6 `/help` 回执含 `/follow — …` 且分派零轮。help4 唯一失败是模型第一次 follow_create 写了没有 shebang 的脚本被拒（脚本首行必须是指向绝对路径的解释器）、重试 ok proof=live：把「第一次就被接受」归 precondition，plugin 行改为「被接受且 proof=live，且没有因 owner 证明失败被拒」，其余行全过（含场景 2/3/4/4b/5/6、6 条出站全给 owner、wire 0 条 /follow 进模型）。为什么：模型波动不该算插件 FAIL；caller 证明失败仍算 FAIL。
 - 2026-12-21：`/help` 列出 `/follow`（0.3.9，766f586）。插件把 follow 注册进 ctx.commands 并随卸载注销；生产 profile 的 im-session-commands passthrough 加 follow（备份 cordis.patch.yml.bak-20261221-2305-help）。为什么：help() 只列 passthrough 里的注册命令，/follow 之前只被插件自己的 im/message 监听处理，/help 看不见它；IM 零模型路径不变。e2e 场景 6 在隔离宿主验证。

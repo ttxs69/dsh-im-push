@@ -144,8 +144,8 @@ const VAGUE_RULE_RE = /^(有(变化|更新|进展|动静|输出)|任何|每次|�
 
 /** Argument errors are reported to the model, never thrown. */
 class ArgError extends Error {
-  cause: 'input' | 'internal' = 'input'
-  constructor(message: string, cause: 'input' | 'internal' = 'input') {
+  cause: EventRecord['cause'] = 'input'
+  constructor(message: string, cause: EventRecord['cause'] = 'input') {
     super(message)
     this.cause = cause
   }
@@ -414,7 +414,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
     },
     async execute(args: any, exec: ToolRunLike) {
       let logged = false
-      const failed = (reason: string, extra: Record<string, unknown> = {}, level: EventRecord['level'] = 'warn', cause: EventRecord['cause'] = 'input'): void => {
+      const failed = (reason: string, extra: Record<string, unknown> = {}, level: EventRecord['level'] = 'warn', cause: EventRecord['cause'] = 'internal'): void => {
         logged = true
         deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'failed', reason, level, cause, ...extra })
       }
@@ -428,7 +428,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
           failed(caller.reason, {}, 'warn', 'caller')
           return fail(caller.reason)
         }
-        if (deps.jobs.jobs.filter((j) => j.status === 'active').length >= ACTIVE_MAX) throw new ArgError(`${ACTIVE_MAX} follow jobs are already active; close some with 「做了 n」 or follow_cancel first`)
+        if (deps.jobs.jobs.filter((j) => j.status === 'active').length >= ACTIVE_MAX) throw new ArgError(`${ACTIVE_MAX} follow jobs are already active; close some with 「做了 n」 or follow_cancel first`, 'limit')
         // Budget precheck (§3 step 2): a failure return, not a confirmation step. Nothing is written and no session is created.
         // Three jobs per turn: a fourth is a model looping over the owner's one sentence. The count is kept per session per turn.
         const sessionId = exec.agent?.session?.id ?? ''
@@ -521,6 +521,8 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
           if (!logged) failed(redactShort(e.message), {}, 'warn', e.cause)
           return fail(e.message)
         }
+        // Not a refusal we know how to explain: leave a trace for the owner of the plugin, then let the tool error surface.
+        if (!logged) failed(redactShort(String((e as Error)?.message ?? e)), {}, 'error', 'internal')
         throw e
       }
     },

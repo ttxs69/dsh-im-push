@@ -221,6 +221,7 @@ test('no schedule service, a caller that is not the owner IM, a spent budget, or
   for (let i = 0; i < ACTIVE_MAX; i++) { const r = await h.create(); assert.equal(r.ok, true, `i=${i} ${r.text}`) }
   const over = await h.create()
   assert.equal(over.ok, false)
+  assert.equal(h.events.at(-1)!.cause, 'limit', 'a full active list is a limit, not the model getting the arguments wrong')
   assert.match(over.text, /20 follow jobs are already active/)
   assert.equal(h.jobs.jobs.length, ACTIVE_MAX)
   assert.equal((await h.call('follow_cancel', { n: 1 })).text, '跟进任务 #1 已关闭')
@@ -235,6 +236,18 @@ test('a landing script that cannot be written rolls the row and the number back'
   const thrown = await h.create({ check: { kind: 'script', source: '#!/bin/sh\necho a\n' }, everyMinutes: 5 })
   assert.equal(thrown.ok, false, thrown.text)
   assert.deepEqual([h.jobs.jobs.length, h.jobs.nextN], [0, 1])
+  assert.equal(h.events.at(-1)!.cause, 'internal', 'a checks directory the plugin cannot write is the plugin\'s environment, not the model\'s fault')
+})
+
+test('a plugin exception inside follow_create leaves an internal failure event before it propagates', async (t) => {
+  const h = host(t)
+  h.deps.caller = async () => {
+    throw new Error('proof source exploded')
+  }
+  await assert.rejects(() => h.create(), /proof source exploded/)
+  const last = h.events.at(-1)!
+  assert.deepEqual([last.event, last.outcome, last.cause, last.level], ['follow-create', 'failed', 'internal', 'error'])
+  assert.match(String(last.reason), /proof source exploded/)
 })
 
 test('a script that does not parse is refused at creation: no row, no file, no first run; a script under an interpreter without a syntax check is refused too', async (t) => {
@@ -254,6 +267,7 @@ test('a script that does not parse is refused at creation: no row, no file, no f
   assert.equal(unknown.ok, false)
   assert.equal(unknown.text, '没有建任务：解释器 cat 不受支持，脚本无法在创建时做语法检查。换用 bash / sh / zsh / node / python3 的 shebang 后重新 follow_create')
   assert.equal(h.events.at(-1)!.reason, 'unknown cat')
+  assert.equal(h.events.at(-1)!.cause, 'input')
   assert.deepEqual([h.jobs.jobs.length, readdirSync(h.checksDir).length], [0, 0])
 
   const good = await h.create({ check: { kind: 'script', source: '#!/bin/bash\necho "v1"\n', everyMinutes: 5 } })
