@@ -49,9 +49,10 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { createServer } from 'node:net'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { zstdDecompressSync } from 'node:zlib'
@@ -338,10 +339,12 @@ export function apply(ctx) {
           // The model's last text varies (a lone dot on some runs, nothing on others). To exercise the drop without
           // depending on it, offer one lone dot through the same io.send when the model's own text was not a lone dot.
           const isDot = text !== '' && /^[.。．…]*$/.test(text)
-          if (!probed && !isDot) {
+          if (!probed) {
             probed = true
-            const dot = await io.send('.')
-            record({ probe: '.', status: dot.status, dropped: dot.dropped === true })
+            if (text === '') {
+              const dot = await io.send('.')
+              record({ probe: '.', status: dot.status, dropped: dot.dropped === true })
+            }
           }
         },
       }
@@ -445,13 +448,23 @@ function preflight() {
 function applyLocalImPatch() {
   const libFile = join(HOME, 'profiles', 'web', 'node_modules', '@deepseek-ai', 'dsh-im', 'lib', 'index.js')
   const before = readFileSync(libFile, 'utf8')
-  if (before.includes('function flattenBlocks')) { log('preflight', 'dsh-im local patch already present'); return }
-  const sig = 'function parseCommand(content, selfId) {\n\tconst children = content.children;'
-  if (!before.includes(sig)) throw new Error('dsh-im lib/index.js no longer matches the parseCommand shape the local flattenBlocks patch expects')
-  const after = before.replace(sig, 'function flattenBlocks(children) {\n\treturn children.flatMap((child) => child.type === "message" || child.type === "p" ? flattenBlocks(child.children) : [child]);\n}\nfunction parseCommand(content, selfId) {\n\tconst children = flattenBlocks(content.children);')
-  if (!after.includes('const children = flattenBlocks(content.children);')) throw new Error('local dsh-im patch did not apply')
-  writeFileSync(libFile, after)
-  log('preflight', 'dsh-im local flattenBlocks patch applied to the isolated profile (same as production)')
+  const callSite = 'const children = flattenBlocks(content.children);'
+  if (!before.includes(callSite)) {
+    const sig = 'function parseCommand(content, selfId) {\n\tconst children = content.children;'
+    if (!before.includes(sig)) throw new Error('dsh-im lib/index.js no longer matches the parseCommand shape the local flattenBlocks patch expects')
+    const after = before.replace(sig, 'function flattenBlocks(children) {\n\treturn children.flatMap((child) => child.type === "message" || child.type === "p" ? flattenBlocks(child.children) : [child]);\n}\nfunction parseCommand(content, selfId) {\n\tconst children = flattenBlocks(content.children);')
+    if (!after.includes(callSite)) throw new Error('local dsh-im patch did not apply')
+    // Sibling + rename: writeFileSync could write through a pnpm hardlink into the shared store.
+    writeFileSync(libFile + '.im-push-patch.tmp', after)
+    renameSync(libFile + '.im-push-patch.tmp', libFile)
+    log('preflight', 'dsh-im local flattenBlocks patch applied to the isolated profile (same as production)')
+  } else log('preflight', 'dsh-im local flattenBlocks patch already present')
+  // Production's copy was hand-patched in place and nothing re-applies it on install. Say so loudly when it is gone:
+  // the e2e would otherwise stay green on a patch production no longer has.
+  const prodFile = join(homedir(), '.dsh', 'profiles', 'web', 'node_modules', '@deepseek-ai', 'dsh-im', 'lib', 'index.js')
+  try {
+    if (!readFileSync(prodFile, 'utf8').includes(callSite)) log('preflight', 'WARNING: production dsh-im no longer carries the flattenBlocks patch; /help and slash commands in QQ rely on it')
+  } catch { /* no production install on this machine: only the isolated copy is checked */ }
 }
 
 function startHost() {
@@ -615,8 +628,8 @@ async function main() {
     const dropped = pluginEvents().filter((e) => e.event === 'send' && e.op === 'turn-text')
     const out1 = sendsTo(OWNER, s1)
     const readback = out1.length === 1 ? READBACK_RE.exec(bodyText(out1[0])) : null
-    check('1', 'precondition', 'a lone dot was offered to ctx.im.send by the renderer path (the model wrote one, or the renderer probe did when the model text was empty or different)', dotExercised, `${offered.length} turn text(s) offered${offered.map((o) => ` (${JSON.stringify(o.sent.slice(0, 40))}, ${o.status}${o.dropped ? ' dropped' : ''})`).join('')}`)
-    check('1', 'plugin', 'im/before-send dropped that turn text: exactly one send event op=turn-text outcome=dropped, and it was not published', whenLoneDot(dropped.length === 1 && dropped[0].outcome === 'dropped' && dropped[0].session === dispatchSession && sent === 0), `${dropped.length} turn-text send event(s)${dropped.map((d) => ` (${d.outcome}, session ${sid(d.session)})`).join('') || 'none'}; offered ${offered.length}, published ${sent}`)
+    check('1', 'precondition', 'a lone dot was offered to ctx.im.send by the renderer path (the model wrote one, or the renderer probe did when the model text was empty)', dotExercised, `${offered.length} turn text(s) offered${offered.map((o) => ` (${JSON.stringify(o.sent.slice(0, 40))}, ${o.status}${o.dropped ? ' dropped' : ''})`).join('')}; probe: ${dotProbe ? `${dotProbe.status}${dotProbe.dropped ? ' dropped' : ''}` : 'not used'}`)
+    check('1', 'plugin', 'im/before-send dropped that turn text: exactly one send event op=turn-text outcome=dropped, and it was not published', whenLoneDot(dropped.length === 1 && dropped.every((e) => e.outcome === 'dropped' && e.session === dispatchSession) && sent === 0), `${dropped.length} turn-text send event(s)${dropped.map((d) => ` (${d.outcome}, session ${sid(d.session)})`).join('') || 'none'}; offered ${offered.length}, published ${sent}`)
     check('1', 'plugin', 'exactly ONE outbound message to the owner (the read-back; no 「.」, no second message)', out1.length === 1 && !DOT_ONLY.test(bodyText(out1[0]).trim()), `${out1.length} message(s) to ${OWNER} since the request${out1.map((o) => ` — ${JSON.stringify(bodyText(o).slice(0, 60))}`).join('')}`)
     check('1', 'plugin', 'the read-back text matches DESIGN-v3 §2.1 (在盯 / 现在 / 有动静会以「#n」开头)', whenLoneDot(Boolean(readback) && Number(readback[4]) === n && Number(readback[2]) === job?.everyMinutes), readback ? `在盯：${readback[1]}，每 ${readback[2]} ${readback[3]}查一次; now-line present; #${readback[4]}` : `text ${JSON.stringify(out1[0] ? bodyText(out1[0]).slice(0, 120) : '(none)')}`)
     const checkScript = job?.check?.path ? readText(job.check.path.startsWith('/') ? job.check.path : join(HOME, 'im-push', 'checks', job.check.path)) : ''
