@@ -395,6 +395,9 @@ function writePatch() {
     '  config:',
     `    provider: ${PROVIDER}`,
     `    model: ${MODEL}`,
+    '- id: im-session-commands',
+    '  config:',
+    '    passthrough: [compact, follow]',
   ].join('\n')
 }
 
@@ -690,13 +693,24 @@ async function main() {
     const out5 = sendsTo(STRANGER, s5)
     check('5', 'plugin', `the same request from another user (${STRANGER}) creates no job: no follow-create, no turn, no session, no outbound`, creates5.length === 0 && turns5.length === 0 && sessionIds().length === sessionsBefore && out5.length === 0, `follow-create ${creates5.length}; turns ${turns5.length}; sessions ${sessionIds().length} (before ${sessionsBefore}); outbound to ${STRANGER}: ${out5.length}`)
 
+    // ---- Scenario 6: /help lists /follow ---------------------------------------------------------------------------
+    // dsh-im-session-commands answers /help from the built-ins plus ctx.commands entries whose name is in its
+    // passthrough list. The plugin registers /follow there and the e2e patch adds follow to passthrough.
+    const s6 = Date.now()
+    deliver(OWNER, '/help')
+    let helpOut
+    try { helpOut = await waitFor(() => sendsTo(OWNER, s6).find((o) => bodyText(o).includes('可用命令')) ?? false, { timeoutMs: 90_000, label: 'scenario 6: the /help reply', everyMs: 500 }) } catch (e) { helpOut = undefined }
+    const helpText = helpOut ? bodyText(helpOut) : ''
+    check('6', 'plugin', '`/help` lists `/follow` with a description (registered in ctx.commands, named in the im-session-commands passthrough config)', /^\/follow — \S/m.test(helpText), JSON.stringify(helpText.slice(0, 500)))
+    const turns6 = turnsOf(dispatchSession).filter((x) => x.ts >= s6)
+    check('6', 'plugin', '`/help` costs no model turn', turns6.length === 0, `dispatch turns since /help: ${turns6.length}`)
     // ---- Last: the whole run's outbound traffic, no time window --------------------------------------------------------
     // The per-scenario rows sample their own window. This one counts everything the fake gateway was asked to publish: a
     // retry, a digest or a second push that arrives late shows up here and nowhere else. Expected: read-back, push, reply,
     // read-back of the second job, the command's reply.
     const every = GW.sends
     const judged = Boolean(ran3 && loneDot)
-    check('last', 'plugin', 'the whole run published exactly 5 messages, all to the owner (read-back, push, reply, read-back, command reply)', judged ? every.length === 5 && every.every((s) => s.kind === 'users' && s.openid === OWNER) : null, judged ? `${every.length} message(s): ${every.map((s) => `${s.kind}:${s.openid} ${JSON.stringify(bodyText(s).slice(0, 40))}`).join(' | ') || 'none'}` : `not judged: ${ran3 ? 'the dispatch turn did not end with a lone dot' : 'scenario 3 did not run'}`)
+    check('last', 'plugin', 'the whole run published exactly 6 messages, all to the owner (read-back, push, reply, read-back, command reply, help reply)', judged ? every.length === 6 && every.every((s) => s.kind === 'users' && s.openid === OWNER) : null, judged ? `${every.length} message(s): ${every.map((s) => `${s.kind}:${s.openid} ${JSON.stringify(bodyText(s).slice(0, 40))}`).join(' | ') || 'none'}` : `not judged: ${ran3 ? 'the dispatch turn did not end with a lone dot' : 'scenario 3 did not run'}`)
 
     process.exitCode = await report()
   } catch (e) {

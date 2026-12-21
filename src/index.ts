@@ -2,7 +2,7 @@ import { chmodSync, closeSync, mkdirSync, openSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { resolveConfig, type RawConfig } from './config.ts'
-import { cancelInputOf, commandOfText, followCommand, FOLLOW_USAGE, type FollowCommand } from './command.ts'
+import { cancelInputOf, COMMAND_NAME, commandOfText, followCommand, FOLLOW_USAGE, parseFollowCommand, type FollowCommand } from './command.ts'
 import { cancelFollowJobs, imChatHeader, listFollowJobs, registerFollowTools, startCheckTimer } from './follow.ts'
 import { isQuietText } from './gate.ts'
 import { deliver, redact, type Emit } from './deliver.ts'
@@ -750,6 +750,26 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     }
     /** The job a command answer is about, for the log: a stop or a feedback names it; stop all and list name none. */
     const jobOfCommand = (cmd: FollowCommand): number | undefined => cmd.kind === 'feedback' ? cmd.n : cmd.kind === 'stop' ? cmd.n : undefined
+    // dsh's own /help (dsh-im-session-commands) lists the built-ins plus the commands found in ctx.commands whose
+    // names are in its passthrough config. /follow is answered by the im/message listener below, not by this
+    // registry; registering the name here is what makes it discoverable. IM messages do not reach this handler: the
+    // listener runs first (both prepend, this plugin loads later). It is also what the Web composer offers.
+    const commandRegistry = ctx.get('commands') as { register?: (def: any) => () => void } | undefined
+    if (typeof commandRegistry?.register === 'function') {
+      try {
+        cleanup.push(commandRegistry.register({
+          name: COMMAND_NAME,
+          description: '在盯的任务：/follow list；停掉：/follow stop [n|all]；有用没用：/follow done n、/follow useless n',
+          handler: (invocation: any) => {
+            const cmd = parseFollowCommand({ name: COMMAND_NAME, rawInput: String(invocation?.rawInput ?? '') })
+            if (cmd === undefined) return { kind: 'success', text: FOLLOW_USAGE }
+            return { kind: 'success', text: commandText(cmd, 'web:' + now()) }
+          },
+        }))
+      } catch (e) {
+        emit({ ts: now(), event: 'error', reason: redact(String((e as Error)?.message ?? e)), level: 'error' })
+      }
+    }
     const offCommand = ctx.on('im/message', async (event: any, next: () => Promise<any>) => {
       const message = event?.message
       // Only the owner, in their own private chat: the same check im/stored makes; anyone else's message goes on unchanged.

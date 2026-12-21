@@ -1104,3 +1104,19 @@ test('a turn that already sent the read-back drops its end text; a turn with no 
   await settle()
   assert.deepEqual([h.sent.length, h.sent.at(-1)?.text], [2, '在盯 CI。'])
 })
+
+test('/follow is registered as a dsh command so /help can list it, and the registry path answers a list with no model turn', (t) => {
+  let def: any
+  let unregistered = false
+  const registry = { register: (d: any) => { def = d; return () => { unregistered = true } } }
+  const h = host(t, {}, [], undefined, { commands: registry })
+  assert.equal(def?.name, 'follow')
+  assert.match(def.description, /\/follow list/)
+  const out = def.handler({ rawInput: ' list' })
+  assert.equal(out.kind, 'success')
+  assert.match(out.text, /没有在盯的任务/)
+  assert.equal(h.sent.length, 0, 'the registry path sends nothing through IM')
+  assert.match(def.handler({ rawInput: ' nonsense' }).text, /\/follow list/)
+  h.dispose()
+  assert.equal(unregistered, true, 'the command registration is disposed with the plugin')
+})
