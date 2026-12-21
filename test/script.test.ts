@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { test } from 'node:test'
-import { GIT_PINNED, SCRIPT_PATH, jobScriptPath, parseShebang, realInterpreter, removeScript, runScript, scriptEnv, scriptIntegrity, sha256Of, writeScript } from '../src/script.ts'
+import { GIT_PINNED, SCRIPT_PATH, jobScriptPath, parseShebang, realInterpreter, removeScript, runScript, scriptEnv, scriptIntegrity, sha256Of, syntaxCheck, syntaxInterpreter, writeScript } from '../src/script.ts'
 
 function home(t: { after(f: () => void): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'im-push-script-'))
@@ -24,6 +24,64 @@ test('the shebang is #! plus an absolute interpreter path and nothing else', () 
 })
 
 const ScriptErrorLike = () => /解释器|shebang|16 KB/
+
+const PY3 = '/opt/homebrew/bin/python3'
+const NODE = realpathSync(process.execPath)
+
+test('the syntax check finds its interpreter by family: a versioned realpath basename or a symlink to it', () => {
+  assert.equal(basename(realpathSync(PY3)), 'python3.15', 'the machine this was found on')
+  assert.deepEqual([realpathSync(PY3), '/usr/bin/python3.12', '/usr/bin/python', '/nvm/versions/v22.1.0/bin/node', NODE].map(syntaxInterpreter), ['python3', 'python3', 'python3', 'node', 'node'])
+  assert.deepEqual(['/bin/bash', '/bin/sh', '/bin/zsh'].map(syntaxInterpreter), ['bash', 'sh', 'zsh'])
+  for (const other of ['/bin/cat', '/bin/bash5', '/usr/local/bin/zsh-config', '/usr/bin/Python3', '/usr/bin/nodejs']) assert.equal(syntaxInterpreter(other), undefined, other)
+})
+
+test('a script passes or fails the syntax check under sh, zsh, node and python3, and the check never runs it', async (t) => {
+  const h = home(t)
+  const marker = join(h.dir, 'ran')
+  /** [interpreter, a valid body, a body with a syntax error] */
+  const cases: [string, string, string][] = [
+    ['/bin/sh', 'touch ' + marker, 'if then'],
+    ['/bin/zsh', 'touch ' + marker, 'if then'],
+    [NODE, 'import fs from \'node:fs\'; fs.writeFileSync(' + JSON.stringify(marker) + ', \'\')', 'function ( {'],
+  ]
+  if (existsSync(PY3)) cases.push([PY3, 'import pathlib; pathlib.Path(' + JSON.stringify(marker) + ').touch()', 'def (:'])
+  for (const [interpreter, good, bad] of cases) {
+    const file = jobScriptPath(h.checks, 1)
+    writeFileSync(file, '#!' + interpreter + '\n' + good + '\n')
+    assert.deepEqual(await syntaxCheck(realInterpreter(interpreter), file, { timeoutMs: 20_000 }), { ok: true }, basename(interpreter) + ': a valid script passes')
+    assert.throws(() => statSync(marker), 'the check parses, it does not run')
+    writeFileSync(file, '#!' + interpreter + '\n' + bad)
+    const refused = await syntaxCheck(realInterpreter(interpreter), file, { timeoutMs: 20_000 })
+    assert.deepEqual([refused.ok, refused.ok === false && refused.kind], [false, 'invalid'], basename(interpreter))
+    assert.ok(refused.ok === false && refused.error.length > 0, 'the interpreter stderr is the reason')
+    assert.throws(() => statSync(marker), 'a refused script did not run either')
+  }
+})
+
+test('python reads the source as bytes: a coding declaration is honoured', async (t) => {
+  if (!existsSync(PY3)) return t.skip('no Homebrew python3 on this machine')
+  const h = home(t)
+  const file = jobScriptPath(h.checks, 1)
+  // latin-1 bytes for é: decoded as UTF-8 they fail before ast.parse sees the line.
+  writeFileSync(file, Buffer.concat([Buffer.from('#!' + PY3 + '\n# -*- coding: latin-1 -*-\nprint("'), Buffer.from([0xe9]), Buffer.from('")\n')]))
+  assert.deepEqual(await syntaxCheck(PY3, file, { timeoutMs: 20_000 }), { ok: true })
+})
+
+test('a check that does not finish is a timeout, also when the interpreter wrote to stderr first', async (t) => {
+  const bin = mkdtempSync(join(tmpdir(), 'im-push-syntax-'))
+  t.after(() => rmSync(bin, { recursive: true, force: true }))
+  // The symlink is named like a supported interpreter; its target is a shell script that is in no table.
+  writeFileSync(join(bin, 'py-slow'), '#!/bin/sh\necho noise >&2\nsleep 20\n', { mode: 0o700 })
+  const link = join(bin, 'python3')
+  symlinkSync(join(bin, 'py-slow'), link)
+  const script = join(bin, 'job-1.run')
+  writeFileSync(script, '#!' + link + '\nprint(1)\n')
+  const started = Date.now()
+  const r = await syntaxCheck(link, script, { timeoutMs: 500 })
+  assert.deepEqual([r.ok, r.ok === false && r.kind, r.ok === false && r.error], [false, 'timeout', 'timeout after 500ms'], 'stderr does not turn a timeout into a syntax error')
+  assert.ok(Date.now() - started < 5_000, 'the caller is released at the timeout')
+})
+
 
 test('an interpreter outside the allowed prefixes is refused; a repo venv is the case this stops', (t) => {
   const h = home(t)

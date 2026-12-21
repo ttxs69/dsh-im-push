@@ -217,6 +217,24 @@ test('a script that does not parse is refused at creation: no row, no file, no f
   assert.deepEqual([good.n, h.deps.jobs.jobs[0]?.baseline?.length, h.events.at(-1)!.outcome], [1, 16, 'ok'], 'a valid script passes the check, runs once, and takes number 1')
 })
 
+test('a refused script leaves no half-created row for a later save or a restart', async (t) => {
+  const h = host(t)
+  /** What each save would have written to jobs.json. */
+  const saved: JobsFile[] = []
+  h.deps.save = () => saved.push({ ...h.jobs, jobs: h.jobs.jobs.map((j) => ({ ...j })) })
+  assert.equal((await h.create()).ok, true, 'an earlier job of its own')
+  const bad = await h.create({ check: { kind: 'script', source: '#!/bin/sh\nif then\n', everyMinutes: 5 } })
+  assert.equal(bad.ok, false, bad.text)
+  assert.deepEqual(saved.at(-1), { version: 2, nextN: 2, jobs: [h.jobs.jobs[0]] }, 'the rollback is saved: the last state on disk holds the standing job only and hands the number back')
+  assert.equal((await h.create({ check: { kind: 'script', source: '#!/bin/sh\necho v1\n', everyMinutes: 5 } })).n, 2, 'the number is free again')
+  if (existsSync('/opt/homebrew/bin/python3')) {
+    // 2026-12-21: Homebrew python3 resolves to python3.15 and was refused as unsupported.
+    const py = await h.create({ watch: 'py', check: { kind: 'script', source: '#!/opt/homebrew/bin/python3\nprint("v1")\n', everyMinutes: 5 } })
+    assert.equal(py.ok, true, py.text)
+    assert.match(h.told.at(-1)!.text, /现在：v1/)
+  }
+})
+
 test('a model job created in quiet hours is created the same way; the read-back says pushes wait for the quiet period; replaces closes the old job', async (t) => {
   const h = host(t)
   h.setQuiet(true)

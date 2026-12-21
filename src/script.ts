@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
+import { openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { BASELINE_CHARS, CHECK_TIMEOUT_MS, CREATE_CHECK_TIMEOUT_MS, resolveCheckPath, type Check } from './jobs.ts'
@@ -93,17 +93,28 @@ export function removeScript(dir: string, n: number): void {
 }
 
 const FILE = '{file}'
-/** Interpreter basename → argv that parses a script without running it; `{file}` is replaced by the script path. */
+const STDIN = '{stdin}'
+/** Interpreter basename → argv that parses a script without running it; `{file}` is replaced by the script path, `{stdin}` by its bytes on stdin. */
 const SYNTAX_CHECK: Record<string, string[]> = {
   bash: ['-n', FILE],
   sh: ['-n', FILE],
   zsh: ['-n', FILE],
-  node: ['--check', FILE],
-  python: ['-c', 'import ast, sys; ast.parse(open(sys.argv[1]).read())', FILE],
-  python3: ['-c', 'import ast, sys; ast.parse(open(sys.argv[1]).read())', FILE],
+  node: ['--check', STDIN],
+  python3: ['-c', 'import ast, sys; ast.parse(open(sys.argv[1], \'rb\').read())', FILE],
 }
 /** The interpreters a script may name, in the order the refusal lists them. */
-export const SYNTAX_INTERPRETERS = Object.keys(SYNTAX_CHECK).filter((k) => k !== 'python')
+export const SYNTAX_INTERPRETERS = Object.keys(SYNTAX_CHECK)
+
+/**
+ * The table key for an interpreter's realpath basename, or undefined when the plugin cannot vouch for it. The family is
+ * what matters: Homebrew resolves python3 to python3.15 and node to node26.x, and a user may symlink either.
+ */
+export function syntaxInterpreter(interpreter: string): string | undefined {
+  const name = basename(interpreter)
+  if (/^python[\d.]*$/.test(name)) return 'python3'
+  if (/^node\d*$/.test(name)) return 'node'
+  return name === 'bash' || name === 'sh' || name === 'zsh' ? name : undefined
+}
 const SYNTAX_OUTPUT_MAX = 64 * 1024
 
 export type SyntaxResult = { ok: true } | { ok: false; kind: 'unknown' | 'spawn' | 'timeout' | 'invalid'; error: string }
@@ -112,9 +123,11 @@ export type SyntaxResult = { ok: true } | { ok: false; kind: 'unknown' | 'spawn'
  * Parse a landed script with its own interpreter, the way the run does it (no shell, the whitelist env, a bounded wait). An
  * interpreter without an entry is refused: a script the plugin cannot vouch for is not watched. `ast.parse` writes no bytecode.
  */
-export function syntaxCheck(interpreter: string, file: string): Promise<SyntaxResult> {
-  const argv = SYNTAX_CHECK[basename(interpreter)]
-  if (argv === undefined) return Promise.resolve({ ok: false, kind: 'unknown', error: basename(interpreter) })
+export function syntaxCheck(interpreter: string, file: string, opts: { timeoutMs?: number } = {}): Promise<SyntaxResult> {
+  const name = basename(interpreter)
+  const argv = SYNTAX_CHECK[syntaxInterpreter(interpreter) ?? '']
+  if (argv === undefined) return Promise.resolve({ ok: false, kind: 'unknown', error: name })
+  const timeoutMs = opts.timeoutMs ?? CREATE_CHECK_TIMEOUT_MS
   return new Promise((resolve) => {
     const chunks: string[] = []
     let bytes = 0
@@ -131,16 +144,22 @@ export function syntaxCheck(interpreter: string, file: string): Promise<SyntaxRe
     } catch (e) {
       return resolve({ ok: false, kind: 'spawn', error: String((e as Error)?.message ?? e) })
     }
+    let timedOut = false
     const timer = setTimeout(() => {
+      timedOut = true
       try { process.kill(-child.pid!, 'SIGKILL') } catch { child.kill('SIGKILL') }
-    }, CREATE_CHECK_TIMEOUT_MS)
+    }, timeoutMs)
+    // {stdin}: node refuses a file of an unknown extension such as .run, so the script is piped in; with no extension node
+    // detects CommonJS or an ESM module the way it does for a file. The run itself still execs the file by its shebang.
+    const stdin = argv.includes(STDIN)
+    child = spawn(interpreter, argv.map((x) => (x === FILE ? file : x === STDIN ? '/dev/stdin' : x)), { detached: true, stdio: [stdin ? openSync(file, 'r') : 'ignore', 'ignore', 'pipe'], env: { ...scriptEnv(), PYTHONDONTWRITEBYTECODE: '1' }, cwd: '/' })
+    timer.unref?.()
     child.stderr!.on('data', (d: Buffer) => { bytes += d.length; if (bytes <= SYNTAX_OUTPUT_MAX) chunks.push(d.toString('utf8')) })
     child.on('error', (e) => finish({ ok: false, kind: 'spawn', error: String(e.message) }))
-    child.on('close', (code, signal) => {
+    child.on('close', (code) => {
+      if (timedOut) return finish({ ok: false, kind: 'timeout', error: `timeout after ${timeoutMs}ms` })
       if (code === 0) return finish({ ok: true })
-      const error = chunks.join('').trim()
-      if (error === '' && (signal === 'SIGKILL' || code === null)) return finish({ ok: false, kind: 'timeout', error: `timeout after ${CREATE_CHECK_TIMEOUT_MS}ms` })
-      finish({ ok: false, kind: 'invalid', error: error.slice(0, SYNTAX_OUTPUT_MAX) })
+      finish({ ok: false, kind: 'invalid', error: chunks.join('').trim().slice(0, SYNTAX_OUTPUT_MAX) })
     })
   })
 }

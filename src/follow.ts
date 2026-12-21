@@ -445,6 +445,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
               // Nothing was landed; the original error is the one to report.
             }
             deps.jobs.nextN = job.n
+            deps.save()
           }
           try {
             job.check = writeScript(deps.checksDir, job.n, parsed.source, { args: parsed.args, cwd: parsed.cwd })
