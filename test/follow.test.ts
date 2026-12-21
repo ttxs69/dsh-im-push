@@ -108,6 +108,7 @@ test('follow_create runs the check once, tells the owner itself, creates no sess
   const out = await h.create()
   assert.deepEqual([out.ok, out.n, out.text], [true, 1, TOLD], 'the model is told to stay silent; the plugin sent the read-back itself')
   assert.equal(h.creates.length, 0, 'no session: the first wake creates it')
+  assert.equal(h.concluded(), 1, 'the plugin told the owner: the calling turn ends before the model can answer with a dot')
   const [job] = h.jobs.jobs
   assert.deepEqual([job.n, job.status, job.sessionId, job.goal, job.end.kind, job.notify.rules[0].text, job.pendingWake, job.pushes.count], [1, 'active', undefined, '构建通过且测试全绿', 'result', '构建失败或测试挂了', undefined, 0])
   assert.equal(job.nextCheckAt, h.now() + 30 * 60_000, 'the interval starts after the check')

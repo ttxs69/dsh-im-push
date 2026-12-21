@@ -1,6 +1,8 @@
 # EVENTS
 
 ## 2026-12-21
+
+- 生产复现「回复一个句点」（22:38:13，任务 6 建成后 1 秒）。读分派会话日志：工具说明让模型「只回一个句点」，模型用 im_reply(text '.') 照做，带自己的 operationId，插件的丢弃条件只看无 operationId 的发送。修复：follow_create 已告知用户后直接结束本轮（同 follow_report 的 concludeTurn）；说明改成不要回复、不要调 im_send/im_reply；发送前对句点的丢弃不再看 operationId。
 - 审查 ae0a1ba、bf04130（三人，Blocker 0）后修 A–F，单测 181 → 187。
   - A `requested` 的范围：ae0a1ba 把它给了 follow_report 的命中，可 owner 并没有刚写消息，夜里的任务推送于是绕过静默期、日上限用完也照发。现在命中只带 `cooldownFree` + `paid`（ae0a1ba 之前就有的两个豁免）；`requested` 只留给 owner 刚写过话的回复：turn 文本、命令回复、follow_create 回读。测试：静默期内的命中 hold、日上限后的命中 skip（follow-report 事件 outcome=skip reason=daily-limit）、同样条件下 owner 的回复照发。
   - B 文本兜底要保守：兜底在没有本地 flattenBlocks 补丁的 dsh-im 上是主路径（上游 parseCommand 只看首个 text 子节点，QQ 适配器把文本包在 `<p>` 里时 `command` 为空），所以不能只凭拍平后的文本以 `/follow` 开头就当命令。新 `followCommand(message)`：content（打开 message/p 包装）首节点不是 text（转发、引用、图片）→ 不是命令，交给模型；命令名之后有第二行、或 content 不止一个节点 → 回「没看懂：<输入>」加用法，不解析。每个处理的命令发一条 follow-command 事件，带 `path: 'command' | 'text'`（不带正文）。

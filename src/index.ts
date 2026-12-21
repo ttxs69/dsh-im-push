@@ -687,9 +687,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     // A lone dot or nothing from the dispatch session's own turn text is not a message (see DOT_ONLY); a managed session's
     // turn text is sent by the plugin, not twice.
     const offTurnText = ctx.on('im/before-send', (outgoing: any, next: () => Promise<void>) => {
-      const own = outgoing?.chat === key && outgoing?.options?.operationId === undefined
+      // A bare dot is never a message, whoever sends it: the plugin's own sends carry text, and the dispatch model's
+      // im_reply('.') goes through the same waterfall with an operationId of its own.
+      const own = outgoing?.chat === key
       const bare = DOT_ONLY.test(fragmentText(outgoing?.content).trim())
-      if (own && (bare || managedSessions.has(outgoing?.options?.session))) {
+      if (own && (bare || outgoing?.options?.operationId === undefined && managedSessions.has(outgoing?.options?.session))) {
         outgoing.drop = bare ? 'im-push: empty turn text' : 'im-push: turn text sent by the plugin'
         emit({ ts: now(), event: 'send', op: 'turn-text', outcome: 'dropped', session: outgoing?.options?.session, chars: 0 })
         return

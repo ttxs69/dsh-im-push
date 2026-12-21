@@ -759,12 +759,18 @@ test('the dispatch session\'s bare turn text (a dot or nothing) is dropped befor
   assert.equal(next, 0)
   const real: any = { chat: 'stub:1|user:owner', options: { session: 's-dispatch' }, content: '建好了' }
   await hook(real, async () => { next++ })
-  const own: any = { chat: 'stub:1|user:owner', options: { operationId: 'follow-create:1:1' }, content: '.' }
-  await hook(own, async () => { next++ })
-  const otherChat: any = { chat: 'stub:1|group:1', options: {}, content: '.' }
-  await hook(otherChat, async () => { next++ })
-  assert.deepEqual([real.drop, own.drop, otherChat.drop, next], [undefined, undefined, undefined, 3])
-  assert.equal(h.log().filter((l) => l.event === 'send' && l.op === 'turn-text' && l.outcome === 'dropped').length, 4)
+ const own: any = { chat: 'stub:1|user:owner', options: { operationId: 'follow-create:1:1' }, content: '.' }
+ await hook(own, async () => { next++ })
+  // The dispatch model answered a told turn with im_reply('.'): that call carries an operationId of its own.
+  const modelDot: any = { chat: 'stub:1|user:owner', options: { operationId: 'im-reply:abc', session: 's-dispatch' }, content: [{ type: 'message', children: [{ type: 'markdown', attrs: { content: '.' } }] }] }
+  await hook(modelDot, async () => { next++ })
+  const ownText: any = { chat: 'stub:1|user:owner', options: { operationId: 'follow-create:1:1' }, content: '在盯：x' }
+  await hook(ownText, async () => { next++ })
+ const otherChat: any = { chat: 'stub:1|group:1', options: {}, content: '.' }
+ await hook(otherChat, async () => { next++ })
+  assert.equal(modelDot.drop, 'im-push: empty turn text')
+  assert.deepEqual([real.drop, own.drop, ownText.drop, otherChat.drop, next], [undefined, 'im-push: empty turn text', undefined, undefined, 3])
+  assert.equal(h.log().filter((l) => l.event === 'send' && l.op === 'turn-text' && l.outcome === 'dropped').length, 6)
   // The e2e host runs the dispatch session on the plugin's own preset with a renderer: without this the owner got the reply twice.
   h.emit('session/event', { id: 's-managed', header: { agentPreset: 'p' } }, { type: 'turn/start', data: { turn: 1 } })
   const managed: any = { chat: 'stub:1|user:owner', options: { session: 's-managed' }, content: '已取消，#1 已关闭' }
