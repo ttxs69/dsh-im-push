@@ -320,6 +320,7 @@ export const name = 'e2e-text-output'
 export const inject = ['im']
 const LOG = __LOG__
 export function apply(ctx) {
+  let probed = false
   const off = ctx.im.outputs.register({
     id: 'e2e-text',
     begin(activity, io) {
@@ -334,6 +335,14 @@ export function apply(ctx) {
           record({ offered: text })
           const result = text ? await io.send(text) : { status: 'skipped' }
           record({ sent: text, status: result.status, dropped: result.dropped === true })
+          // The model's last text varies (a lone dot on some runs, nothing on others). To exercise the drop without
+          // depending on it, offer one lone dot through the same io.send when the model's own text was not a lone dot.
+          const isDot = text !== '' && /^[.。．…]*$/.test(text)
+          if (!probed && !isDot) {
+            probed = true
+            const dot = await io.send('.')
+            record({ probe: '.', status: dot.status, dropped: dot.dropped === true })
+          }
         },
       }
     },
@@ -425,7 +434,24 @@ function preflight() {
     const env = { ...process.env, DSH_HOME: HOME }
     const add = run('dsh', ['plugin', '--profile', 'web', 'add', IM_BUNDLE, target], { env })
     log('preflight', (add.stdout + add.stderr).trim().split('\n').slice(-3).join(' | '))
+    applyLocalImPatch()
   })
+}
+
+// Production's @deepseek-ai/dsh-im 0.3.0-rc.4 carries a local patch (not in the registry copy): parseCommand
+// sees through the message/p containers the QQ adapter emits, so a plain QQ text message gets a message.command.
+// Without it /help and /follow only reach the text fallback. The isolated profile gets the same patch so the
+// e2e exercises the same intake the user does.
+function applyLocalImPatch() {
+  const libFile = join(HOME, 'profiles', 'web', 'node_modules', '@deepseek-ai', 'dsh-im', 'lib', 'index.js')
+  const before = readFileSync(libFile, 'utf8')
+  if (before.includes('function flattenBlocks')) { log('preflight', 'dsh-im local patch already present'); return }
+  const sig = 'function parseCommand(content, selfId) {\n\tconst children = content.children;'
+  if (!before.includes(sig)) throw new Error('dsh-im lib/index.js no longer matches the parseCommand shape the local flattenBlocks patch expects')
+  const after = before.replace(sig, 'function flattenBlocks(children) {\n\treturn children.flatMap((child) => child.type === "message" || child.type === "p" ? flattenBlocks(child.children) : [child]);\n}\nfunction parseCommand(content, selfId) {\n\tconst children = flattenBlocks(content.children);')
+  if (!after.includes('const children = flattenBlocks(content.children);')) throw new Error('local dsh-im patch did not apply')
+  writeFileSync(libFile, after)
+  log('preflight', 'dsh-im local flattenBlocks patch applied to the isolated profile (same as production)')
 }
 
 function startHost() {
@@ -582,12 +608,14 @@ async function main() {
     // The one-message row does not depend on it: a turn that already sent the read-back says nothing more, whatever its last text was.
     const offered = readJsonl(OUTPUT_LOG).filter((e) => e.session === dispatchSession && e.sent !== undefined)
     const loneDot = offered.length === 1 && offered[0].sent !== '' && DOT_ONLY.test(offered[0].sent)
-    const whenLoneDot = (pass) => (loneDot ? pass : null)
+    const dotProbe = readJsonl(OUTPUT_LOG).find((e) => e.session === dispatchSession && e.probe === '.')
+    const dotExercised = loneDot || dotProbe !== undefined
+    const whenLoneDot = (pass) => (dotExercised ? pass : null)
     const sent = offered.filter((o) => !o.dropped && o.status !== 'skipped').length
     const dropped = pluginEvents().filter((e) => e.event === 'send' && e.op === 'turn-text')
     const out1 = sendsTo(OWNER, s1)
     const readback = out1.length === 1 ? READBACK_RE.exec(bodyText(out1[0])) : null
-    check('1', 'precondition', 'the model ended the dispatch turn with a lone dot, and the test renderer offered it to ctx.im.send', loneDot, `${offered.length} turn text(s) offered${offered.map((o) => ` (${JSON.stringify(o.sent.slice(0, 40))}, ${o.status}${o.dropped ? ' dropped' : ''})`).join('')}`)
+    check('1', 'precondition', 'a lone dot was offered to ctx.im.send by the renderer path (the model wrote one, or the renderer probe did when the model text was empty or different)', dotExercised, `${offered.length} turn text(s) offered${offered.map((o) => ` (${JSON.stringify(o.sent.slice(0, 40))}, ${o.status}${o.dropped ? ' dropped' : ''})`).join('')}`)
     check('1', 'plugin', 'im/before-send dropped that turn text: exactly one send event op=turn-text outcome=dropped, and it was not published', whenLoneDot(dropped.length === 1 && dropped[0].outcome === 'dropped' && dropped[0].session === dispatchSession && sent === 0), `${dropped.length} turn-text send event(s)${dropped.map((d) => ` (${d.outcome}, session ${sid(d.session)})`).join('') || 'none'}; offered ${offered.length}, published ${sent}`)
     check('1', 'plugin', 'exactly ONE outbound message to the owner (the read-back; no 「.」, no second message)', out1.length === 1 && !DOT_ONLY.test(bodyText(out1[0]).trim()), `${out1.length} message(s) to ${OWNER} since the request${out1.map((o) => ` — ${JSON.stringify(bodyText(o).slice(0, 60))}`).join('')}`)
     check('1', 'plugin', 'the read-back text matches DESIGN-v3 §2.1 (在盯 / 现在 / 有动静会以「#n」开头)', whenLoneDot(Boolean(readback) && Number(readback[4]) === n && Number(readback[2]) === job?.everyMinutes), readback ? `在盯：${readback[1]}，每 ${readback[2]} ${readback[3]}查一次; now-line present; #${readback[4]}` : `text ${JSON.stringify(out1[0] ? bodyText(out1[0]).slice(0, 120) : '(none)')}`)
@@ -717,7 +745,7 @@ async function main() {
     // retry, a digest or a second push that arrives late shows up here and nowhere else. Expected: read-back, push, reply,
     // read-back of the second job, the command's reply.
     const every = GW.sends
-    const judged = Boolean(ran3 && loneDot)
+    const judged = Boolean(ran3 && dotExercised)
     check('last', 'plugin', 'the whole run published exactly 6 messages, all to the owner (read-back, push, reply, read-back, command reply, help reply)', judged ? every.length === 6 && every.every((s) => s.kind === 'users' && s.openid === OWNER) : null, judged ? `${every.length} message(s): ${every.map((s) => `${s.kind}:${s.openid} ${JSON.stringify(bodyText(s).slice(0, 40))}`).join(' | ') || 'none'}` : `not judged: ${ran3 ? 'the dispatch turn did not end with a lone dot' : 'scenario 3 did not run'}`)
 
     process.exitCode = await report()
