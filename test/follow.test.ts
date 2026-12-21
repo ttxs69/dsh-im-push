@@ -291,7 +291,7 @@ test('a model job created in quiet hours is created the same way; the read-back 
   assert.equal(second.n, 2)
 })
 
-test('follow_list reads as owner-facing Chinese: three lines per job, the timer only when stopped, at most three ended; follow_cancel closes by number and is idempotent', async (t) => {
+test('follow_list reads as owner-facing Chinese: three lines per active job, the timer only when stopped, no ended jobs; follow_cancel closes by number and is idempotent', async (t) => {
   const h = host(t)
   await h.create({ watch: 'a', end: { kind: 'count', max: 3 } })
   await h.create({ watch: 'b' })
@@ -370,7 +370,7 @@ test('follow_create: at most three jobs per turn; the fourth is refused with a p
   empty.jobs.jobs = [{ ...empty.jobs.jobs[0], status: 'reported', nextCheckAt: undefined }]
   for (let n = 2; n <= 5; n++) empty.jobs.jobs.push({ ...empty.jobs.jobs[0], n, status: 'reported', nextCheckAt: undefined })
   const list = (await empty.call('follow_list', {})).text.split('\n')
-  assert.deepEqual([list.length, list[0], list.at(-1)], [10, '#5 已出结果，已结束。盯着：X', '另有 2 个未显示'], list.join(' / '))
+  assert.deepEqual(list, ['没有在盯的任务'], 'ended jobs are not listed')
   const j = h.woken({ check: { ...scriptCheck(1) }, lastCheckAt: h.now(), lastCheckReason: 'script-failed', failures: 2, everyMinutes: 120, pushes: { date: '2023-11-14', count: 2 }, result: { at: h.now(), text: '#9 x' } })
   assert.equal(describeJob(j, { timeZone: 'UTC', today: '2023-11-14' }), ['#3 盯着：X', '每 2 小时查一次，下次 11-14 22:43，已连续失败 2 次。会推：构建失败了；测试挂了', '今天推了 2 条，上次推 11-14 22:13'].join('\n'))
   assert.equal(describeJob({ ...j, pushes: { date: '2023-11-13', count: 2 } }, { today: '2023-11-14' }).includes('今天推了 0 条'), true)
