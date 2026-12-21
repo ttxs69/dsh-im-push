@@ -12,9 +12,9 @@
 // generated plugin with the same shape the connector gives im.sources.provide.
 //
 // Scenarios (each prints one evidence line, the table at the end is the verdict):
-//   1. owner asks 「帮我盯 …，每 5 分钟查一次」 → follow-create ok on the FIRST tool call, proven by the live IM record,
-//      exactly ONE outbound message (the read-back of DESIGN-v3 §2.1): the dispatch session's lone-dot turn text reaches
-//      im/before-send and is dropped there. follow_create is the session's first tool call (session log).
+//   1. owner asks 「帮我盯 …，每 5 分钟查一次」 → follow-create accepted, proven by the live IM record (proof=live);
+//      a script the model got wrong is a precondition, not a plugin failure. exactly ONE outbound message (the read-back
+//      of DESIGN-v3 §2.1): the dispatch session's lone-dot turn text reaches im/before-send and is dropped there. follow_create is the session's first tool call (session log).
 //   2. the check output goes empty after the first run → no follow-wake, no turn (lastCheckReason=same).
 //   3. the check output changes → follow-wake → one turn → one outbound 「#n …」 push.
 //   4. the owner answers 「都取消吧」 (no word list ever had it) → the dispatch session closes the job through follow_cancel, one reply.
@@ -618,7 +618,14 @@ async function main() {
     await waitFor(() => { const t = turnsOf(dispatchSession); return t.length >= 1 && Date.now() - t.at(-1).ts > 6000 }, { timeoutMs: 120_000, label: 'dispatch turn end + 6s', everyMs: 2000 })
     const job = jobOf(n)
     const createEvents = creates()
-    check('1', 'plugin', `follow-create ok on the FIRST tool call, proven by the live IM record (no failed attempt for job #${n})`, createEvents.filter((e) => e.outcome === 'failed').length === 0 && createEvents.length === 1 && created.proof === 'live', `${createEvents.length} follow-create event(s): ${createEvents.map((c) => c.outcome + (c.proof ? ` proof=${c.proof}` : '') + (c.reason ? ` (${c.reason})` : '')).join(', ') || 'none'}`)
+    const createEventsText = `${createEvents.length} follow-create event(s): ${createEvents.map((c) => c.outcome + (c.proof ? ` proof=${c.proof}` : '') + (c.reason ? ` (${c.reason})` : '')).join(', ') || 'none'}`
+    const failedCreates = createEvents.filter((e) => e.outcome === 'failed')
+    // A refusal because the owner could not be proven is the plugin's own defect (0.3.1 fixed one). A script the model
+    // got wrong (no shebang, does not parse, bad arguments) is the model's doing: that is a precondition, not a plugin failure.
+    const unproven = failedCreates.filter((e) => String(e.reason ?? '').startsWith('跟进任务只能由 owner 在 IM 里发起：'))
+    const modelRejected = failedCreates.filter((e) => !String(e.reason ?? '').startsWith('跟进任务只能由 owner 在 IM 里发起：'))
+    check('1', 'plugin', `follow-create was accepted and proven by the live IM record (proof=live); none was refused because the owner could not be proven`, created.proof === 'live' && unproven.length === 0, `${createEventsText}${unproven.length > 0 ? ` — ${unproven.length} refusal(s) from the caller proof` : ''}`)
+    check('1', 'precondition', `the model's first follow_create call was accepted (no model-side rejection before job #${n})`, modelRejected.length === 0, modelRejected.length === 0 ? 'no model-side rejection' : `${modelRejected.length} rejection(s): ${modelRejected.map((c) => c.reason).join(' | ').slice(0, 300)}`)
     // What the renderer offered for the dispatch session: its own turn text, as the model wrote it. The plugin rows below
     // judge the drop only when that was a lone dot; any other text is the model's doing, not a plugin failure.
     // The one-message row does not depend on it: a turn that already sent the read-back says nothing more, whatever its last text was.

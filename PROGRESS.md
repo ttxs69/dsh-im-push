@@ -1,5 +1,6 @@
 # PROGRESS
 
+- 2026-12-22：真实入站 e2e（scripts/e2e-inbound.mjs，真实 adapter-qq + 假 QQ 网关 + 真实 ctx.im）跑到可判定。help3（d89fcce）24 pass / 0 fail，exit 0：孤点探针证实 im/before-send 丢弃；场景 6 `/help` 回执含 `/follow — …` 且分派零轮。help4 唯一失败是模型第一次 follow_create 写了没有 shebang 的脚本被拒（脚本首行必须是指向绝对路径的解释器）、重试 ok proof=live：把「第一次就被接受」归 precondition，plugin 行改为「被接受且 proof=live，且没有因 owner 证明失败被拒」，其余行全过（含场景 2/3/4/4b/5/6、6 条出站全给 owner、wire 0 条 /follow 进模型）。为什么：模型波动不该算插件 FAIL；caller 证明失败仍算 FAIL。
 - 2026-12-21：`/help` 列出 `/follow`（0.3.9，766f586）。插件把 follow 注册进 ctx.commands 并随卸载注销；生产 profile 的 im-session-commands passthrough 加 follow（备份 cordis.patch.yml.bak-20261221-2305-help）。为什么：help() 只列 passthrough 里的注册命令，/follow 之前只被插件自己的 im/message 监听处理，/help 看不见它；IM 零模型路径不变。e2e 场景 6 在隔离宿主验证。
 - 2026-12-21（提交「refactor: drop the owner word list」）：删掉 owner 文本词表（parseFeedback、im/message 拦截、feedbackAck），follow_cancel 加 feedback done|useless 与 all，回读末句「不想盯了直接说」，owner 自己消息开的 turn 免冷却。为什么：见 EVENTS 同日；单测 172 → 167，e2e 场景 4 改说「都取消吧」。e2e-inbound（E2E_PORT=3146，经 E2E_CREDENTIALS_FILE 取 key）19/19 PASS，exit 0；第一次跑查出 owner 收到两条同样的回复（renderer 一份、插件一份），修为插件所管会话的 turn 文本只有插件一个发送者（见 EVENTS 同日）。
 - 2026-12-21：v3 实现审查（safety B1/M1、conform、taste）修复 8 项，分 8 个提交：task-preset 在 agent scope 盖掉 dsh-cua / file-reference 的两段；taskPreset 存在性校验与回退；pendingWake 先存后建调度；反馈正则；回读文案；预算耗尽通知；follow_report 未送达结束本轮；文档清理与 lib 重建。细节见 EVENTS 同日条目。
