@@ -81,7 +81,7 @@ owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `foll
 
 ## 文件
 
-- `$DSH_HOME/logs/im-push.jsonl`：每行一个事件，`ts` 是 epoch 毫秒。loaded / turn / send / result / retry / circuit / hold（reason=quiet|cooldown|circuit）/ digest / digest-dropped / truncated / budget / pause / resume / rollover / skip / hint / error；跟进任务：follow-create（ok|failed）/ follow-drop（加载时丢弃的非法行）/ follow-check（baseline|changed|same|script-failed|model|skipped:budget|skipped:circuit|failed）/ follow-wake（ok|failed|held）/ follow-report / follow-close / follow-cancel / follow-feedback / follow-feedback-ack。不含正文、openid、chat key。
+- `$DSH_HOME/logs/im-push.jsonl`：每行一个事件，`ts` 是 epoch 毫秒。loaded / turn / send / result / retry / circuit / hold（reason=quiet|cooldown|circuit）/ digest / digest-dropped / truncated / budget / pause / resume / rollover / skip / hint / error；跟进任务：follow-create（ok|failed；ok 时带 proof: live|log：证明 owner 的证据是本实例亲眼看到的入站消息，还是回读会话日志）/ follow-drop（加载时丢弃的非法行）/ follow-check（baseline|changed|same|script-failed|model|skipped:budget|skipped:circuit|failed）/ follow-wake（ok|failed|held）/ follow-report / follow-close / follow-cancel / follow-feedback / follow-feedback-ack。不含正文、openid、chat key。
 - `$DSH_HOME/im-push/state.json`（0600，目录 0700）：当天计数、最近 10 条、held、boundTo、circuitOpenAt、paused 任务 id、holder pid。损坏或被另一个活着的进程持有时拒绝加载并记 error，不猜预算。
 - `$DSH_HOME/im-push/jobs.json`（0600）：跟进任务表。每个任务带：编号、状态（active / reported / closed）、origin（聊天 key、owner 那条消息的 key、时间、正文前 500 字）、watch、check（脚本路径和 args，或 model 型的问题）、everyMinutes、end、脚本输出基线、下次检查时间、任务会话 id、schedule id、连续失败次数、结果和反馈的时间与消息 key。不含 openid。
 - `$DSH_HOME/im-push/checks/`（0700）：检查脚本。
@@ -119,9 +119,9 @@ DSH_HOME=/tmp/im-push-home dsh web --patch spike/e2e.patch.yml --port 3139 --no-
 
 spike/im-push-stub.ts 保留真实 ImService，只替换实例上的 chat/send，并发一条 owner 入站消息完成绑定。
 
-走真实入站链路的 e2e（`npm run e2e:inbound`，scripts/e2e-inbound.mjs，约 12 分钟，会花模型的 token）：在隔离宿主（全新 DSH_HOME、`npm pack` 装本插件、`@deepseek-ai/dsh-im-bundle`）上挂真实的 `@deepseek-ai/cordis-plugin-im-adapter-qq`，baseUrl / tokenUrl 指向脚本自己起的假 QQ 平台（HTTP + WebSocket：HELLO / IDENTIFY / READY / C2C_MESSAGE_CREATE，REST 的 token、/gateway、/users/@me、/v2/users/<openid>/messages）。owner 的消息经真实 adapter → satori intake（ImIntake.receive）→ im/message 分派进 `im-push` 预设，出站全部经 ctx.im.send（im/before-send 照常运行）落到假平台被记录；ctx.im、分派器、adapter 都不是桩。不用 dsh-im-connector：它的 adapterConfig 不能把 baseUrl 指到假平台，所以准入规则（`im.sources.provide`，只认 owner）由脚本生成的小插件提供，形状与 connector 给的一样。
+走真实入站链路的 e2e（`npm run e2e:inbound`，scripts/e2e-inbound.mjs，约 12 分钟，会花模型的 token）：在隔离宿主（全新 DSH_HOME、`npm pack` 装本插件、`@deepseek-ai/dsh-im-bundle`）上挂真实的 `@deepseek-ai/cordis-plugin-im-adapter-qq`，baseUrl / tokenUrl 指向脚本自己起的假 QQ 平台（HTTP + WebSocket：HELLO / IDENTIFY / READY / C2C_MESSAGE_CREATE，REST 的 token、/gateway、/users/@me、/v2/users/<openid>/messages）。owner 的消息经真实 adapter → satori intake（ImIntake.receive）→ im/message 分派进 `im-push` 预设，出站全部经 ctx.im.send（im/before-send 照常运行）落到假平台被记录；ctx.im、分派器、adapter 都不是桩。不用 dsh-im-connector：它的 adapterConfig 不能把 baseUrl 指到假平台，所以准入规则（`im.sources.provide`，只认 owner）由脚本生成的小插件提供，形状与 connector 给的一样。分派会话自己的 turn 文本只有 output renderer 才会发布，已装的插件没有一个注册 renderer，所以脚本再生成一个小插件，经公开的 `ctx.im.outputs.register` 注册一个文本 renderer，准入规则的 dispatch 指向它（`output: e2e-text`）：分派会话回复的「.」于是真的被送到 `ctx.im.send`，`im/before-send` 在那里丢掉它。
 
-断言：①「帮我盯 …，每 5 分钟查一次」第一次工具调用就 follow-create ok，owner 只收到一条回读（DESIGN-v3 §2.1 格式，没有「.」）；②检查输出在基线之后变空 → 不唤醒、不推；③输出变化 → 一次唤醒、一轮、一条「#n …」；④owner 回「停」→ 关任务、回一条「已停 #n」、分派会话没有新 turn；⑤别的用户发同样的话建不了任务。每条断言打印一行证据，末尾出表，任一失败退出非 0；结束时停宿主、删 DSH_HOME。
+断言：①「帮我盯 …，每 5 分钟查一次」第一次工具调用就 follow-create ok（事件带 `proof: live`），分派会话回复的孤点在 im/before-send 被丢弃（插件日志恰好一条 `send op=turn-text outcome=dropped`），owner 只收到一条回读（DESIGN-v3 §2.1 格式）；②检查输出在基线之后变空 → 不唤醒、不推；③输出变化 → 一次唤醒、一轮、一条「#n …」；④owner 回「停」→ 关任务、回一条「已停 #n」、分派会话没有新 turn；⑤别的用户发同样的话建不了任务。表分两组：`plugin` 行是插件做了什么；`precondition` 行是模型写出的东西（检查脚本读 E2E home 下的文件、`sh -n`、单行 `cat`，分派 turn 以孤点结尾），`plugin` 行依赖它们。`plugin` 行失败才是 FAIL，退出 1；`plugin` 行全过而 `precondition` 行失败或没跑到时记 INCONCLUSIVE，退出 2：换模型、改话术、模型波动都会落到这里，重跑即可，它不说明插件坏了。每条断言打印一行证据，末尾先出表再写报告；每条退出路径（含 Ctrl-C，退出 130）都停宿主、停网关、删 DSH_HOME。
 
 ```sh
 ZAI_CODING_CN_API_KEY=… npm run e2e:inbound
@@ -129,4 +129,4 @@ ZAI_CODING_CN_API_KEY=… npm run e2e:inbound
 # E2E_NOTES=<path.md>  把断言表、每轮 token 用量（会话日志）、出站消息、REST 记录写成一份报告
 ```
 
-key 只从启动它的环境来（`E2E_API_KEY_ENV` 可换名字），不落盘、不打印；shell 里没有时可以 `E2E_CREDENTIALS_FILE=<DSH 凭据文件>` 让驱动把 `refs:` 里那一条读进自己的环境（只在内存里）。检查脚本由模型写：驱动对它做两道门（`sh -n` 能解析；是单行 `cat`，输出即文件内容），不过门时场景 ②③ 不再有意义，表里直接记 FAIL。
+key 只从启动它的环境来（`E2E_API_KEY_ENV` 可换名字），不落盘、不打印；shell 里没有时可以 `E2E_CREDENTIALS_FILE=<DSH 凭据文件>` 让驱动把 `refs:` 里那一条读进自己的环境（只在内存里）。检查脚本由模型写：驱动对它做两道门（`sh -n` 能解析；是单行 `cat`，输出即文件内容），不过门时场景 ②③ 跑不了，表里记 NOT RUN，整场按 INCONCLUSIVE 退出 2。

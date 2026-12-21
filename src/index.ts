@@ -219,6 +219,10 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   // period (the tool asks for that), which would reach the owner as a lone dot: a send without an operation id (ours always
   // carry one) whose text is empty or only dots is dropped.
   const DOT_ONLY = /^[.。．…]*$/
+  // Which evidence proved the owner of the latest accepted follow_create. The follow tools' emitter has no access to the
+  // caller's verdict, so the ok event is annotated from here: 'live' is the fix, 'log' is the fallback it replaced.
+  let callerProof: EventRecord['proof']
+  const proved = (verdict: Proof, proof: NonNullable<EventRecord['proof']>): Proof => { callerProof = proof; return verdict }
   const fragmentText = (fragment: any): string =>
     typeof fragment === 'string' ? fragment : Array.isArray(fragment) ? fragment.map(fragmentText).join('') : Array.isArray(fragment?.children) ? fragment.children.map(fragmentText).join('') : ''
   if (ctx.tools?.register) {
@@ -243,7 +247,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         // The live record first: this instance saw the IM message arrive on that session. The session log below did not always
         // show it seconds later (0.3.0 refused the owner's first request for that reason).
         const seen = typeof session?.id === 'string' ? imSeen.get(session.id) : undefined
-        if (seen?.data?.source?.kind === 'im') return prove(seen.data)!
+        if (seen?.data?.source?.kind === 'im') return proved(prove(seen.data)!, 'live')
         if (typeof session?.readEvents !== 'function') return refuse('这个会话没有可读的消息记录')
         let events: readonly any[]
         try {
@@ -254,9 +258,10 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         // Runtime context (skills, clock) also arrives as user/message after the IM turn; the proof is the latest IM-sourced one.
         const data = [...events].reverse().find((e) => e?.type === 'user/message' && e?.data?.source?.kind === 'im')?.data
         if (!data) return refuse('这个会话还没有用户消息')
-        return prove(data)
+        return proved(prove(data), 'log')
       },
-      save: saveJobsNow, emit,
+      save: saveJobsNow,
+      emit: (rec) => emit(rec.event === 'follow-create' && rec.outcome === 'ok' && callerProof ? { ...rec, proof: callerProof } : rec),
     })
   } else {
     emit({ ts: now(), event: 'error', reason: 'no-tools-service: follow_* tools not registered', level: 'error' })

@@ -103,5 +103,7 @@ export interface EventRecord {
   failures?: number
   /** When the next check of a follow job is due (after a backoff). */
   next?: number
+  /** follow-create only: the owner was proven by the IM message this instance saw arrive (live) or by reading the session log (log). */
+  proof?: 'live' | 'log'
   level?: 'info' | 'warn' | 'error'
 }

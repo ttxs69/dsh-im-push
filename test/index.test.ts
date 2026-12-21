@@ -681,6 +681,7 @@ test('follow_create tells the owner itself in one message: what is watched, what
   const out = await h.tools.get('follow_create')!.execute({ watch: 'CI', goal: 'CI 绿', check: { kind: 'model', question: 'CI 红了吗' }, everyMinutes: 30, notify: { rules: [{ text: 'CI 连续红了 3 次' }] }, end: { kind: 'result' } }, { agent: { session: { id: 's1', header: { cwd: '/tmp/wd' }, readEvents } } })
   assert.equal(out.text, '已告知用户，不要再复述')
   const c = h.sent.at(-1)!
+  assert.equal(h.log().find((l: any) => l.event === 'follow-create' && l.outcome === 'ok')?.proof, 'log', 'no live record: the session log proved the owner, and the event says so')
   assert.ok(String(c.op).startsWith('follow-create:1:'), 'its own operation id, not a push of the first report')
   assert.deepEqual([c.key, c.quote], ['stub:1|user:owner', 'm-1'], 'a passive reply to the request')
   assert.deepEqual(String(c.text).split('\n'), ['在盯：CI，每 30 分钟看一次', '现在：还没有可报的', '有动静会以「#1」开头发你。回「停」结束。'], '§2.1 read-back')
@@ -807,6 +808,7 @@ test('the caller proof takes the IM message this instance saw live: the session 
   const out = await h.tools.get('follow_create')!.execute({ watch: 'CI', goal: 'CI 绿', check: { kind: 'model', question: 'CI 红了吗' }, everyMinutes: 30, notify: { rules: [{ text: 'CI 连续红了 3 次' }] }, end: { kind: 'result' } }, { agent: { session: { id: 's1', header: { cwd: '/tmp/wd' }, readEvents } } })
   assert.equal(out.text, '已告知用户，不要再复述')
   assert.equal(jobRow(h, 1).origin?.messageKey, 'm-1')
+  assert.equal(h.log().find((l: any) => l.event === 'follow-create' && l.outcome === 'ok')?.proof, 'live', 'the event names the live proof')
 })
 
 test('the dispatch session\'s bare turn text (a dot or nothing) is dropped before it reaches the owner; anything else, and every own send, goes on', async (t) => {
