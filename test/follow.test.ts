@@ -29,6 +29,9 @@ function host(t: { after(f: () => void): void }, over: Partial<PushConfig> = {})
   /** How often the tool ended its own turn (exec.concludeTurn). */
   let concluded = 0
   let clock = 1_700_000_000_000
+  /** A pinned turn start (newTurn); otherwise every call is its own turn. */
+  let turnPinned: number | undefined
+  let turnSeq = 0
   const config: PushConfig = { enabled: true, bot: 'b', ownerOpenId: 'o', preset: 'p', taskPreset: 'tp', timeZone: 'UTC', dailyLimit: 5, cooldownMinutes: 0, maxChars: 2000, dailyInputTokens: 1_000_000, maxTurnsPerDay: 50, ...over }
   const state: PushState = emptyState('2023-11-14')
   let failCreate: string | undefined
@@ -59,6 +62,7 @@ function host(t: { after(f: () => void): void }, over: Partial<PushConfig> = {})
     quiet: () => quiet,
     quietEnd: () => (quiet ? clock + 3_600_000 : undefined),
     turnInput: () => 0,
+    turnStartedAt: () => (turnPinned ?? ++turnSeq),
     tellUser: async (text, n) => {
       told.push({ text, n })
       return tellOk
@@ -80,7 +84,7 @@ function host(t: { after(f: () => void): void }, over: Partial<PushConfig> = {})
     jobs.jobs.push(job)
     return job
   }
-  return { tools, creates, events, pushes, rejected, told, jobs, config, state, call, create, render, woken, deps, checksDir, now: () => clock, advance: (ms: number) => (clock += ms), failCreate: (code = 'E') => (failCreate = code), clearFail: () => (failCreate = undefined), setCreateReturn: (v: unknown) => (createReturn = v), setQuiet: (q: boolean) => (quiet = q), concluded: () => concluded, setTell: (ok: boolean) => (tellOk = ok), pushNext: (r: ReportPush) => pushResults.push(r) }
+  return { tools, creates, events, pushes, rejected, told, jobs, config, state, call, create, render, woken, deps, checksDir, now: () => clock, advance: (ms: number) => (clock += ms), newTurn: () => (turnPinned = ++turnSeq), failCreate: (code = 'E') => (failCreate = code), clearFail: () => (failCreate = undefined), setCreateReturn: (v: unknown) => (createReturn = v), setQuiet: (q: boolean) => (quiet = q), concluded: () => concluded, setTell: (ok: boolean) => (tellOk = ok), pushNext: (r: ReportPush) => pushResults.push(r) }
 }
 
 const createArgs = { watch: '构建有没有失败', goal: '构建通过且测试全绿', check: MODEL_CHECK, everyMinutes: 30, notify: RULES }
@@ -319,7 +323,44 @@ test('follow_cancel: feedback done / useless is written on the row with the owne
   await h.create({ watch: 'd' })
   h.jobs.jobs[3].status = 'reported'
   assert.equal((await h.call('follow_cancel', { n: 4, feedback: 'done' })).text, '已记下：跟进任务 #4 做完了')
-  assert.equal((await h.call('follow_cancel', { n: 4 })).text, '#4 已经关闭')
+  assert.equal((await h.call('follow_cancel', { n: 4 })).text, '#4 已经结束（已出过结果）', 'a job that ended by itself is said to have ended, not closed')
+})
+
+test('follow_cancel: neither n nor all is refused; all with feedback also marks reported rows; a reported job answered by n says it ended', async (t) => {
+  const h = host(t)
+  await h.create({ watch: 'a' })
+  await h.create({ watch: 'b' })
+  const neither = await h.call('follow_cancel', {})
+  assert.equal(neither.ok, false)
+  assert.match(neither.text, /n|编号/)
+  assert.match(neither.text, /all/)
+  assert.deepEqual(h.jobs.jobs.map((j) => j.status), ['active', 'active'], 'a call without a target closes nothing')
+  h.jobs.jobs[1].status = 'reported'
+  assert.equal((await h.call('follow_cancel', { all: true, feedback: 'useless' })).text, '已关闭 #1')
+  assert.deepEqual(h.jobs.jobs.map((j) => [j.status, j.feedback?.kind, j.feedback?.messageKey]), [['closed', 'useless', 'm'], ['reported', 'useless', 'm']], 'the reported row keeps its status and takes the feedback')
+  const h2 = host(t)
+  await h2.create({ watch: 'c' })
+  h2.jobs.jobs[0].status = 'reported'
+  const answered = await h2.call('follow_cancel', { n: 1 })
+  assert.equal(answered.ok, true)
+  assert.match(answered.text, /已经结束/)
+  assert.doesNotMatch(answered.text, /已关闭/)
+  assert.equal(h2.jobs.jobs[0].status, 'reported')
+})
+
+test('follow_create: at most three jobs per turn; the fourth is refused with a plain reason and a new turn starts the count over', async (t) => {
+  const h = host(t)
+  h.newTurn()
+  for (let i = 0; i < 3; i++) assert.equal((await h.create({ watch: 'w' + i })).ok, true)
+  const fourth = await h.create({ watch: 'w3' })
+  assert.equal(fourth.ok, false)
+  assert.match(fourth.text, /本轮/)
+  assert.equal(h.jobs.jobs.length, 3)
+  assert.equal(h.told.length, 3, 'nothing is told to the owner about the refused one')
+  h.advance(60_000)
+  h.newTurn()
+  assert.equal((await h.create({ watch: 'w3' })).ok, true)
+  assert.equal(h.jobs.jobs.length, 4)
 })
   empty.deps.timerRunning = () => false
   assert.equal((await empty.call('follow_list', {})).text, '注意：检查没在跑，重启 dsh 后恢复\n没有在盯的任务', 'the timer is named only when it is stopped')

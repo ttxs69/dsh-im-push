@@ -15,8 +15,12 @@ export interface GateInput {
   bound: boolean
   /** The caller already charged this turn and it hit the cap: the content is paid for, let it through. */
   paid?: boolean
-  /** A follow job's result: the owner asked for it by name, so the cooldown (meant for unsolicited pushes) does not hold it. */
+  /** The owner asked for it (a follow job's result, or the reply to the owner's own message): the cooldown, quiet hours and the
+   *  daily limit (all meant for unsolicited pushes) neither hold nor drop it. The circuit still does. */
   requested?: boolean
+  /** A notice the plugin owes the owner without being asked (the day's budget ran out with jobs still active): the cooldown
+   *  does not hold it; quiet hours and the daily limit still do, since the owner did not just write. */
+  cooldownFree?: boolean
 }
 
 /** "No text", "." and whitespace-only are the one silence token. */
@@ -50,12 +54,12 @@ export function decide(input: GateInput): Decision {
   if (!input.paid && overBudget(state, config)) return { kind: 'skip', reason: 'budget' }
   const range = parseQuietHours(config.quietHours)
   if (state.circuitOpenAt !== undefined) return { kind: 'hold', reason: 'circuit' }
-  if (inQuiet(now, range, config.timeZone)) return { kind: 'hold', reason: 'quiet' }
+  if (!input.requested && inQuiet(now, range, config.timeZone)) return { kind: 'hold', reason: 'quiet' }
   const last = state.day.lastConfirmedAt
-  if (!input.requested && last !== undefined && now - last < config.cooldownMinutes * 60_000) return { kind: 'hold', reason: 'cooldown' }
+  if (!input.requested && !input.cooldownFree && last !== undefined && now - last < config.cooldownMinutes * 60_000) return { kind: 'hold', reason: 'cooldown' }
   // Duplicate means the same body confirmed within the last 60 minutes, not any time today.
   if (state.day.recent.some((r) => now - r.ts < DUPLICATE_WINDOW_MS && r.hash === bodyHash(outcome.text))) return { kind: 'skip', reason: 'duplicate' }
-  if (state.day.count >= config.dailyLimit) return { kind: 'skip', reason: 'daily-limit' }
+  if (!input.requested && state.day.count >= config.dailyLimit) return { kind: 'skip', reason: 'daily-limit' }
   if (!input.bound) return { kind: 'skip', reason: 'unbound' }
   if (!input.hasChat) return { kind: 'skip', reason: 'no-chat' }
   const t = truncate(outcome.text, config.maxChars)

@@ -738,6 +738,7 @@ test('the exhausted notice is held, not lost, when the owner is in quiet hours',
 test('the caller proof takes the IM message this instance saw live: the session log may still lack it', async (t) => {
   const h = host(t, {})
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-1', text: '盯一下 CI' })
+  h.emit('session/event', { id: 's1' }, { type: 'turn/start', data: { turn: 1 } })
   h.emit('session/event', { id: 's1' }, { type: 'user/message', data: { source: { kind: 'im' }, content: [{ type: 'text', text: '<im-chat key="stub:1|user:owner" source="stub" type="direct" />\n<im-message>盯一下 CI</im-message>' }] } })
   const readEvents = async () => []
   const out = await h.tools.get('follow_create')!.execute({ watch: 'CI', goal: 'CI 绿', check: { kind: 'model', question: 'CI 红了吗' }, everyMinutes: 30, notify: { rules: [{ text: 'CI 连续红了 3 次' }] }, end: { kind: 'result' } }, { agent: { session: { id: 's1', header: { cwd: '/tmp/wd' }, readEvents } } })
@@ -770,3 +771,58 @@ test('the dispatch session\'s bare turn text (a dot or nothing) is dropped befor
   await hook(managed, async () => { next++ })
   assert.deepEqual([managed.drop, next], ['im-push: turn text sent by the plugin', 3])
 })
+
+const CREATE_ARGS = { watch: 'CI', goal: 'CI 绿', check: { kind: 'model', question: 'CI 红了吗' }, everyMinutes: 30, notify: { rules: [{ text: 'CI 连续红了 3 次' }] }, end: { kind: 'result' } }
+const IM_TEXT = '<im-chat key="stub:1|user:owner" source="stub" type="direct" />\n<im-message>盯一下 CI</im-message>'
+/** The owner's IM message as the session event this instance remembers; the session has a current turn when turnStarted is true. */
+const imTurn = (h: ReturnType<typeof host>, sessionId: string, turnStarted: boolean) => {
+  if (turnStarted) h.emit('session/event', { id: sessionId }, { type: 'turn/start', data: { turn: 1 } })
+  h.emit('session/event', { id: sessionId }, { type: 'user/message', data: { source: { kind: 'im' }, content: [{ type: 'text', text: IM_TEXT }] } })
+}
+const createFrom = (h: ReturnType<typeof host>, sessionId: string, logHasMessage = false) =>
+  h.tools.get('follow_create')!.execute(CREATE_ARGS, { agent: { session: { id: sessionId, header: { cwd: '/tmp/wd' }, readEvents: async () => (logHasMessage ? [{ type: 'user/message', data: { source: { kind: 'im' }, content: [{ type: 'text', text: IM_TEXT }] } }] : []) } } })
+
+test('the live caller proof needs the owner\'s message inside the session\'s current turn: a later steer or scheduled turn cannot prove as it', async (t) => {
+  const h = host(t, {})
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-1', text: '盯一下 CI' })
+  imTurn(h, 's1', true)
+  assert.equal((await createFrom(h, 's1')).text, '已告知用户，不要再复述', 'the turn the owner\'s message opened proves live')
+  assert.equal(h.log().find((l: any) => l.event === 'follow-create' && l.outcome === 'ok')?.proof, 'live')
+  // The same session, a new turn nobody opened from IM (a steer, a schedule): the message is the owner's but not this turn's.
+  h.emit('session/event', { id: 's1' }, { type: 'turn/start', data: { turn: 2 } })
+  const stale = await createFrom(h, 's1')
+  assert.equal(stale.ok, false, 'the remembered message is not this turn\'s: no live proof')
+  assert.equal(h.log().filter((l: any) => l.event === 'follow-create' && l.proof === 'live').length, 1, 'no second live proof')
+  assert.equal(jobRow(h, 2), undefined, 'no job came out of the stale turn')
+})
+
+test('follow_create stops at three jobs per session per turn; a new turn starts the count over', async (t) => {
+  const h = host(t, {})
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-1', text: '盯一下 CI' })
+  // No live record here: the session log proves the owner on every turn.
+  for (let i = 0; i < 3; i++) assert.equal((await createFrom(h, 's1', true)).ok, true)
+  const fourth = await createFrom(h, 's1', true)
+  assert.deepEqual([fourth.ok, fourth.text], [false, '本轮建的跟进任务已到上限（3 个），下一轮再建'])
+  assert.equal(jobRow(h, 4), undefined)
+  assert.equal(h.sent.length, 3, 'nothing was told to the owner about the refused one')
+  assert.ok(h.log().some((l: any) => l.event === 'follow-create' && l.outcome === 'failed' && l.reason === 'per-turn-ceiling'))
+  h.emit('session/event', { id: 's1' }, { type: 'turn/start', data: { turn: 2 } })
+  assert.equal((await createFrom(h, 's1', true)).ok, true, 'the next turn may create again')
+})
+
+test('a disposed session forgets its turn start and its managed mark', async (t) => {
+  const h = host(t, {})
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-1', text: '盯一下 CI' })
+  imTurn(h, 's1', true)
+  h.emit('session/event', { id: 's-managed', header: { agentPreset: 'p' } }, { type: 'turn/start', data: { turn: 1 } })
+  h.emit('session/disposed', { id: 's1', header: { agentPreset: 'p' } })
+  h.emit('session/disposed', { id: 's-managed', header: { agentPreset: 'p' } })
+  // Without its turn start the remembered message is not this turn's: the live proof is gone.
+  assert.equal((await createFrom(h, 's1')).ok, false)
+  const hook = h.handlers.get('im/before-send')!
+  const text: any = { chat: 'stub:1|user:owner', options: { session: 's-managed' }, content: '已取消' }
+  let next = 0
+  await hook(text, async () => { next++ })
+  assert.deepEqual([text.drop, next], [undefined, 1], 'a disposed session is no longer managed: its text is not dropped')
+})
+

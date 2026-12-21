@@ -205,12 +205,13 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   }
   // When each session's current turn started (turn/start), to tell the turn the owner's message opened from a later one.
   const turnStarted = new Map<string, number>()
-  /** True when the latest IM message seen on the session is the owner's and arrived inside its current turn. */
-  const ownerAsked = (sessionId: string): boolean => {
+  /** The latest IM message seen on the session when it is the owner's and arrived inside its current turn (at or after turn/start): the one the owner just wrote. */
+  const ownerMessageThisTurn = (sessionId: string): { data: any; at: number } | undefined => {
     const seen = imSeen.get(sessionId)
     const started = turnStarted.get(sessionId)
-    return seen !== undefined && started !== undefined && seen.at >= started && imChatHeader(seen.data?.content)?.key === key
+    return seen !== undefined && started !== undefined && seen.at >= started && imChatHeader(seen.data?.content)?.key === key ? seen : undefined
   }
+  const ownerAsked = (sessionId: string): boolean => ownerMessageThisTurn(sessionId) !== undefined
   type Proof = { ok: true; origin: { chat: string; messageKey: string; at: number; text: string } } | { ok: false; reason: string }
   const prove = (data: any): Proof => {
     if (data?.source?.kind !== 'im') return refuse(`这轮输入不是 IM 消息（来源 ${JSON.stringify(data?.source ?? null).slice(0, 60)}）`)
@@ -239,6 +240,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       quietEnd: () => nextQuietEnd(now(), parseQuietHours(config.quietHours), config.timeZone),
       // What this turn has spent so far, from the steps the tracker has already seen (0 before the first usage block).
       turnInput: (sessionId: string) => tracker.inputSoFar(sessionId),
+      turnStartedAt: (sessionId: string) => turnStarted.get(sessionId),
       pushReport: (job: Job, text: string) => pushReport(job, text),
       // The owner just wrote, so the passive window is open and the confirmation is a reply to that message: no gate, one send, op unique per job.
       tellUser: (text, n) => send(`follow-create:${n}:${now()}`, text, undefined, undefined, quoteFor(), n),
@@ -247,10 +249,11 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       },
       caller: async (exec) => {
         const session = exec.agent?.session
-        // The live record first: this instance saw the IM message arrive on that session. The session log below did not always
-        // show it seconds later (0.3.0 refused the owner's first request for that reason).
-        const seen = typeof session?.id === 'string' ? imSeen.get(session.id) : undefined
-        if (seen?.data?.source?.kind === 'im') return { ...prove(seen.data)!, proof: 'live' as const }
+      // The live record first: this instance saw the IM message arrive on that session inside its current turn (the same
+      // freshness ownerAsked asks, so a steer or a scheduled turn cannot prove as the owner's last message). The session log
+      // below did not always show it seconds later (0.3.0 refused the owner's first request for that reason).
+      const seen = typeof session?.id === 'string' ? ownerMessageThisTurn(session.id) : undefined
+      if (seen?.data?.source?.kind === 'im') return { ...prove(seen.data)!, proof: 'live' as const }
         if (typeof session?.readEvents !== 'function') return refuse('这个会话没有可读的消息记录')
         let events: readonly any[]
         try {
@@ -520,7 +523,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     exhaustedTold.add(`${why}:${day}`)
     const text = `今天额度用完了，${active.map((n) => `#${n}`).join(' ')} 零点接着盯`
     const outcome: TurnOutcome = { sessionId: 'follow-exhausted', turn: 0, completed: true, text, inputTokens: 0 }
-    const decision = decide({ ...gateInput(text, 'follow-exhausted', 0, true), outcome, requested: true })
+    // The owner did not write (a scheduled turn spent the budget): past the cooldown, but still inside quiet hours and the daily limit.
+    const decision = decide({ ...gateInput(text, 'follow-exhausted', 0, true), outcome, cooldownFree: true })
     // The owner must learn why nothing arrives: when the day's push quota is gone too, the notice waits in the digest instead of being dropped.
     // (skip reasons are kept on the hold so the log says which rule would have dropped it)
     const d: Decision = decision.kind === 'send' ? decision : decision.kind === 'hold' ? decision : { kind: 'hold', reason: 'quiet' }
@@ -673,7 +677,12 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       }
       return next()
     })
-    const offDisposed = ctx.on('session/disposed', (session: any) => tracker.forget(session?.id))
+    const offDisposed = ctx.on('session/disposed', (session: any) => {
+      tracker.forget(session?.id)
+      if (typeof session?.id !== 'string') return
+      turnStarted.delete(session.id)
+      managedSessions.delete(session.id)
+    })
     const offStored = ctx.on('im/stored', (message: any) => {
       try {
         if (message?.chat?.key !== key || message?.sender?.self || message?.sender?.id !== config.ownerOpenId) return

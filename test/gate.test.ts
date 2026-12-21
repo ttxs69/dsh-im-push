@@ -43,6 +43,7 @@ test('decision order', () => {
   delete st.circuitOpenAt
   const NIGHT = Date.UTC(2026, 11, 20, 23, 0, 0)
   assert.deepEqual(decide({ config, state: st, now: NIGHT, outcome: outcome('a'), hasChat: true, bound: true }), { kind: 'hold', reason: 'quiet' })
+  assert.equal(decide({ config, state: st, now: NIGHT, outcome: outcome('a'), hasChat: true, bound: true, requested: true }).kind, 'send', 'a requested answer is not held by quiet hours')
   st.day.lastConfirmedAt = DAY - 10 * 60_000
   assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true }), { kind: 'hold', reason: 'cooldown' })
   assert.equal(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true, requested: true }).kind, 'send', 'a result the owner asked for is not held by the cooldown')
@@ -57,6 +58,10 @@ test('decision order', () => {
   st.day.recent = []
   st.day.count = config.dailyLimit
   assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true }), { kind: 'skip', reason: 'daily-limit' })
+  assert.equal(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true, requested: true }).kind, 'send', 'a requested answer is not dropped by the daily limit')
+  st.circuitOpenAt = DAY
+  assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true, requested: true }), { kind: 'hold', reason: 'circuit' }, 'the circuit still holds it past the daily limit')
+  delete st.circuitOpenAt
   st.day.count = 0
   assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: false, bound: true }), { kind: 'skip', reason: 'no-chat' })
   assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: false }), { kind: 'skip', reason: 'unbound' })

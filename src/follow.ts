@@ -44,6 +44,8 @@ export interface FollowDeps {
   quietEnd?(): number | undefined
   /** Input tokens the calling turn has observed so far (0 when unknown): follow_report's budget check counts them. */
   turnInput?(sessionId: string): number
+  /** When the calling session's current turn started (turn/start); the per-turn create ceiling counts per session per turn. */
+  turnStartedAt?(sessionId: string): number | undefined
   /**
    * Push one accepted report through the gate and the send chain. `text` is final: scrubbed, with its "#n " prefix.
    * Resolves once the send settled (a hold at once); the tool commits the job state after that.
@@ -142,6 +144,23 @@ class ArgError extends Error {}
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v)
 
 const fail = (message: string) => ({ ok: false as const, text: message })
+
+/** follow_create calls that succeeded, per session, for one turn. The turn is told by its start time, so a new turn starts at zero. */
+const CREATE_PER_TURN_MAX = 3
+class CreateCeiling {
+  private rows = new Map<string, { started: number | undefined; count: number }>()
+  private count(sessionId: string, started: number | undefined): number {
+    const row = this.rows.get(sessionId)
+    return row !== undefined && row.started === started ? row.count : 0
+  }
+  full(sessionId: string, started: number | undefined): boolean {
+    return this.count(sessionId, started) >= CREATE_PER_TURN_MAX
+  }
+  /** One create succeeded: count it for that turn. */
+  add(sessionId: string, started: number | undefined): void {
+    this.rows.set(sessionId, { started, count: this.count(sessionId, started) + 1 })
+  }
+}
 
 /** Title of the creating schedule, within the host's 120-character cap. */
 export const jobTitle = (n: number, watch: string): string => `跟进 #${n}：${watch}`.slice(0, 120)
@@ -335,6 +354,7 @@ export type ReportReject =
 export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitionLike): unknown } }, deps: FollowDeps): void {
   const find = (n: unknown): Job | undefined => (isInt(n) ? deps.jobs.jobs.find((j) => j.n === n) : undefined)
   const quietNow = (): boolean => deps.quiet?.() === true
+  const ceiling = new CreateCeiling()
   const plain = (_args: unknown, value: unknown): unknown[] => [{ type: 'text', text: String((value as { text?: string }).text ?? '') }]
 
   /** Close a job the way follow_cancel does: no further wake-up, its script gone. */
@@ -411,6 +431,12 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         }
         if (deps.jobs.jobs.filter((j) => j.status === 'active').length >= ACTIVE_MAX) throw new ArgError(`${ACTIVE_MAX} follow jobs are already active; close some with 「做了 n」 or follow_cancel first`)
         // Budget precheck (§3 step 2): a failure return, not a confirmation step. Nothing is written and no session is created.
+        // Three jobs per turn: a fourth is a model looping over the owner's one sentence. The count is kept per session per turn.
+        const sessionId = exec.agent?.session?.id ?? ''
+        if (ceiling.full(sessionId, deps.turnStartedAt?.(sessionId))) {
+          failed('per-turn-ceiling')
+          return fail(`本轮建的跟进任务已到上限（${CREATE_PER_TURN_MAX} 个），下一轮再建`)
+        }
         const turnsLeft = deps.config.maxTurnsPerDay - deps.state.day.turns
         const tokensLeft = deps.config.dailyInputTokens - deps.state.day.inputTokens
         if (turnsLeft < CREATE_MIN_TURNS || tokensLeft < COLD_TURN_TOKENS) {
@@ -482,6 +508,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         if (replaced && replaced.status !== 'closed') closeJob(replaced, 'replaced')
         // The interval starts after the check, not before it.
         job.nextCheckAt = deps.now() + args.everyMinutes * 60_000
+        ceiling.add(sessionId, deps.turnStartedAt?.(sessionId))
         deps.save()
         deps.jobAdded?.()
         deps.emit({ ts: deps.now(), event: 'follow-create', outcome: 'ok', job: job.n, reason: `every ${args.everyMinutes}m ${run.status}`, ...(caller.proof ? { proof: caller.proof } : {}) })
@@ -643,8 +670,16 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
       if (input.all === true) {
         const active = deps.jobs.jobs.filter((j) => j.status === 'active')
         for (const job of active) closeJob(job, feedback ? `by-model:${feedback}` : 'by-model', feedback, caller.origin.messageKey)
+        // A job that ended by itself takes the owner's word about its result too; it is not closed again.
+        if (feedback) {
+          for (const job of deps.jobs.jobs) {
+            if (job.status === 'reported') job.feedback = { kind: feedback, at: deps.now(), messageKey: caller.origin.messageKey }
+          }
+        }
+        deps.save()
         return { ok: true, n: active[0]?.n, text: active.length === 0 ? '现在没有在盯的任务' : `已关闭 ${active.map((j) => `#${j.n}`).join(' ')}` }
       }
+      if (input.n === undefined) return fail('要给 n（任务编号）或 all: true（全部取消）')
       const job = find(input.n)
       if (!job) return fail(`没有 #${String(input.n)}`)
       // A job that ended by itself is not closed again: the owner's word about its result is all there is to record.
@@ -653,6 +688,7 @@ export function registerFollowTools(ctx: { tools: { register(tool: ToolDefinitio
         deps.save()
         return { ok: true, n: job.n, text: `已记下：跟进任务 #${job.n} ${feedback === 'done' ? '做完了' : '的结果没用'}` }
       }
+      if (job.status === 'reported') return { ok: true, n: job.n, text: `#${job.n} 已经结束（已出过结果）` }
       if (job.status !== 'active') return { ok: true, n: job.n, text: `#${job.n} 已经关闭` }
       closeJob(job, feedback ? `by-model:${feedback}` : 'by-model', feedback, caller.origin.messageKey)
       return { ok: true, n: job.n, text: `跟进任务 #${job.n} 已关闭` }
