@@ -99,7 +99,7 @@ owner 私聊里以 `/follow` 开头的消息由插件直接处理，不进分派
 
 ## 文件
 
-- `$DSH_HOME/logs/im-push.jsonl`：每行一个事件，`ts` 是 epoch 毫秒。loaded / turn / send / result / retry / circuit / hold（reason=quiet|cooldown|circuit）/ digest / digest-dropped / truncated / budget / pause / resume / rollover / skip / hint / error；跟进任务：follow-create（ok|failed；ok 时带 proof: live|log：证明 owner 的证据是本实例亲眼看到的入站消息，还是回读会话日志）/ follow-drop（加载时丢弃的非法行）/ follow-check（baseline|changed|same|script-failed|model|skipped:budget|skipped:circuit|failed）/ follow-wake（ok|failed|held）/ follow-report / follow-close / follow-cancel。不含正文、openid、chat key。
+- `$DSH_HOME/logs/im-push.jsonl`：每行一个事件，`ts` 是 epoch 毫秒。loaded / turn / send / result / retry / circuit / hold（reason=quiet|cooldown|circuit）/ digest / digest-dropped / truncated / budget / pause / resume / rollover / skip / hint / error；跟进任务：follow-create（ok|failed|script-syntax；failed 与 script-syntax 带 cause: caller|internal|input|limit|budget——前两者是插件要负责的，后三者是模型的调用或被配置的额度；ok 时带 proof: live|log：证明 owner 的证据是本实例亲眼看到的入站消息，还是回读会话日志）/ follow-drop（加载时丢弃的非法行）/ follow-check（baseline|changed|same|script-failed|model|skipped:budget|skipped:circuit|failed）/ follow-wake（ok|failed|held）/ follow-report / follow-close / follow-cancel。不含正文、openid、chat key。
 - `$DSH_HOME/im-push/state.json`（0600，目录 0700）：当天计数、最近 10 条、held、boundTo、circuitOpenAt、paused 任务 id、holder pid。损坏或被另一个活着的进程持有时拒绝加载并记 error，不猜预算。
 - `$DSH_HOME/im-push/jobs.json`（0600）：跟进任务表。每个任务带：编号、状态（active / reported / closed）、origin（聊天 key、owner 那条消息的 key、时间、正文前 500 字）、watch、check（脚本路径和 args，或 model 型的问题）、everyMinutes、end、脚本输出基线、下次检查时间、任务会话 id、schedule id、连续失败次数、结果和反馈的时间与消息 key。不含 openid。
 - `$DSH_HOME/im-push/checks/`（0700）：检查脚本。
