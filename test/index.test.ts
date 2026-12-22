@@ -105,20 +105,11 @@ test('binding is to the configured recipient: a second push inside cooldown is h
 
 test('a turn the owner\'s own message opened is sent inside the cooldown; a later turn of the same session without a new message is still held', async (t) => {
   const h = host(t, {})
-  const ownerWrites = (sessionId: string, text: string) => {
-    h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random(), text })
-    h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'turn/start', data: { turn: 1 } })
-    h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'user/message', data: { source: { kind: 'im' }, content: [{ type: 'text', text: '<im-chat key="stub:1|user:owner" source="stub" type="direct" />\n<im-message>' + text + '</im-message>' }] } })
-  }
-  const endTurn = (sessionId: string, text: string) => {
-    h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] }, usage: { inputTokens: 500 } } })
-    h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
-  }
-  ownerWrites('s1', '盯着 CI')
-  endTurn('s1', 'first push')
+  ownerOpens(h, 's1', '盯着 CI')
+  endTurn(h, 's1', 'first push')
   await new Promise((r) => setTimeout(r, 10))
-  ownerWrites('s1', '都取消吧')
-  endTurn('s1', '都关了')
+  ownerOpens(h, 's1', '都取消吧')
+  endTurn(h, 's1', '都关了')
   await new Promise((r) => setTimeout(r, 10))
   assert.deepEqual([h.sent.length, h.sent.at(-1)?.text], [2, '都关了'], 'the answer to the owner goes out although the first push is seconds old')
   assert.equal(h.log().some((l: any) => l.event === 'hold' && l.reason === 'cooldown'), false)
@@ -127,6 +118,18 @@ test('a turn the owner\'s own message opened is sent inside the cooldown; a late
   await new Promise((r) => setTimeout(r, 10))
   assert.deepEqual([h.sent.length, h.log().at(-1)?.event, h.log().at(-1)?.reason], [2, 'hold', 'cooldown'])
 })
+
+/** The owner's message opens a turn on the session: the IM message is remembered inside that turn, so its end text is the answer they asked for. */
+const ownerOpens = (h: ReturnType<typeof host>, sessionId: string, text: string) => {
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random(), text })
+  h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'turn/start', data: { turn: 1 } })
+  h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'user/message', data: { source: { kind: 'im' }, content: [{ type: 'text', text: '<im-chat key="stub:1|user:owner" source="stub" type="direct" />\n<im-message>' + text + '</im-message>' }] } })
+}
+/** The turn's end text, as a completed turn with a usage block. */
+const endTurn = (h: ReturnType<typeof host>, sessionId: string, text: string) => {
+  h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] }, usage: { inputTokens: 500 } } })
+  h.emit('session/event', { id: sessionId, header: { agentPreset: 'p' } }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+}
 test('circuit close resumes the tasks the circuit paused', async (t) => {
   const h = host(t, { cooldownMinutes: 0 }, [{ id: 'sched-1', target: { kind: 'new_once', create: { agentPreset: 'p' } } }, { id: 'sched-2', target: { kind: 'session', sessionId: 'nope' } }])
   h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-' + Math.random() })
@@ -1423,4 +1426,56 @@ test('a first check that fails at follow_create is kept across a reload; the nex
   await until('the next failed check sends the notice', () => h.sent.some((s: any) => String(s.op).startsWith('follow-failed:1:')))
   assert.match(String(h.sent.at(-1)?.text), /连续 2 次/)
   h.dispose()
+})
+
+// The daily limit is for unsolicited pushes: the answer to the owner, the read-back of a new job and a /follow answer spend none of it.
+test('the read-back of a created job spends no push quota and still anchors the cooldown', async (t) => {
+  const h = host(t, {})
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-1', text: '盯一下 CI' })
+  imTurn(h, 's1', true)
+  assert.equal((await createFrom(h, 's1')).text, '已告知用户，不要再复述')
+  await until('the read-back is confirmed', () => h.state().day.lastConfirmedAt !== undefined)
+  assert.deepEqual([h.sent.length, String(h.sent[0]?.op).startsWith('follow-create:1:'), h.state().day.count], [1, true, 0])
+})
+
+test('answers to the owner spend none of the daily limit: six of them leave the day to the pushes', async (t) => {
+  // dailyLimit stays at its default of 6: six answers used to fill it, and the e2e run then saw follow-check skipped:limit and no failure notice until midnight.
+  const h = host(t, { cooldownMinutes: 0 })
+  for (let i = 1; i <= 6; i++) {
+    ownerOpens(h, 's1', `第 ${i} 句`)
+    endTurn(h, 's1', `回 ${i}`)
+  }
+  await settle()
+  assert.deepEqual([h.sent.length, h.state().day.count], [6, 0], 'six answers sent, none counted')
+  // turn/start is stamped with Date.now(): wait a few ms so the next turn starts after the owner's last message and is nobody's answer.
+  await sleep(10)
+  h.turn('s1', 'a push nobody asked for')
+  await settle()
+  assert.deepEqual([h.sent.length, h.sent.at(-1)?.text, h.state().day.count], [7, 'a push nobody asked for', 1], 'the seventh send is the day\'s first push')
+  assert.equal(h.log().some((l: any) => l.event === 'skip' && l.reason === 'daily-limit'), false)
+})
+
+test('with dailyLimit 1 a requested answer goes out first, then the one push of the day, then the next push is skipped: daily-limit', async (t) => {
+  const h = host(t, { cooldownMinutes: 0, dailyLimit: 1 })
+  ownerOpens(h, 's1', '在吗')
+  endTurn(h, 's1', '在')
+  await settle()
+  await sleep(10)
+  h.turn('s1', 'the one push of the day')
+  await settle()
+  h.turn('s1', 'one more')
+  await settle()
+  assert.deepEqual(h.sent.map((s: any) => s.text), ['在', 'the one push of the day'])
+  assert.deepEqual([h.state().day.count, h.log().filter((l: any) => l.event === 'skip' && l.reason === 'daily-limit').length], [1, 1])
+})
+
+test('a /follow answer spends no push quota either: with dailyLimit 1 the push after it still goes out', async (t) => {
+  const h = host(t, { cooldownMinutes: 0, dailyLimit: 1 }, [], (home) => writeJobs(home, [row(1)]))
+  ownerSays(h)
+  await slash(h, '/follow list').p
+  await settle()
+  assert.deepEqual([h.sent.length, h.state().day.count], [1, 0])
+  h.turn('s1', 'the one push of the day')
+  await settle()
+  assert.deepEqual([h.sent.length, h.sent.at(-1)?.text, h.state().day.count], [2, 'the one push of the day', 1])
 })

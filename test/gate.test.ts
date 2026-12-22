@@ -65,7 +65,13 @@ test('decision order', () => {
   st.day.count = 0
   assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: false, bound: true }), { kind: 'skip', reason: 'no-chat' })
   assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: false }), { kind: 'skip', reason: 'unbound' })
-  assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true }), { kind: 'send', text: 'a', op: 'push:s1:1', truncated: 0 })
+  assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true }), { kind: 'send', text: 'a', op: 'push:s1:1', truncated: 0, requested: false })
+})
+
+test('a send decision says whether the owner asked for it, so the send chain knows not to count it against the daily limit', () => {
+  const st = fresh()
+  assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true, requested: true }), { kind: 'send', text: 'a', op: 'push:s1:1', truncated: 0, requested: true })
+  assert.deepEqual(decide({ config, state: st, now: DAY, outcome: outcome('a'), hasChat: true, bound: true }), { kind: 'send', text: 'a', op: 'push:s1:1', truncated: 0, requested: false })
 })
 
 test('disabled and no quiet hours', () => {

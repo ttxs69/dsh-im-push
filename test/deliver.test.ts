@@ -140,3 +140,9 @@ test('the 60s retry is gated by the daily limit and the circuit', async () => {
   assert.equal(sends.length, 1)
   assert.equal(events.at(-1)?.outcome, 'no-retry:failed:gated')
 })
+
+test('a requested answer spends no push quota either, but it anchors the cooldown', async () => {
+  const r = rig([{ status: 'confirmed' }])
+  await deliver({ ...r.deps, requested: true }, 'follow-create:1:1', '已建好')
+  assert.deepEqual([r.state.day.count, r.state.day.lastConfirmedAt, r.state.day.recent.length], [0, 1_000_000, 1])
+})
