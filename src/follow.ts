@@ -965,7 +965,7 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
       } catch (e) {
         job.failureNotified = false
         deps.save()
-        deps.emit({ ts: deps.now(), event: 'error', reason: `follow-failure-notice: ${redactShort(String((e as Error)?.message ?? e))}`, level: 'error' })
+        deps.emit({ ts: deps.now(), event: 'error', reason: `follow-failure-notice: ${redactShort(scrubReport(String((e as Error)?.message ?? e)).text)}`, level: 'error' })
       }
     }
     deps.emit({ ts: deps.now(), event: 'follow-check', job: job.n, outcome: 'failed', reason: redactShort(outcome.error ?? 'script failed'), failures: job.failures, next: job.nextCheckAt, level: 'warn' })
