@@ -418,7 +418,7 @@ test('a refused follow_report fails the wake: the baseline comes back and the jo
   h.seam.wake(1)
   const tool = h.tools.get('follow_report')!
   const refused = await tool.execute({ n: 1, rule: 0, text: 'x' }, { agent: { session: { id: 'job-1' } } })
-  assert.equal(refused.ok, false, 'rule 0 on a script check is refused before anything is sent')
+  assert.equal(refused.ok, false, 'rule 0 is out of range before anything is sent')
   h.turn('job-1', 'CI is red, go look', 'completed', 'sched-wake')
   assert.equal(h.sent.length, 0, 'a refused report pushes nothing')
   const r1 = jobRow(h, 1)
@@ -428,7 +428,7 @@ test('a refused follow_report fails the wake: the baseline comes back and the jo
   assert.equal(r1.status, 'active')
   assert.ok(r1.nextCheckAt > Date.now(), 'backed off')
   const wake = h.log().find((l: any) => l.event === 'follow-wake' && l.outcome === 'failed')
-  assert.deepEqual([wake.reason, wake.job, wake.session], ['tool-rejected:rule-zero-not-failed', 1, 'job-1'])
+  assert.deepEqual([wake.reason, wake.job, wake.session], ['tool-rejected:rule-range', 1, 'job-1'])
 })
 
 test('invariant 1: job session text never reaches the owner without follow_report', async (t) => {
@@ -574,10 +574,10 @@ test('a rule report is committed only once the send settled; nothing is counted 
   writeJobs(process.env.DSH_HOME!, [row1], 2)
   h.seam.wake(1)
   h.seam.wake(1)
-  assert.equal((await tool.execute({ n: 1, rule: 0, text: 'x' }, { agent: { session: { id: 'job-1' } } })).ok, false, 'rule 0 needs a script failure')
+  assert.equal((await tool.execute({ n: 1, rule: 0, text: 'x' }, { agent: { session: { id: 'job-1' } } })).ok, false, 'rule 0 is out of range: rules are 1-based')
   h.turn('job-1', 'ok then', 'completed', 'sched-wake')
   const failed = h.log().filter((l: any) => l.event === 'follow-wake' && l.outcome === 'failed').at(-1)
-  assert.match(String(failed.reason), /^tool-rejected:rule-zero-not-failed/)
+  assert.match(String(failed.reason), /^tool-rejected:rule-range/)
   assert.equal(jobRow(h, 1).pendingWake, undefined)
 })
 
@@ -1119,4 +1119,170 @@ test('/follow is registered as a dsh command so /help can list it, and the regis
   assert.match(def.handler({ rawInput: ' nonsense' }).text, /\/follow list/)
   h.dispose()
   assert.equal(unregistered, true, 'the command registration is disposed with the plugin')
+})
+
+// --- DESIGN-v4 §4.7: a failed check streak notifies the owner through the push gate ---
+
+const failingScript = (home: string, body = '#!/bin/sh\nexit 3\n') => {
+  mkdirSync(join(home, 'im-push', 'checks'), { recursive: true })
+  writeFileSync(join(home, 'im-push', 'checks', 'job-1.run'), body, { mode: 0o700 })
+  return { kind: 'script', path: 'job-1.run', sha256: sha256(body), interpreter: '/bin/sh' }
+}
+const oneFailedCheck = (home: string, extra: Record<string, unknown> = {}) =>
+  writeJobs(home, [row(1, { baseline: 'aaaa', check: failingScript(home), everyMinutes: 5, nextCheckAt: Date.now() + 400, failures: 1, checkFailures: 1, failureStreak: 1, lastFailure: { at: Date.now() - 60_000, kind: '退出码非零' }, ...extra })])
+const noticeAfterTwo = '#1 的检查连续 2 次没跑成（脚本报错（退出码非零）），先放慢重试。想换个查法回我一句，不想盯了发 /follow stop 1。'
+const patchJson = (home: string, name: 'jobs' | 'state', edit: (doc: any) => void) => {
+  const file = join(home, 'im-push', name + '.json')
+  const doc = JSON.parse(readFileSync(file, 'utf8'))
+  edit(doc)
+  writeFileSync(file, JSON.stringify(doc))
+}
+
+test('a failed check streak tells the owner through the gate without counting a push or pausing the job', async (t) => {
+  const h = host(t, { cooldownMinutes: 0 }, [], oneFailedCheck)
+  ownerSays(h)
+  await until('the second failed check sends the notice', () => h.sent.some((s: any) => String(s.op).startsWith('follow-failed:1:')))
+  const sent = h.sent.find((s: any) => String(s.op).startsWith('follow-failed:1:'))!
+  assert.equal(sent.text, noticeAfterTwo)
+  assert.match(String(sent.op), /^follow-failed:1:\d+$/)
+  assert.equal(sent.key, 'stub:1|user:owner')
+  const j = jobRow(h, 1)
+  assert.deepEqual([j.pushes.count, j.status, j.checkFailures, j.failureNotified], [0, 'active', 2, true])
+  assert.equal(j.end.done, undefined, 'the notice is not a report: end.done stays empty')
+  assert.deepEqual([h.state().paused.budget.length, h.state().paused.circuit.length], [0, 0])
+  assert.equal(h.log().some((l: any) => l.event === 'pause'), false)
+  assert.ok(h.log().some((l: any) => l.event === 'follow-notice' && l.job === 1 && l.outcome === 'send' && l.failures === 2))
+  await until('the send is booked', () => h.state().day.count === 1)
+  h.dispose()
+})
+
+test('a notice inside quiet hours is held; once the window ends the digest carries it', async (t) => {
+  const h = host(t, { quietHours: '00:00-23:59', cooldownMinutes: 0 }, [], oneFailedCheck)
+  ownerSays(h)
+  await until('the notice is held for the digest', () => h.state().held.some((x: any) => x.failureNotice === true))
+  const held = h.state().held.find((x: any) => x.failureNotice === true)
+  assert.deepEqual([held.job, held.failureNotice, held.streak], [1, true, 1])
+  assert.equal(held.text, noticeAfterTwo)
+  assert.equal(h.sent.length, 0)
+  assert.equal(jobRow(h, 1).failureNotified, true)
+  assert.ok(h.log().some((l: any) => l.event === 'follow-notice' && l.outcome === 'hold'))
+  ownerSays(h)
+  await until('the held notice goes out with a digest', () => h.sent.length === 1)
+  assert.match(String(h.sent[0]?.text), /期间积累 1 条/)
+  assert.ok(String(h.sent[0]?.text).includes(noticeAfterTwo))
+  await until('the digest leaves the held list', () => h.state().held.length === 0)
+  h.dispose()
+})
+
+test('a held failure notice is dropped, not sent, if the check succeeds before the window ends', async (t) => {
+  const h = host(t, { quietHours: '00:00-23:59', cooldownMinutes: 0 }, [], oneFailedCheck)
+  ownerSays(h)
+  await until('the notice is held for the digest', () => h.state().held.some((x: any) => x.failureNotice === true))
+  const home = process.env.DSH_HOME!
+  h.dispose()
+  patchJson(home, 'jobs', (doc) => {
+    const j = doc.jobs[0]
+    j.failures = 0
+    j.checkFailures = 0
+    j.failureNotified = false
+    j.nextCheckAt = Date.now() + 3_600_000
+  })
+  assert.ok(apply(h.ctx, h.ctx.config))
+  ownerSays(h)
+  await settle()
+  assert.equal(h.sent.length, 0)
+  assert.equal(h.state().held.length, 0)
+  assert.ok(h.log().some((l: any) => l.event === 'skip' && l.reason === 'notice-stale' && l.job === 1))
+  assert.equal(h.log().some((l: any) => l.event === 'digest'), false)
+  h.dispose()
+})
+
+test('a notice from an earlier failure streak is dropped while the streak that is still failing stays for the digest', async (t) => {
+  const h = host(t, { quietHours: '00:00-23:59', cooldownMinutes: 0 }, [], oneFailedCheck)
+  ownerSays(h)
+  await until('the notice is held for the digest', () => h.state().held.some((x: any) => x.failureNotice === true))
+  const home = process.env.DSH_HOME!
+  h.dispose()
+  patchJson(home, 'jobs', (doc) => {
+    const j = doc.jobs[0]
+    j.failures = 2
+    j.checkFailures = 2
+    j.failureStreak = 2
+    j.failureNotified = true
+    j.nextCheckAt = Date.now() + 3_600_000
+  })
+  patchJson(home, 'state', (doc) => {
+    const old = doc.held.find((x: any) => x.failureNotice === true)
+    doc.held = [old, { ...old, ts: Date.now(), streak: 2 }]
+  })
+  assert.ok(apply(h.ctx, h.ctx.config))
+  ownerSays(h)
+  await until('the digest carries only the current streak', () => h.sent.length === 1)
+  const text = String(h.sent[0]?.text)
+  assert.match(text, /期间积累 1 条/)
+  assert.equal((text.match(/#1 的检查连续 2 次没跑成/g) ?? []).length, 1)
+  assert.equal(h.log().filter((l: any) => l.event === 'digest')[0]?.items, 1)
+  assert.equal(h.log().filter((l: any) => l.event === 'skip' && l.reason === 'notice-stale' && l.job === 1).length, 1)
+  await until('the digest leaves the held list', () => h.state().held.length === 0)
+  h.dispose()
+})
+
+test('a duplicate skip clears failureNotified so the next failed check tries again', async (t) => {
+  const today = new Date().toISOString().slice(0, 10)
+  const h = host(t, { cooldownMinutes: 0, dailyLimit: 20 }, [], (home) => {
+    oneFailedCheck(home)
+    mkdirSync(join(home, 'im-push'), { recursive: true })
+    writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, day: { date: today, count: 0, recent: [{ ts: Date.now(), hash: bodyHash(noticeAfterTwo) }], inputTokens: 0, turns: 0, refusedStreak: 0 }, held: [], paused: { budget: [], circuit: [] }, sessions: [], boundTo: 'stub:1|user:owner', scanned: { budget: '', circuit: '' } }))
+  })
+  await until('the duplicate notice is skipped', () => h.log().some((l: any) => l.event === 'follow-notice' && l.outcome === 'skip' && l.reason === 'duplicate'))
+  assert.equal(h.sent.length, 0)
+  assert.equal(jobRow(h, 1).failureNotified, false)
+  const home = process.env.DSH_HOME!
+  h.dispose()
+  patchJson(home, 'state', (doc) => { doc.day.recent = [] })
+  patchJson(home, 'jobs', (doc) => { doc.jobs[0].nextCheckAt = Date.now() + 400 })
+  assert.ok(apply(h.ctx, h.ctx.config))
+  ownerSays(h)
+  await until('the next failed check sends its notice', () => h.sent.some((s: any) => String(s.op).startsWith('follow-failed:1:')))
+  assert.match(String(h.sent.at(-1)?.text), /连续 3 次/)
+  assert.equal(jobRow(h, 1).failureNotified, true)
+  h.dispose()
+})
+
+test('an unbound skip clears failureNotified so the next failed check tries again after binding', async (t) => {
+  const h = host(t, { cooldownMinutes: 0 }, [], oneFailedCheck)
+  await until('the unbound notice is skipped', () => h.log().some((l: any) => l.event === 'follow-notice' && l.outcome === 'skip' && l.reason === 'unbound'))
+  assert.equal(h.sent.length, 0)
+  assert.equal(jobRow(h, 1).failureNotified, false)
+  const home = process.env.DSH_HOME!
+  h.dispose()
+  patchJson(home, 'jobs', (doc) => { doc.jobs[0].nextCheckAt = Date.now() + 400 })
+  assert.ok(apply(h.ctx, h.ctx.config))
+  ownerSays(h)
+  await until('the next failed check sends its notice', () => h.sent.some((s: any) => String(s.op).startsWith('follow-failed:1:')))
+  assert.match(String(h.sent.at(-1)?.text), /连续 3 次/)
+  assert.equal(jobRow(h, 1).failureNotified, true)
+  h.dispose()
+})
+
+test('a throwing notifyFailure clears the flag so the next failure tries again', async (t) => {
+  const h = host(t, { cooldownMinutes: 0 }, [], oneFailedCheck)
+  ownerSays(h)
+  const chat = h.ctx.im.chat
+  h.ctx.im.chat = () => {
+    throw new Error('chat exploded')
+  }
+  await until('the failure notice error is logged', () => h.log().some((l: any) => l.event === 'error' && String(l.reason).startsWith('follow-failure-notice: chat exploded')))
+  assert.equal(jobRow(h, 1).failureNotified, false)
+  assert.equal(h.sent.length, 0)
+  h.ctx.im.chat = chat
+  const home = process.env.DSH_HOME!
+  h.dispose()
+  patchJson(home, 'jobs', (doc) => { doc.jobs[0].nextCheckAt = Date.now() + 400 })
+  assert.ok(apply(h.ctx, h.ctx.config))
+  ownerSays(h)
+  await until('the next failed check sends its notice', () => h.sent.some((s: any) => String(s.op).startsWith('follow-failed:1:')))
+  assert.match(String(h.sent.at(-1)?.text), /连续 3 次/)
+  assert.equal(jobRow(h, 1).failureNotified, true)
+  h.dispose()
 })

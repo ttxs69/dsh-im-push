@@ -9,7 +9,7 @@ import { deliver, redact, type Emit } from './deliver.ts'
 import { canRelease, decide, digestOp, digestText, nextReleaseAt, overBudget } from './gate.ts'
 import { dateKey, inQuiet, nextLocalMidnight, nextQuietEnd, parseQuietHours } from './quiet.ts'
 import {
-  ANSWER_MAX, backoffMs, checksDirOf, failWake, ensureChecksDir, exhausted, jobForSession, loadJobs, fmtLocal, MAX_BACKOFF_MS, saveJobs, type Job, type JobsFile } from './jobs.ts'
+  ANSWER_MAX, backoffMs, checksDirOf, failWake, ensureChecksDir, exhausted, jobForSession, loadJobs, fmtLocal, FAILURE_NOTICE_AFTER, MAX_BACKOFF_MS, saveJobs, type Job, type JobsFile } from './jobs.ts'
 import { removeScript } from './script.ts'
 import { HELD_MAX, heldByOther, hostStartedAt, loadState, rollover, saveState } from './state.ts'
 import { TurnTracker } from './turn.ts'
@@ -324,16 +324,32 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     if (state.held.length === 0) return
     if (state.boundTo !== key || ctx.im!.chat(key) === undefined) return
     const held = state.held.splice(0, state.held.length)
-    inFlight = held
-    const text = digestText(held, config.maxChars)
-    const op = digestOp({ ...state, held }, now(), config.timeZone)
-    emit({ ts: now(), event: 'digest', op, items: held.length, chars: text.length })
+    // A held failure notice is only true while its job is still active and still failing (DESIGN-v4 §2.3).
+    const live = held.filter((h) => {
+      if (h.failureNotice !== true) return true
+      const j = jobs.jobs.find((x) => x.n === h.job)
+      if (j !== undefined && j.status === 'active' && (j.checkFailures ?? 0) >= FAILURE_NOTICE_AFTER && j.failureStreak === h.streak) return true
+      emit({ ts: now(), event: 'skip', reason: 'notice-stale', job: h.job })
+      return false
+    })
+    if (live.length === 0) {
+      if (releaseTimer !== undefined) {
+        clearTimeout(releaseTimer)
+        releaseTimer = undefined
+      }
+      save()
+      return
+    }
+    inFlight = live
+    const text = digestText(live, config.maxChars)
+    const op = digestOp({ ...state, held: live }, now(), config.timeZone)
+    emit({ ts: now(), event: 'digest', op, items: live.length, chars: text.length })
     void send(op, text).then((reached) => {
       inFlight = undefined
       if (!reached) {
-        state.held.unshift(...held.filter((h) => !state.held.includes(h)))
+        state.held.unshift(...live.filter((h) => !state.held.includes(h)))
         if (state.held.length > HELD_MAX) state.held.splice(HELD_MAX, state.held.length - HELD_MAX)
-        emit({ ts: now(), event: 'digest-dropped', op, items: held.length, level: 'warn' })
+        emit({ ts: now(), event: 'digest-dropped', op, items: live.length, level: 'warn' })
       }
       if (disposed) {
         // The disposer already wrote the file without these items; write them back or they vanish.
@@ -462,7 +478,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   }
 
   /** Push one gated text: send now, hold for a digest, or log why it was skipped. */
-  const dispatch = (decision: Decision, outcome: TurnOutcome, quote?: string, job?: number, after?: { op?: string; command?: boolean; done?(reached: boolean): void }): void => {
+  const dispatch = (decision: Decision, outcome: TurnOutcome, quote?: string, job?: number, after?: { op?: string; command?: boolean; done?(reached: boolean): void; held?: { failureNotice?: boolean; streak?: number } }): void => {
     if (decision.kind === 'send') {
       if (decision.truncated > 0) emit({ ts: now(), event: 'truncated', session: outcome.sessionId, turn: outcome.turn, truncated: decision.truncated, job })
       const sent = send(after?.op ?? decision.op, decision.text, outcome.sessionId, outcome.turn, quote, job, after?.command === true)
@@ -474,7 +490,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         const dropped = state.held.shift()
         emit({ ts: now(), event: 'skip', reason: 'held-dropped', session: outcome.sessionId, turn: outcome.turn, ts_of: dropped?.ts, job })
       }
-      state.held.push({ text: outcome.text.slice(0, config.maxChars), ts: now(), reason: decision.reason })
+      state.held.push({ text: outcome.text.slice(0, config.maxChars), ts: now(), reason: decision.reason, ...(job !== undefined ? { job } : {}), ...after?.held })
       emit({ ts: now(), event: 'hold', session: outcome.sessionId, turn: outcome.turn, reason: decision.reason, job })
       scheduleRelease()
       after?.done?.(true)
@@ -555,6 +571,20 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     // The owner must learn why a job stopped: when the day's quota is gone the notice waits in the digest instead of being dropped.
     const held: Decision = decision.kind === 'skip' && (decision.reason === 'daily-limit' || decision.reason === 'budget') ? { kind: 'hold', reason: 'quiet' } : decision
     dispatch(held, outcome, undefined, job.n)
+  }
+  /** A job's check failed FAILURE_NOTICE_AFTER times in a row: tell the owner once per streak, through the normal gate and send chain. */
+  const notifyFailure = (job: Job, text: string): void => {
+    const outcome: TurnOutcome = { sessionId: `follow-${job.n}`, turn: 0, completed: true, text, inputTokens: 0 }
+    const decision = decide(gateInput(text, `follow-${job.n}`, 0, false))
+    // When the day's quota is gone the notice waits in the digest instead of being dropped.
+    const d: Decision = decision.kind === 'skip' && (decision.reason === 'daily-limit' || decision.reason === 'budget') ? { kind: 'hold', reason: 'quiet' } : decision
+    // A skip that is not turned into a hold did not reach the owner: the next failed check tries the gate again.
+    if (d.kind === 'skip') {
+      job.failureNotified = false
+      saveJobsNow()
+    }
+    emit({ ts: now(), event: 'follow-notice', job: job.n, outcome: d.kind, reason: d.kind === 'skip' ? d.reason : undefined, failures: job.checkFailures })
+    dispatch(d, outcome, undefined, job.n, { op: `follow-failed:${job.n}:${now()}`, held: { failureNotice: true, streak: job.failureStreak } })
   }
 
   const gateInput = (text: string, sessionId: string, turn: number, paid: boolean) => ({
@@ -819,7 +849,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     // Checks run on the plugin's own clock: every minute, and once at the earliest nextCheckAt.
     if (checks) {
       const stopTimer = startCheckTimer({
-        jobs, checksDir: checks, now, schedule: ctx.get('schedule'), save: saveJobsNow, emit, notify: closeNotify, timeZone: config.timeZone,
+        jobs, checksDir: checks, now, schedule: ctx.get('schedule'), save: saveJobsNow, emit, notify: closeNotify, notifyFailure, timeZone: config.timeZone,
         get preset() {
           return taskPreset
         },

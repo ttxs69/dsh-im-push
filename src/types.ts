@@ -23,6 +23,12 @@ export interface HeldItem {
   text: string
   ts: number
   reason: 'quiet' | 'cooldown' | 'circuit'
+  /** Follow job the held text belongs to (the failure notice of DESIGN-v4 §2.3). */
+  job?: number
+  /** A failure notice: dropped at release when its job recovered or closed. */
+  failureNotice?: boolean
+  /** The job's failureStreak when the notice was held: an old streak's notice is stale. */
+  streak?: number
 }
 
 export interface DayState {

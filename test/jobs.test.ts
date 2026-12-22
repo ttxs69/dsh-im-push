@@ -82,7 +82,15 @@ test('job rows that break the field rules are dropped one by one and reported', 
     [{ origin: { chat: 'c' } as any }, 'bad origin'],
     [{ end: { kind: 'count', max: 0, done: 0 } }, 'bad end'],
     [{ end: { kind: 'until', at: 'soon' } as any }, 'bad end'],
-    [{ failures: -1 }, 'bad failures'],
+   [{ failures: -1 }, 'bad failures'],
+    [{ checkFailures: -1 }, 'bad checkFailures'],
+    [{ checkFailures: 1.5 }, 'bad checkFailures'],
+    [{ failureNotified: 'yes' } as any, 'bad failureNotified'],
+    [{ lastFailure: null } as any, 'bad lastFailure'],
+    [{ lastFailure: { at: 'now', kind: '退出码非零' } } as any, 'bad lastFailure'],
+    [{ lastFailure: { at: 1, kind: '' } }, 'bad lastFailure'],
+    [{ failureStreak: -1 }, 'bad failureStreak'],
+    [{ failureStreak: 1.5 }, 'bad failureStreak'],
   ]
   const rows = bad.map(([over], i) => job({ n: i + 1, ...over }))
   rows.push(job({ n: bad.length + 1, status: 'reported', check: sh() }))
@@ -166,7 +174,7 @@ test('prompts name the job, carry the output and the rules, and leave every inst
   const big = wakePrompt(job({ check: sh({ path: 'c.sh' }) }), { changed: true, reason: 'changed', output: 'x'.repeat(1_600) })
   assert.ok(big.includes('…（已截断）') && !big.includes('x'.repeat(1_600)))
   const f = wakePrompt(job({ check: sh({ path: 'c.sh' }) }), { changed: true, reason: 'script-failed', error: 'exit 1' })
-  assert.ok(f.includes('检查脚本失败：退出码非零'), f)
+  assert.ok(f.includes('脚本输出没有变化。') && !f.includes('检查脚本失败') && !f.includes('检查本身坏了'), f)
   const head = (j: ReturnType<typeof job>, deps?: Parameters<typeof describeJob>[1]) => describeJob(j, deps).split('\n')
   assert.equal(head(job({ end: { kind: 'count', max: 3, done: 1 } }))[0], '#1 盯着：X')
   assert.equal(head(job({ end: { kind: 'count', max: 3, done: 1 } }))[1], '每 30 分钟看一次（最多推 3 次）。会推：CI 红了')
@@ -176,7 +184,11 @@ test('prompts name the job, carry the output and the rules, and leave every inst
   assert.equal(u[1], '每 30 分钟看一次（盯到 12-22 00:05），下次 12-21 16:00，已连续失败 2 次。会推：CI 红了')
   assert.equal(u.length, 3, u.join(' / '))
   assert.ok(head({ ...until, status: 'reported' }, { timeZone: 'Asia/Shanghai' })[0].startsWith('#1 已出结果，已结束。盯着：X'))
-  assert.equal(fmtLocal(Date.UTC(2026, 0, 2, 3, 4), 'Not/AZone'), '2026-01-02T03:04:00.000Z')
+ assert.equal(fmtLocal(Date.UTC(2026, 0, 2, 3, 4), 'Not/AZone'), '2026-01-02T03:04:00.000Z')
+  const failed = job({ check: sh({ path: 'c.sh' }), checkFailures: 2, failures: 2, lastFailure: { at: Date.UTC(2026, 11, 22, 10, 18), kind: 'timeout' } })
+  assert.ok(head(failed, { timeZone: 'Asia/Shanghai' })[1].includes('已连续失败 2 次检查（脚本超时，上次 12-22 18:18）'), head(failed, { timeZone: 'Asia/Shanghai' })[1])
+  assert.ok(head({ ...failed, lastFailure: undefined })[1].includes('已连续失败 2 次检查。会推'), 'without lastFailure only the count is said')
+  assert.ok(head({ ...failed, checkFailures: 0 })[1].includes('已连续失败 2 次。会推'), 'a wake failure keeps the old wording')
 })
 
 test('next lookup covers only active jobs; the session lookup knows every job', () => {

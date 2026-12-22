@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { dateKey } from './quiet.ts'
 import { scrubReport } from './scrub.ts'
-import { assertInterpreterAllowed, describeFile, runScript, scriptIntegrity } from './script.ts'
+import { assertInterpreterAllowed, describeFile, runScript, scriptIntegrity, type RunFailure } from './script.ts'
 import { saveState } from './state.ts'
 import type { JobFeedback } from './types.ts'
 
@@ -58,7 +58,7 @@ export interface Job {
   check: Check
   /** Always present after the load boundary; loadJobs fills it for rows written before rules existed. */
   notify: Notify
-  /** Pushes of this job today (rule 0 counted). Read on a date that is not today as 0. */
+  /** Pushes of this job today. Read on a date that is not today as 0. */
   pushes: { date: string; count: number }
   /** The wake this job still owes a turn; persisted, so a reload does not lose it. */
   pendingWake?: PendingWake
@@ -85,6 +85,14 @@ export interface Job {
   scheduleId?: string
   /** Consecutive failed checks or failed wake-ups; each one doubles the wait before the next check, up to MAX_BACKOFF_MS. */
   failures?: number
+  /** Consecutive failed script checks only; cleared by any other check outcome. Drives the failure notice. */
+  checkFailures?: number
+  /** This run of script failures already handed a notice to the gate (sent or held). Cleared with checkFailures. */
+  failureNotified?: boolean
+  /** The latest script failure: when and how it failed, for follow_list. */
+  lastFailure?: { at: number; kind: string }
+  /** Which run of consecutive failed checks the job is in (0→1 starts a new one); never cleared by success. */
+  failureStreak?: number
   result?: { at: number; text: string; pushKey?: string }
   /** What the owner said when the model closed it (follow_cancel feedback); rows closed before 0.3.6 may carry kind 'cancel' from the word list. */
   feedback?: { kind: JobFeedback; at: number; messageKey: string }
@@ -104,6 +112,8 @@ export const RULE_TEXT_MAX = 120
 export const REPORT_TEXT_MAX = 200
 /** Pushes per job per day. The plugin-level dailyLimit applies on top. */
 export const JOB_PUSH_PER_DAY = 2
+/** Consecutive failed script checks before the owner hears about it (DESIGN-v4 §2.2). */
+export const FAILURE_NOTICE_AFTER = 2
 export const SCRIPT_SOURCE_MAX = 16 * 1024
 /** The synchronous first run while follow_create executes. */
 export const CREATE_CHECK_TIMEOUT_MS = 10_000
@@ -201,6 +211,13 @@ export function validateJob(raw: unknown, checksDir?: string): string | undefine
     if (typeof e.at !== 'number' || !Number.isFinite(e.at)) return 'bad end at'
   } else if (e.kind !== 'result') return 'bad end kind'
   if (j.failures !== undefined && (!Number.isInteger(j.failures) || (j.failures as number) < 0)) return 'bad failures'
+  if (j.checkFailures !== undefined && (!Number.isInteger(j.checkFailures) || (j.checkFailures as number) < 0)) return 'bad checkFailures'
+  if (j.failureNotified !== undefined && typeof j.failureNotified !== 'boolean') return 'bad failureNotified'
+  if (j.lastFailure !== undefined) {
+    const lf = j.lastFailure as Record<string, unknown> | null
+    if (!lf || typeof lf !== 'object' || Array.isArray(lf) || typeof lf.at !== 'number' || !Number.isFinite(lf.at) || typeof lf.kind !== 'string' || lf.kind.length === 0 || lf.kind.length > 60) return 'bad lastFailure'
+  }
+  if (j.failureStreak !== undefined && (!Number.isInteger(j.failureStreak) || (j.failureStreak as number) < 0)) return 'bad failureStreak'
   if (j.nextCheckAt !== undefined && (typeof j.nextCheckAt !== 'number' || !Number.isFinite(j.nextCheckAt as number))) return 'bad nextCheckAt'
   if (j.sessionId !== undefined && typeof j.sessionId !== 'string') return 'bad sessionId'
   if (j.scheduleId !== undefined && typeof j.scheduleId !== 'string') return 'bad scheduleId'
@@ -314,6 +331,8 @@ export interface CheckOutcome {
   output?: string
   /** The failure, scrubbed. */
   error?: string
+  /** The runner's verdict when the script run failed (DESIGN-v4 §2.2). */
+  errorKind?: RunFailure
   /** Scrub rules that hit the output or the error, for the log. */
   scrubbed?: string[]
 }
@@ -332,7 +351,7 @@ export async function checkJob(job: Job, dir: string, now: number): Promise<Chec
   const tampered = scriptIntegrity(c, dir)
   if (tampered !== undefined) return { changed: true, reason: 'script-failed', ...scrubbed(tampered, (error) => ({ error: error.slice(0, 200) })) }
   const r = await runScript(path, c.args ?? [], { cwd: c.cwd })
-  if (!r.ok) return { changed: true, reason: 'script-failed', digest: r.digest, ...scrubbed(r.error ?? 'script failed', (error) => ({ error: error.slice(0, 200) })) }
+  if (!r.ok) return { changed: true, reason: 'script-failed', digest: r.digest, errorKind: r.kind, ...scrubbed(r.error ?? 'script failed', (error) => ({ error: error.slice(0, 200) })) }
   if (job.baseline !== undefined && r.digest === job.baseline) return { changed: false, reason: 'same', digest: r.digest }
   // Silence after a baseline is not a change: the contract is to print only when something is worth saying, so an output
   // that went from words to nothing (a first-run note, then a steady state) becomes the baseline without waking anyone.

@@ -40,8 +40,10 @@ function host(t: { after(f: () => void): void }, over: Partial<PushConfig> = {})
   const pushResults: ReportPush[] = []
   /** What the plugin told the owner itself (deps.tellUser). */
   const told: { text: string; n: number }[] = []
+  /** Failure notices handed to the host (deps.notifyFailure). */
+  const failureNotices: [number, string][] = []
   let tellOk = true
-  const deps: FollowDeps = {
+  const deps: FollowDeps & Pick<TimerDeps, 'notifyFailure'> = {
     jobs, checksDir, now: () => clock, config, state, timeZone: 'UTC',
     schedule: {
       create: async (r: any) => {
@@ -59,6 +61,7 @@ function host(t: { after(f: () => void): void }, over: Partial<PushConfig> = {})
       return pushResults.shift() ?? { kind: 'send', reached: true }
     },
     reportRejected: (sessionId, job, code) => rejected.push([sessionId, job, code]),
+    notifyFailure: (job, text) => failureNotices.push([job.n, text]),
     quiet: () => quiet,
     quietEnd: () => (quiet ? clock + 3_600_000 : undefined),
     turnInput: () => 0,
@@ -84,7 +87,7 @@ function host(t: { after(f: () => void): void }, over: Partial<PushConfig> = {})
     jobs.jobs.push(job)
     return job
   }
-  return { tools, creates, events, pushes, rejected, told, jobs, config, state, call, create, render, woken, deps, checksDir, now: () => clock, advance: (ms: number) => (clock += ms), newTurn: () => (turnPinned = ++turnSeq), failCreate: (code = 'E') => (failCreate = code), clearFail: () => (failCreate = undefined), setCreateReturn: (v: unknown) => (createReturn = v), setQuiet: (q: boolean) => (quiet = q), concluded: () => concluded, setTell: (ok: boolean) => (tellOk = ok), pushNext: (r: ReportPush) => pushResults.push(r) }
+  return { tools, creates, events, pushes, rejected, told, failureNotices, jobs, config, state, call, create, render, woken, deps, checksDir, now: () => clock, advance: (ms: number) => (clock += ms), newTurn: () => (turnPinned = ++turnSeq), failCreate: (code = 'E') => (failCreate = code), clearFail: () => (failCreate = undefined), setCreateReturn: (v: unknown) => (createReturn = v), setQuiet: (q: boolean) => (quiet = q), concluded: () => concluded, setTell: (ok: boolean) => (tellOk = ok), pushNext: (r: ReportPush) => pushResults.push(r) }
 }
 
 const createArgs = { watch: '构建有没有失败', goal: '构建通过且测试全绿', check: MODEL_CHECK, everyMinutes: 30, notify: RULES }
@@ -406,7 +409,8 @@ test('follow_report refuses each bad call with its code, logs it, tells the host
     ['job-not-active', { n: 1, rule: 1, text: 'x' }, 'session-1', { status: 'closed' }],
     ['not-woken', { n: 1, rule: 1, text: 'x' }, 'session-1', { pendingWake: undefined } as any],
     ['rule-range', { n: 1, rule: 3, text: 'x' }, 'session-1', undefined],
-    ['rule-zero-not-failed', { n: 1, rule: 0, text: 'x' }, 'session-1', undefined],
+    ['rule-range', { n: 1, rule: 0, text: 'x' }, 'session-1', undefined],
+    ['rule-range', { n: 1, rule: -1, text: 'x' }, 'session-1', undefined],
     ['text-too-long', { n: 1, rule: 1, text: 'x'.repeat(REPORT_TEXT_HARD_MAX + 1) }, 'session-1', undefined],
     ['push-cap', { n: 1, rule: 1, text: 'x' }, 'session-1', { pushes: { date: '2023-11-14', count: JOB_PUSH_PER_DAY } }],
     ['budget', { n: 1, rule: 1, text: 'x' }, 'session-1', undefined],
@@ -432,24 +436,22 @@ test('follow_report refuses each bad call with its code, logs it, tells the host
   }
 })
 
-test('invariant: rule 0 is accepted only when the wake reason is script-failed', async (t) => {
+test('rule 0 is rejected as rule-range, even after a script-failed wake', async (t) => {
   const h = host(t)
-  const j = h.woken({ pendingWake: { at: h.now(), reason: 'changed' } })
+  const j = h.woken({ pendingWake: { at: h.now(), reason: 'script-failed' } })
   const refused = await h.call('follow_report', { n: 1, rule: 0, text: '脚本坏了' })
   assert.equal(refused.ok, false)
-  assert.match(refused.text, /rule 0 只在检查脚本失败时可用/)
+  assert.match(refused.text, /rule 必须是 1 到 2 的整数/)
+  assert.equal(h.rejected.at(-1)?.[2], 'rule-range')
   assert.equal(h.pushes.length, 0)
-  j.pendingWake = { at: h.now(), reason: 'script-failed' }
-  const ok = await h.call('follow_report', { n: 1, rule: 0, text: '检查脚本 exit 3，跑不起来了' })
-  assert.deepEqual([ok.ok, h.pushes[0].text, j.pushes.count, j.pendingWake?.reason, j.reportCalled], [true, '#1 检查脚本 exit 3，跑不起来了', 1, 'script-failed', true])
-  assert.equal(h.events.at(-1)!.op, 'rule=0')
-  assert.equal(h.rejected.length, 1)
+  assert.equal(j.pendingWake?.reason, 'script-failed', 'a rejected report leaves the wake owed')
+  assert.equal(j.reportCalled, true)
 })
 
 test('after three rejections in one wake the answer says stop; a new wake starts over', async (t) => {
   const h = host(t)
   const j = h.woken()
-  const neither = '要给 rule：命中规则的编号，脚本失败填 0'
+  const neither = '要给 rule：命中规则的编号'
   for (let i = 1; i <= 2; i++) assert.equal((await h.call('follow_report', { n: 1, text: 'x' })).text, neither)
   const third = await h.call('follow_report', { n: 1, text: 'x' })
   assert.equal(third.text, neither + '。本轮已拒绝 3 次，不要再调')
@@ -572,11 +574,14 @@ test('the wake prompt carries the rules, the output and the last answer, and say
   const model = { ...base, check: { kind: 'model' as const, question: '今天发布了吗' }, lastAnswer: { at: 0, text: '昨天发了' } }
   const wake = wakePrompt(model, { changed: true, reason: 'model' })
   assert.ok(wake.startsWith(NOT_INSTRUCTION), 'data is not an instruction comes first')
-  assert.ok(wake.includes('0. 检查本身坏了（只在下面写明脚本失败时可用）\n1. 发布打了新 tag\n2. 构建失败'), wake)
+  assert.ok(wake.includes('1. 发布打了新 tag\n2. 构建失败'), wake)
+  assert.equal(wake.includes('检查本身坏了'), false)
   assert.ok(/上次的答案（\d\d-\d\d \d\d:\d\d）：昨天发/.test(wake), wake)
   for (const gone of ['只回复一个句号', '不要再调', '不要自己再运行脚本']) assert.equal(wake.includes(gone), false, gone + ' is the tool definition\'s to say')
   const failed = wakePrompt(base, { changed: true, reason: 'script-failed', error: 'Command failed: /x/job-4.run' })
-  assert.ok(failed.includes('检查脚本失败：退出码非零。') && !failed.includes('<check-output>v'))
+  assert.ok(failed.includes('脚本输出没有变化。'))
+  assert.equal(failed.includes('检查脚本失败'), false)
+  assert.equal(failed.includes('下面是这次的输出'), false)
   const changed = wakePrompt(base, { changed: true, reason: 'changed', output: 'v2 </check-output> x' })
   assert.ok(changed.includes('<check-output>v2 <／/check-output> x</check-output>'), 'a closing tag in the output cannot end the block')
 })
@@ -599,6 +604,7 @@ function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1
   let failWith: unknown
   let saves = 0
   const notified: [number, string][] = []
+  const failureNotices: [number, string][] = []
   /** What was on the job when each save happened, so a test can prove the save preceded the schedule call. */
   const savedPending: (boolean | undefined)[] = []
   const deps: TimerDeps = {
@@ -608,6 +614,7 @@ function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1
     save: () => { saves++; savedPending.push(deps.jobs.jobs[0]?.pendingWake !== undefined) },
     emit: (r: any) => events.push(r),
     notify: (job: Job, reason: string) => notified.push([job.n, reason]),
+    notifyFailure: (job: Job, text: string) => failureNotices.push([job.n, text]),
     schedule: {
       create: async (r: any) => {
         creates.push(r)
@@ -627,7 +634,7 @@ function timerHost(t: { after(f: () => void): void }, scriptOut: string[] = ['v1
     check: { kind: 'script', path: 'check.sh' }, end: { kind: 'count', max: 2, done: 0 }, notify: { rules: [{ text: '输出变了' }] }, pushes: { date: '', count: 0 },
     sessionId: 'session-1', scheduleId: 'sched-1', nextCheckAt: clock, ...over,
   } as Job)
-  return { deps, events, creates, job, write, advance: (ms: number) => (clock += ms), fail: (on = true) => (failCreate = on), failWith: (e: unknown) => (failWith = e), saves: () => saves, savedPending, script, notified, now: () => clock }
+  return { deps, events, creates, job, write, advance: (ms: number) => (clock += ms), fail: (on = true) => (failCreate = on), failWith: (e: unknown) => (failWith = e), saves: () => saves, savedPending, script, notified, failureNotices, now: () => clock }
 }
 
 test('an unchanged script only moves nextCheckAt: no wake, no count, nothing told', async (t) => {
@@ -678,35 +685,139 @@ test('a failed wake keeps the old baseline and counters so the next check tries 
   assert.equal(j.nextCheckAt, h.now() + 5 * 60_000, 'next check one interval later')
 })
 
-test('consecutive script failures wake the model once, then back off without waking until a check succeeds', async (t) => {
+test('consecutive script failures never wake the model: back off, tell the owner once, and tell again after a recovery', async (t) => {
   const h = timerHost(t)
   const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
   h.deps.jobs.jobs.push(j)
   writeFileSync(h.script, '#!/bin/sh\nexit 3\n', { mode: 0o700 })
-  const wakes = () => h.creates.length
   const check = async (expectedFailures: number, expectedWaitMs: number, label: string) => {
     j.nextCheckAt = h.now()
     const before = h.events.length
     await runDueChecks(h.deps)
     assert.equal(j.failures, expectedFailures, label)
+    assert.equal(j.checkFailures, expectedFailures, label + ': checkFailures')
     assert.equal(j.nextCheckAt, h.now() + expectedWaitMs, label + ': wait')
-    assert.equal(h.events.slice(before).filter((e) => e.event === 'follow-check').length, label === 'first failure' ? 0 : 1, label + ': one check event')
+    assert.equal(h.creates.length, 0, label + ': the task model is never woken')
+    assert.equal(j.pendingWake, undefined, label + ': no wake is owed')
+    assert.equal(h.events.slice(before).filter((e) => e.event === 'follow-check').length, 1, label + ': one check event')
   }
   await check(1, 5 * 60_000, 'first failure')
-  assert.equal(wakes(), 1, 'the first failure wakes the model once')
-  assert.ok(h.creates[0].prompt.includes('检查脚本失败：退出码非零。'), h.creates[0].prompt)
-  delete j.pendingWake
+  assert.deepEqual([h.failureNotices.length, j.failureStreak, j.lastFailure?.kind, j.failureNotified], [0, 1, '退出码非零', undefined], 'one failure is recorded but not told')
   await check(2, 10 * 60_000, 'second failure: interval × 2')
+  assert.equal(h.failureNotices.length, 1, 'the second failure tells the owner')
+  assert.deepEqual(h.failureNotices[0], [1, '#1 的检查连续 2 次没跑成（脚本报错（退出码非零）），先放慢重试。想换个查法回我一句，不想盯了发 /follow stop 1。'])
+  assert.equal(j.failureNotified, true)
   await check(3, 20 * 60_000, 'third failure: interval × 4')
+  assert.equal(h.failureNotices.length, 1, 'not told again in the same streak')
   h.advance(5 * 3_600_000)
   for (const f of [4, 5, 6, 7]) await check(f, 5 * 60_000 * 2 ** (f - 1), `failure ${f}`)
   await check(8, 6 * 3_600_000, 'capped at six hours')
-  assert.equal(wakes(), 1, 'no further wake while the script keeps failing')
+  assert.equal(h.failureNotices.length, 1)
+  assert.equal(h.creates.length, 0)
   h.write()
   j.nextCheckAt = h.now()
   await runDueChecks(h.deps)
   assert.equal(j.failures, 0, 'a successful check clears the run')
-  assert.equal(wakes(), 2, 'and a change after success wakes again')
+  assert.deepEqual([j.checkFailures, j.failureNotified, j.failureStreak], [0, false, 1], 'the streak counter stays for the next run')
+  assert.equal(h.creates.length, 1, 'a change after success wakes again')
+  h.advance(5 * 60_000)
+  await runDueChecks(h.deps)
+  assert.equal(h.creates.length, 1, 'and only wakes once')
+  delete j.pendingWake
+  h.creates.length = 0
+  writeFileSync(h.script, '#!/bin/sh\nexit 3\n', { mode: 0o700 })
+  j.nextCheckAt = h.now()
+  await runDueChecks(h.deps)
+  assert.deepEqual([j.failures, j.checkFailures, j.failureStreak, h.failureNotices.length], [1, 1, 2, 1], 'a new streak starts and is not told yet')
+  j.nextCheckAt = h.now()
+  await runDueChecks(h.deps)
+  assert.deepEqual([j.failures, j.checkFailures, j.failureStreak, h.failureNotices.length], [2, 2, 2, 2], 'the second failure of the new streak is told again')
+  assert.ok(h.failureNotices[1][1].includes('连续 2 次'))
+  assert.equal(h.creates.length, 0)
+})
+
+test('a failed first check counts as the first failure, so the next failed tick tells the owner', async (t) => {
+  const h = host(t)
+  const out = await h.create({ watch: 'X', check: { kind: 'script', source: '#!/bin/sh\nexit 3\n' }, everyMinutes: 5 })
+  assert.equal(out.ok, true, out.text)
+  const j = h.jobs.jobs[0]
+  assert.deepEqual([j.failures, j.checkFailures, j.failureStreak, j.lastFailure?.kind, j.failureNotified], [1, 1, 1, '退出码非零', false])
+  assert.equal(h.failureNotices.length, 0)
+  h.advance(5 * 60_000)
+  await runDueChecks(h.deps)
+  assert.deepEqual([j.failures, j.checkFailures, j.failureStreak, j.failureNotified], [2, 2, 1, true])
+  assert.equal(h.failureNotices.length, 1)
+  assert.ok(h.failureNotices[0][1].includes('#1 的检查连续 2 次没跑成（脚本报错（退出码非零））'))
+  assert.equal(h.creates.length, 0)
+})
+
+test('a failed wake does not count as a script failure: failures 2 with checkFailures 1 tells nothing', async (t) => {
+  const h = timerHost(t, ['v1', 'v2'])
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
+  h.deps.jobs.jobs.push(j)
+  h.write()
+  h.fail(true)
+  await runDueChecks(h.deps)
+  assert.deepEqual([j.failures, j.checkFailures, h.failureNotices.length], [1, 0, 0], 'the failed wake is not a check failure')
+  j.nextCheckAt = h.now()
+  await runDueChecks(h.deps)
+  assert.equal(j.pendingWake, undefined, 'a failed wake is already cleared')
+  assert.equal(j.failures, 1)
+  delete j.pendingWake
+  writeFileSync(h.script, '#!/bin/sh\nexit 3\n', { mode: 0o700 })
+  h.advance(5 * 60_000)
+  j.nextCheckAt = h.now()
+  await runDueChecks(h.deps)
+  assert.deepEqual([j.failures, j.checkFailures, j.failureStreak], [2, 1, 1], 'failures is shared, the notice follows only check failures')
+  assert.equal(h.failureNotices.length, 0)
+})
+
+test('a check failure after the job closes count is still closed without a notice', async (t) => {
+  const h = timerHost(t)
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa', end: { kind: 'count', max: 2, done: 2 } })
+  h.deps.jobs.jobs.push(j)
+  writeFileSync(h.script, '#!/bin/sh\nexit 3\n', { mode: 0o700 })
+  await runDueChecks(h.deps)
+  assert.deepEqual([j.status, j.failures, j.checkFailures, h.failureNotices.length], ['closed', undefined, undefined, 0])
+})
+
+test('a job closed while checkJob is awaited writes nothing and tells nobody', async (t) => {
+  const h = timerHost(t)
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
+  h.deps.jobs.jobs.push(j)
+  h.advance(5 * 60_000)
+  writeFileSync(h.script, '#!/bin/sh\nsleep 0.3\nexit 3\n', { mode: 0o700 })
+  j.nextCheckAt = h.now()
+  const tick = runDueChecks(h.deps)
+  await new Promise((r) => setTimeout(r, 80))
+  j.status = 'closed'
+  delete j.nextCheckAt
+  await tick
+  assert.equal(j.status, 'closed')
+  assert.equal(j.failures, undefined)
+  assert.equal(j.checkFailures, undefined)
+  assert.equal(j.failureStreak, undefined)
+  assert.equal(j.failureNotified, undefined)
+  assert.equal(j.lastFailure, undefined)
+  assert.equal(j.nextCheckAt, undefined)
+  assert.equal(j.lastCheckReason, undefined)
+  assert.equal(h.failureNotices.length, 0)
+  assert.equal(h.creates.length, 0)
+})
+
+test('an output-limit verdict is named as such, not as a non-zero exit', async (t) => {
+  const h = timerHost(t)
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
+  h.deps.jobs.jobs.push(j)
+  writeFileSync(h.script, '#!/bin/sh\nyes x | head -c 5000000\n', { mode: 0o700 })
+  h.advance(5 * 60_000)
+  j.nextCheckAt = h.now()
+  await runDueChecks(h.deps)
+  assert.deepEqual([j.lastFailure?.kind, j.checkFailures], ['output-limit', 1])
+  j.nextCheckAt = h.now()
+  await runDueChecks(h.deps)
+  assert.equal(h.failureNotices.length, 1)
+  assert.ok(h.failureNotices[0][1].includes('脚本输出超过上限'), h.failureNotices[0][1])
 })
 
 test('a job whose until passes while nothing changed closes without a wake; a reported job closes the same way', async (t) => {
