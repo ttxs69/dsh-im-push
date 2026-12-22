@@ -1123,11 +1123,12 @@ test('/follow is registered as a dsh command so /help can list it, and the regis
 
 // --- DESIGN-v4 §4.7: a failed check streak notifies the owner through the push gate ---
 
-const failingScript = (home: string, body = '#!/bin/sh\nexit 3\n') => {
+const landedScript = (home: string, n: number, body: string) => {
   mkdirSync(join(home, 'im-push', 'checks'), { recursive: true })
-  writeFileSync(join(home, 'im-push', 'checks', 'job-1.run'), body, { mode: 0o700 })
-  return { kind: 'script', path: 'job-1.run', sha256: sha256(body), interpreter: '/bin/sh' }
+  writeFileSync(join(home, 'im-push', 'checks', `job-${n}.run`), body, { mode: 0o700 })
+  return { kind: 'script', path: `job-${n}.run`, sha256: sha256(body), interpreter: '/bin/sh' }
 }
+const failingScript = (home: string, body = '#!/bin/sh\nexit 3\n') => landedScript(home, 1, body)
 const oneFailedCheck = (home: string, extra: Record<string, unknown> = {}) =>
   writeJobs(home, [row(1, { baseline: 'aaaa', check: failingScript(home), everyMinutes: 5, nextCheckAt: Date.now() + 400, failures: 1, checkFailures: 1, failureStreak: 1, lastFailure: { at: Date.now() - 60_000, kind: '退出码非零' }, ...extra })])
 const noticeAfterTwo = '#1 的检查连续 2 次没跑成（脚本报错（退出码非零）），先放慢重试。想换个查法回我一句，不想盯了发 /follow stop 1。'
@@ -1284,5 +1285,47 @@ test('a throwing notifyFailure clears the flag so the next failure tries again',
   await until('the next failed check sends its notice', () => h.sent.some((s: any) => String(s.op).startsWith('follow-failed:1:')))
   assert.match(String(h.sent.at(-1)?.text), /连续 3 次/)
   assert.equal(jobRow(h, 1).failureNotified, true)
+  h.dispose()
+})
+
+test('a notice pushed out of a full hold queue is owed again: the next failed check notifies once more', async (t) => {
+  // 25 turns fill the queue; without the turn budget they would also spend it and block the next check.
+  const h = host(t, { quietHours: '00:00-23:59', cooldownMinutes: 0, maxTurnsPerDay: 100 }, [], oneFailedCheck)
+  ownerSays(h)
+  await until('the notice is held for the digest', () => h.state().held.some((x: any) => x.failureNotice === true))
+  for (let i = 1; i <= HELD_MAX; i++) h.turn('s' + i, 'held ' + i, 'completed', 'sched-' + i)
+  // The notice is the oldest item, so the last of these turns pushes it out.
+  assert.deepEqual(h.log().filter((l: any) => l.event === 'skip' && l.reason === 'held-dropped').map((l: any) => l.job), [1], 'held-dropped names the dropped item, not the incoming turn')
+  assert.deepEqual([h.state().held.length, h.state().held.some((x: any) => x.failureNotice === true)], [HELD_MAX, false])
+  assert.equal(jobRow(h, 1).failureNotified, false, 'the owner never got this notice: the streak owes it again')
+  const home = process.env.DSH_HOME!
+  h.dispose()
+  patchJson(home, 'jobs', (doc) => { doc.jobs[0].nextCheckAt = Date.now() + 400 })
+  assert.ok(apply(h.ctx, h.ctx.config))
+  await until('the next failed check hands the notice to the gate again', () => h.log().filter((l: any) => l.event === 'follow-notice' && l.job === 1).length === 2)
+  const held = h.state().held.filter((x: any) => x.failureNotice === true)
+  assert.deepEqual(held.map((x: any) => [x.job, x.streak]), [[1, 1]])
+  assert.match(String(held[0]?.text), /连续 3 次/)
+  assert.equal(jobRow(h, 1).failureNotified, true)
+  assert.equal(h.sent.length, 0, 'still quiet hours: the notice waits for the digest again')
+  h.dispose()
+})
+
+test('a notice re-queued behind a failed digest and pushed out by the cap is owed again', async (t) => {
+  const h = host(t, { quietHours: '00:00-23:59', cooldownMinutes: 0, maxTurnsPerDay: 100 }, [], (home) => oneFailedCheck(home, { nextCheckAt: Date.now() + 1_500 }))
+  ownerSays(h)
+  for (let i = 1; i <= HELD_MAX; i++) h.turn('s' + i, 'held ' + i, 'completed', 'sched-' + i)
+  const send = h.ctx.im.send
+  let finish: (r: { status: string }) => void = () => {}
+  h.ctx.im.send = () => new Promise((r) => { finish = r })
+  ownerSays(h)
+  await until('the digest is in flight', () => h.log().some((l: any) => l.event === 'digest'))
+  await until('the failed check holds its notice while the digest is away', () => h.state().held.some((x: any) => x.failureNotice === true))
+  finish({ status: 'failed' })
+  h.ctx.im.send = send
+  await until('the digest items are back', () => h.log().some((l: any) => l.event === 'digest-dropped'))
+  assert.deepEqual(h.log().filter((l: any) => l.event === 'skip' && l.reason === 'held-dropped').map((l: any) => l.job), [1])
+  assert.deepEqual([h.state().held.length, h.state().held.some((x: any) => x.failureNotice === true)], [HELD_MAX, false])
+  assert.equal(jobRow(h, 1).failureNotified, false)
   h.dispose()
 })
