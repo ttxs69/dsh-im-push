@@ -783,7 +783,8 @@ test('a check failure after the job closes count is still closed without a notic
 
 test('a job closed while checkJob is awaited writes nothing and tells nobody', async (t) => {
   const h = timerHost(t)
-  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
+  const earlier = h.now() - 60_000
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa', lastCheckAt: earlier, day: { date: '2023-11-14', checks: 2, changed: 0, failed: 0 } })
   h.deps.jobs.jobs.push(j)
   h.advance(5 * 60_000)
   writeFileSync(h.script, '#!/bin/sh\nsleep 0.3\nexit 3\n', { mode: 0o700 })
@@ -801,6 +802,8 @@ test('a job closed while checkJob is awaited writes nothing and tells nobody', a
   assert.equal(j.lastFailure, undefined)
   assert.equal(j.nextCheckAt, undefined)
   assert.equal(j.lastCheckReason, undefined)
+  assert.equal(j.lastCheckAt, earlier, 'the closed job keeps the time of its last real check')
+  assert.deepEqual(j.day, { date: '2023-11-14', checks: 2, changed: 0, failed: 0 })
   assert.equal(h.failureNotices.length, 0)
   assert.equal(h.creates.length, 0)
 })
