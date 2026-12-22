@@ -1329,3 +1329,83 @@ test('a notice re-queued behind a failed digest and pushed out by the cap is owe
   assert.equal(jobRow(h, 1).failureNotified, false)
   h.dispose()
 })
+
+for (const [limit, config] of [['daily-limit', { dailyLimit: 1 }], ['budget', { dailyInputTokens: 100 }]] as const) {
+  test(`a notice the gate skips for the ${limit} limit waits for the digest and counts as told`, async (t) => {
+    // The limit is spent while job 1's slow check runs: the tick's blocked() check has already passed, so job 2's
+    // notice is the first thing to meet the spent limit.
+    const h = host(t, { cooldownMinutes: 0, ...config }, [], (home) => {
+      const slow = landedScript(home, 1, `#!/bin/sh\ntouch ${home}/started-1\nsleep 0.7\n`)
+      writeJobs(home, [
+        row(1, { baseline: 'aaaa', check: slow, everyMinutes: 5, nextCheckAt: Date.now() + 300 }),
+        row(2, { baseline: 'aaaa', check: landedScript(home, 2, '#!/bin/sh\nexit 3\n'), everyMinutes: 5, nextCheckAt: Date.now() + 300, failures: 1, checkFailures: 1, failureStreak: 1, lastFailure: { at: Date.now() - 60_000, kind: '退出码非零' } }),
+      ], 3)
+    })
+    ownerSays(h)
+    const started = join(process.env.DSH_HOME!, 'started-1')
+    await until('job 1 starts its slow check', () => statSync(started, { throwIfNoEntry: false }) !== undefined)
+    h.turn('s1', 'spends it', 'completed', 'sched-1')
+    await until('the notice for job 2 is held', () => h.state().held.some((x: any) => x.failureNotice === true && x.job === 2))
+    const notice = h.log().find((l: any) => l.event === 'follow-notice' && l.job === 2)
+    assert.deepEqual([notice?.outcome, notice?.reason], ['hold', undefined], 'a spent limit holds the notice as quiet; it does not skip it')
+    assert.equal(h.state().held.find((x: any) => x.failureNotice === true)?.reason, 'quiet')
+    assert.equal(jobRow(h, 2).failureNotified, true, 'the notice is not lost, so the streak counts as told')
+    assert.deepEqual([h.sent.length, h.sent[0]?.text], [1, 'spends it'], 'only the turn text went out')
+    h.dispose()
+  })
+}
+
+test('a held failure notice survives the midnight rollover and goes out when quiet hours end', async (t) => {
+  // 23:59:58.500 UTC: the notice is held in the last quiet minute. Only Date is mocked; the timers still run in real
+  // time, and the quiet end and the midnight are 1.5 s away on both clocks.
+  const real = new Date()
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(real.getUTCFullYear(), real.getUTCMonth(), real.getUTCDate(), 23, 59, 58, 500) })
+  const today = new Date().toISOString().slice(0, 10)
+  const h = host(t, { quietHours: '23:59-00:00', timeZone: 'UTC', cooldownMinutes: 0 }, [], (home) => {
+    oneFailedCheck(home)
+    writeFileSync(join(home, 'im-push', 'state.json'), JSON.stringify({ version: 1, day: { date: today, count: 0, recent: [], inputTokens: 0, turns: 0, refusedStreak: 0 }, held: [], paused: { budget: [], circuit: [] }, sessions: [], boundTo: 'stub:1|user:owner', scanned: { budget: '', circuit: '' } }))
+  })
+  // The clock is frozen, so a job never falls due unless the clock moves: 23:59:59.500 is past nextCheckAt and still inside the quiet minute.
+  t.mock.timers.tick(1_000)
+  // `until` measures its deadline with Date.now(), which is frozen here: count rounds instead.
+  const rounds = async (cond: () => boolean, what: string) => {
+    for (let i = 0; i < 400 && !cond(); i++) await sleep(25)
+    assert.ok(cond(), what)
+  }
+  await rounds(() => h.state().held.some((x: any) => x.failureNotice === true), 'the notice is held in the quiet minute')
+  assert.deepEqual([h.sent.length, jobRow(h, 1).day?.failed], [0, 1])
+  t.mock.timers.tick(3_000)
+  await rounds(() => h.sent.length === 1, 'the digest goes out once the day rolled over and quiet hours ended')
+  assert.match(String(h.sent[0].text), /期间积累 1 条/)
+  assert.ok(String(h.sent[0].text).includes(noticeAfterTwo), String(h.sent[0].text))
+  const log = h.log()
+  const rollover = log.findIndex((l: any) => l.event === 'rollover')
+  const digest = log.findIndex((l: any) => l.event === 'digest')
+  assert.ok(rollover >= 0 && rollover < digest, `the rollover (${rollover}) runs before the digest (${digest})`)
+  assert.equal(jobRow(h, 1).day, undefined, 'the rollover reset the job day counters')
+  h.dispose()
+})
+
+test('a first check that fails at follow_create is kept across a reload; the next failed check notifies', async (t) => {
+  const h = host(t, { cooldownMinutes: 0 })
+  h.emit('im/stored', { chat: { key: 'stub:1|user:owner' }, sender: { id: 'owner', self: false }, key: 'm-1', text: '盯一下 CI' })
+  h.emit('session/event', { id: 's-dispatch', header: { agentPreset: 'p' } }, { type: 'turn/start', data: { turn: 1 } })
+  imTurn(h, 's-dispatch', false)
+  const args = { ...CREATE_ARGS, check: { kind: 'script', source: '#!/bin/sh\nexit 3\n' }, everyMinutes: 5 }
+  const out = await h.tools.get('follow_create')!.execute(args, { agent: { session: { id: 's-dispatch', header: { cwd: '/tmp/wd' }, readEvents: async () => [] } } })
+  assert.equal(out.ok, true, out.text)
+  const shape = (j: any) => [j.failures, j.checkFailures, j.failureStreak, j.lastFailure?.kind, j.failureNotified]
+  const kept = [1, 1, 1, '退出码非零', false]
+  assert.deepEqual(shape(jobRow(h, 1)), kept, 'the failed first check is written with the job')
+  assert.match(String(h.sent[0]?.text), /第一次检查没跑成/)
+  const home = process.env.DSH_HOME!
+  h.dispose()
+  assert.ok(apply(h.ctx, h.ctx.config))
+  assert.deepEqual(shape(jobRow(h, 1)), kept, 'the reload keeps the first failure: the next one is the second of the streak')
+  h.dispose()
+  patchJson(home, 'jobs', (doc) => { doc.jobs[0].nextCheckAt = Date.now() + 400 })
+  assert.ok(apply(h.ctx, h.ctx.config))
+  await until('the next failed check sends the notice', () => h.sent.some((s: any) => String(s.op).startsWith('follow-failed:1:')))
+  assert.match(String(h.sent.at(-1)?.text), /连续 2 次/)
+  h.dispose()
+})
