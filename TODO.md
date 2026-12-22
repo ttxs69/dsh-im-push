@@ -18,3 +18,14 @@
 - [ ] v2 生产验证：QQ 发一句自然语言建任务，核对回读、首报、命中规则的推送、「别盯了 n」（这一步已作废，2f44d86：说任意话、由模型调 follow_cancel）。前置结论：隔离宿主只能 stub，出站只在生产验。
 - [ ] follow_create 的回读直发不过 gate：静默期与熔断时的行为未定义，等 x4-final 结论。
 - [ ] 启动 tick 与 armEarly 重叠时可能记两条 follow-close（通知只发一次）。
+
+- [x] 日上限只数主动推送（0.4.1，已发版 1f7485f；69ba8fa 测试、39bd116 修复、d07880e 文档）。结果：deliver 的 requested 发送不再加 day.count（owner 开的 turn 的结尾文本、建任务的回读），门控的 send 决策带 requested，/follow 与 /help 的回答也不计；只有主动推送计 dailyLimit，冷却照常锚在发送时刻。单测 210 → 216；e2e 7b2 在 dailyLimit 12 下整场计数 3 条（场景 ③ 的推送与两条失败通知），旧规则会数 8 条。
+- [ ] r9 M1：定时 poke 的排除条件 src/index.ts:505 `!decision.requested && ` 没有测试（变异 C 存活）；补一个 requested 发送不触发额度提示的用例。
+- [ ] r9 M2：canRetry（src/index.ts:304）只看 state.day.count < config.dailyLimit 和 !inQuiet，忽略 requested/command，额度用完或静默期里失败的回复不会被重试。
+- [ ] r9 M3：回读直接发、不经过 decide()，把 requested 硬编码为 true（src/index.ts:248-251，调用方 proof 可能是 log：src/index.ts:272、src/follow.ts:526-527）；缺的门控在 0.4.1 不计数的规则下不出错。
+- [ ] r9 M4：README:88 缺「回复发出后照常作为下一条推送的冷却起点」这句（FEATURES:9 有）；建议加「回复发出去后照常作为下一条推送的冷却起点（/follow 的回答不动它）」。
+- [ ] r9 M5：src/types.ts:36 的注释过时（`/** Every attempt that reached send: confirmed, uncertain, failed and thrown. */`）。
+- [ ] r9 M6（旧有）：强制 digest 绕过日上限并且照常计数（src/index.ts:765 releaseHeld(true) → src/index.ts:366 不走 decide；canRelease src/gate.ts:85），e2e 7b 测到 push:digest:2026-12-23:6:…；README:96 可补「也不看日上限，照常计数」。
+- [ ] r9 M7（旧有）：额度用尽通知总是进 hold（src/gate.ts:65、src/index.ts:572，nextReleaseAt src/gate.ts:96，exhaustedTold src/index.ts:560），只能拼进 digest 晚到。
+- [ ] r9 M8（旧有）：额度提示早一条（src/index.ts:505 `state.day.count + 1 >= config.dailyLimit`，deliver 在 await 之前就加 src/deliver.ts:85）；改成 `state.day.count >= config.dailyLimit`。
+- [ ] owner 开的 turn 也花共用的 turn 预算（maxTurnsPerDay 12，src/index.ts:625-626）：一天 13 个 owner turn 会让检查停到零点；要不要分开算，单独决定。
