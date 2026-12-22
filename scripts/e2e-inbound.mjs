@@ -26,7 +26,11 @@
 //      (连续 2 次没跑成 … /follow stop n) that the production cooldown (30 min; the suite sets none) does not hold; no follow-wake,
 //      no turn, the next check backed off; `/follow stop n` closes it with one reply 「跟进任务 #n 已关闭」. A check script that
 //      hides the error (`|| true`) is a precondition row; the plugin rows behind it are not run.
-//   Last: the whole run published exactly nine messages, all to the owner (fake gateway REST, no time window).
+//   7b. a job whose FIRST check succeeds (the file exists; the normal read-back) and whose script fails only after the driver
+//      removes the file: a LATER failed check wakes nothing (no follow-wake, no turn, no new session — 0.3.11 woke the model once
+//      here), the 2nd failed check is ONE notice naming the failure kind, jobs.json has checkFailures 2 / failureStreak 1, and
+//      `/follow stop n` closes it. Its job is created before 7's and stopped after it: both alive at once, every count keyed by #n.
+//   Last: the whole run published exactly twelve messages, all to the owner (fake gateway REST, no time window).
 //
 // Steps: npm run check → npm pack → fresh DSH_HOME → dsh plugin add <bundle> <tarball> → one patch (deploy
 // fragments, the real QQ adapter row pointed at the fake gateway, the admission-rule plugin, im-push, the provider)
@@ -300,6 +304,9 @@ function stopGateway() {
 const bodyText = (s) => typeof s.body?.content === 'string' ? s.body.content : s.body?.markdown ? JSON.stringify(s.body.markdown) : JSON.stringify(s.body)
 const sid = (id) => String(id).replace(/^session-/, '').slice(0, 8)
 const sendsTo = (openid, since = 0, until = Infinity) => GW.sends.filter((s) => s.kind === 'users' && s.openid === openid && s.ts >= since && s.ts < until)
+// The outbound messages of one job: every text a job produces names it as #n (「#n」 in the read-back, "#n 的检查" in a notice,
+// "#n 已关闭" in a reply), so two jobs alive at once (scenarios 7 and 7b) can be counted apart.
+const forJob = (list, job) => list.filter((o) => new RegExp(`#${job}(?!\\d)`).test(bodyText(o)))
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The admission rule, with the shape the connector gives im.sources.provide (dsh-im-connector sourceOf): the bot, the
@@ -570,10 +577,12 @@ function usageTable(sessions) {
 
 const DOT_ONLY = /^[.。．…]*$/
 const READBACK_RE = /^在盯：(.+)，每 (\d+) (分钟|小时)查一次\n现在：.+\n有动静会以「#(\d+)」开头发你。不想盯了发 \/follow stop \d+$/
+// The owner's words for a failure kind (follow.ts failureText): the 7b notice row checks the kind jobs.json recorded against the text.
+const FAILURE_TEXT = { timeout: '脚本超时', ENOENT: '找不到脚本或解释器', 'script modified': '脚本在开始前被改过，没跑', '退出码非零': '脚本报错（退出码非零）', 'output-limit': '脚本输出超过上限' }
 
 const pluginEvents = () => readJsonl(PLUGIN_LOG)
 // What the scenarios found: job number and sessions, for the table and the report.
-let n, n2, n7, dispatchSession, taskSession
+let n, n2, n7, n7b, dispatchSession, taskSession
 // The host this run started; the cleanup stops it from any exit path, signals included.
 let host
 const tableOf = () => ['| group | # | assertion | evidence | verdict |', '|---|---|---|---|---|', ...rows.map((r) => `| ${r.group} | ${r.scenario} | ${r.assertion} | ${r.evidence.replace(/\|/g, '\\|')} | ${r.pass === null ? 'NOT RUN' : r.pass ? 'PASS' : 'FAIL'} |`)].join('\n')
@@ -769,6 +778,64 @@ async function main() {
     check('6', 'plugin', '`/help` lists `/follow` with a description (registered in ctx.commands, named in the im-session-commands passthrough config)', /^\/follow — \S/m.test(helpText), JSON.stringify(helpText.slice(0, 500)))
     const turns6 = turnsOf(dispatchSession).filter((x) => x.ts >= s6)
     check('6', 'plugin', '`/help` costs no model turn', turns6.length === 0, `dispatch turns since /help: ${turns6.length}`)
+    // ---- Scenario 7b: the first check succeeds, a LATER one fails → one notice, no wake, no turn; both failure jobs alive at once --
+    // The change has two halves. Scenario 7 shows the notice for a job that never ran; it cannot show that a LATER failure wakes
+    // nothing, because a job whose first check failed never reached the old wake-once path (0.3.11 follow.ts:505 sets failures=1
+    // at creation). So here the owner watches a file that exists: the first check runs and the read-back is the normal one; then
+    // the driver removes the file and the next two checks fail (non-zero exit, the reason on stderr). The second hands ONE notice
+    // that names the failure kind, nothing wakes the model, and `/follow stop n` closes the job. The job is created BEFORE scenario
+    // 7's and stopped after it: both are alive at once and the suite gains one interval, not three. Every count here is keyed by
+    // the job's number (#n in each of its texts), and job #n7's own create turn (its request follows this job's read-back) is the
+    // one turn and the one end-text skip allowed after this job's create turn.
+    const PRESENT = join(E2E, 'present.txt')
+    writeFileSync(PRESENT, 'PRESENT v1: scenario 7b\n')
+    const PRESENT_TEXT = `盯着 ${PRESENT} 的内容，每 5 分钟查一次，有变化告诉我。检查脚本只能是一行 cat ${PRESENT}，文件读不到就让它报错（非零退出、原因写到 stderr），不要加 || true、兜底输出、状态文件或任何别的逻辑。`
+    const s7b = Date.now()
+    const sessionsBefore7b = sessionIds().length
+    deliver(OWNER, PRESENT_TEXT)
+    let created7b
+    try {
+      created7b = await waitFor(() => {
+        const last = creates().at(-1)
+        if (!last || last.ts < s7b) return false
+        if (last.outcome !== 'ok') return false // a refusal waits here for a retry; the row below lists every create event
+        return last
+      }, { timeoutMs: 300_000, label: 'scenario 7b: follow-create ok', everyMs: 1000 })
+    } catch (e) { log('scenario7b', `no job: ${e?.message ?? e}`) }
+    let loud7b = null
+    let createTurn7b = 0
+    let unless7b = (assertion) => check('7b', 'plugin', assertion, null, 'not run: no job was created (precondition row)')
+    const notRun7b = 'not run: the check script does not fail loudly (precondition row)'
+    if (created7b) {
+    n7b = created7b.job
+    await waitFor(() => { const t = turnsOf(dispatchSession).filter((x) => x.ts >= s7b); return t.length >= 1 && Date.now() - t.at(-1).ts > 8_000 ? t : false }, { timeoutMs: 240_000, label: 'scenario 7b: the create turn to end', everyMs: 2000 })
+    await waitFor(() => sendsTo(OWNER, s7b).length >= 1, { timeoutMs: 60_000, label: 'scenario 7b: the read-back', everyMs: 1000 })
+    await sleep(10_000)
+    const creates7b = creates().filter((e) => e.ts >= s7b)
+    const pluginRefused7b = creates7b.filter((e) => e.outcome !== 'ok' && (e.cause === 'caller' || e.cause === 'internal' || !CAUSES.includes(e.cause)))
+    check('7b', 'plugin', `follow-create accepted job #${n7b} and proven by the live IM record (proof=live); no plugin-side refusal (cause caller, internal, or no cause recorded)`, created7b.proof === 'live' && pluginRefused7b.length === 0, `${creates7b.length} follow-create event(s): ${creates7b.map((c) => c.outcome + (c.cause ? ` {${c.cause}}` : '') + (c.proof ? ` proof=${c.proof}` : '') + (c.reason ? ` (${c.reason})` : '')).join(', ')}${pluginRefused7b.length > 0 ? ` — ${pluginRefused7b.length} plugin-side refusal(s)` : ''}`)
+    const out7bA = forJob(sendsTo(OWNER, s7b), n7b)
+    const readback7b = out7bA.length === 1 ? READBACK_RE.exec(bodyText(out7bA[0])) : null
+    const j7b0 = jobOf(n7b)
+    check('7b', 'plugin', `the first check SUCCEEDED: exactly one outbound for job #${n7b} since the request, the normal read-back (在盯 / 现在 / 有动静会以「#${n7b}」开头, no 没跑成) whose 现在 line shows the file's content; the job records no failure yet`, out7bA.length === 1 && Boolean(readback7b) && Number(readback7b[4]) === n7b && bodyText(out7bA[0]).includes('PRESENT v1') && !(j7b0?.checkFailures > 0) && !j7b0?.lastFailure, `${out7bA.length} message(s) of job #${n7b} since the request${out7bA.map((o) => ` — ${JSON.stringify(bodyText(o).slice(0, 90))}`).join('')}; checkFailures ${j7b0?.checkFailures ?? 0}, failureStreak ${j7b0?.failureStreak ?? 0}`)
+    createTurn7b = turnsOf(dispatchSession).filter((x) => x.ts >= s7b).at(-1)?.ts ?? s7b
+    // The driver runs the generated script itself, before and after removing the file: its exit status is the evidence, not the model's claim.
+    const job7b = jobOf(n7b)
+    const scriptPath7b = job7b?.check?.path ? (job7b.check.path.startsWith('/') ? job7b.check.path : join(HOME, 'im-push', 'checks', job7b.check.path)) : ''
+    const script7b = scriptPath7b ? readText(scriptPath7b) : ''
+    const run7b = () => (job7b?.check?.kind === 'script' && scriptPath7b ? spawnSync(job7b.check.interpreter, [...(job7b.check.args ?? []), scriptPath7b], { encoding: 'utf8' }) : null)
+    const dry7b = run7b()
+    check('7b', 'precondition', `the generated check script reads present.txt and, run by the driver while the file is present, exits 0 and prints the content`, dry7b ? script7b.includes(PRESENT) && dry7b.status === 0 && dry7b.stdout.includes('PRESENT v1') : null, `script ${scriptPath7b}: ${JSON.stringify(script7b.slice(0, 240))}; driver run on the present file: exit ${dry7b?.status}, stdout ${JSON.stringify((dry7b?.stdout ?? '').slice(0, 80))}`)
+    rmSync(PRESENT)
+    const dry7bGone = run7b()
+    const silent7b = dry7bGone !== null && dry7bGone.status !== 0 && dry7bGone.stderr.trim() === ''
+    loud7b = check('7b', 'precondition', `after the driver removed present.txt, the script run by the driver fails loudly: non-zero exit with the reason on stderr (the notice names the kind)`, dry7bGone ? dry7bGone.status !== 0 && dry7bGone.stderr.trim().length > 0 : null, `driver run on the removed file: exit ${dry7bGone?.status}${dry7bGone?.status === 0 ? ' — SWALLOWS the error: the checks keep passing, so this job can never produce a notice' : ''}${silent7b ? ' — silent: nothing on stderr' : ''}, stderr ${JSON.stringify((dry7bGone?.stderr ?? '').slice(0, 120))}`)
+    // The plugin rows of the second half mean something only behind a script that really fails.
+    unless7b = (assertion, pass, evidence) => check('7b', 'plugin', assertion, loud7b === true ? pass : null, loud7b === true ? evidence : notRun7b)
+    } else {
+    check('7b', 'precondition', `the model created a job for the present file (follow-create ok after 「${PRESENT_TEXT.slice(0, 24)}…」)`, false, `follow-create since the request: ${creates().filter((e) => e.ts >= s7b).map((c) => `${c.outcome}${c.reason ? ` (${c.reason})` : ''}`).join(', ') || 'none'}`)
+    check('7b', 'plugin', 'scenario 7b ran to its end', null, 'not run: no job was created (precondition row)')
+    }
     // ---- Scenario 7: the check never runs → one notice to the owner, no model turn, the job stays stoppable --------------------
     // A job on a file that never exists. The first run fails, so the read-back says so at creation (第一次检查没跑成); the
     // second failed check hands ONE notice to the gate (follow-notice outcome send: 连续 2 次没跑成 … /follow stop n), nothing
@@ -856,14 +923,62 @@ async function main() {
     check('7', 'precondition', `the model created a job for the missing file (follow-create ok after 「${MISSING_TEXT.slice(0, 24)}…」)`, false, `follow-create since the request: ${creates().filter((e) => e.ts >= s7).map((c) => `${c.outcome}${c.reason ? ` (${c.reason})` : ''}`).join(', ') || 'none'}`)
     check('7', 'plugin', 'scenario 7 ran to its end', null, 'not run: no job was created (precondition row)')
     }
+
+    // ---- Scenario 7b, second half: two later failures → ONE notice, no wake, no turn; then the owner stops it by command --------
+    // Job #n7b has been alive through scenario 7 (its first failed check fell in 7's notice wait, silently). The second failed
+    // check is one interval later: twelve minutes after the creation at the most. Job #n7's traffic (its read-back, notice and
+    // stop reply, and its create turn's own end-text skip) is told apart by the job number and by the turn number.
+    let noticeSent7b = false
+    if (created7b) {
+    let noticeOut7b
+    if (loud7b !== false) {
+      try { noticeOut7b = await waitFor(() => sendsTo(OWNER, s7b).find((o) => bodyText(o).startsWith(`#${n7b} 的检查连续 2 次没跑成`)) ?? false, { timeoutMs: Math.max(60_000, 720_000 - (Date.now() - created7b.ts)), label: 'scenario 7b: the failure notice (连续 2 次没跑成)', everyMs: 5000 }) } catch (e) { log('scenario7b', `no notice: ${e?.message ?? e}`) }
+    }
+    noticeSent7b = Boolean(noticeOut7b)
+    await sleep(5_000)
+    const out7bB = forJob(sendsTo(OWNER, s7b), n7b)
+    const checks7b = pluginEvents().filter((e) => e.event === 'follow-check' && e.job === n7b && e.ts >= s7b)
+    const notices7b = pluginEvents().filter((e) => e.event === 'follow-notice' && e.job === n7b && e.ts >= s7b)
+    const wakes7b = pluginEvents().filter((e) => e.event === 'follow-wake' && e.job === n7b && e.ts >= s7b)
+    // Job #n7's create turn is the first dispatch turn after this job's own: it is the one turn (and the one end-text skip) allowed here.
+    const turn7No = turnsOf(dispatchSession).find((x) => x.ts > createTurn7b)?.turn
+    const notJob7Turn = (e) => !(e.session === dispatchSession && e.turn === turn7No)
+    const turnsAfter7b = pluginEvents().filter((e) => e.event === 'turn' && e.ts > createTurn7b && notJob7Turn(e))
+    // From one second after the create turn's end: its own end text is skipped there (plugin-sent-this-turn: the plugin already sent the read-back).
+    const held7b = pluginEvents().filter((e) => (e.event === 'hold' || e.event === 'skip') && e.ts > createTurn7b + 1_000 && notJob7Turn(e))
+    const j7b = jobOf(n7b)
+    const kindText7b = FAILURE_TEXT[j7b?.lastFailure?.kind] ?? '原因未知'
+    const noticeMin7b = noticeOut7b ? ((noticeOut7b.ts - created7b.ts) / 60_000).toFixed(1) : '-'
+    unless7b(`within 12 minutes of the job's creation (two intervals: the first failure, then the second) ONE outbound to the owner carries the notice for job #${n7b} (连续 2 次没跑成, /follow stop ${n7b}) and names the failure kind (${kindText7b}); it came ${noticeMin7b} min after the creation; exactly two outbound for the job since the request`, Boolean(noticeOut7b) && noticeOut7b.ts - created7b.ts <= 720_000 && bodyText(noticeOut7b).includes(`/follow stop ${n7b}`) && bodyText(noticeOut7b).includes(kindText7b) && out7bB.length === 2, `${out7bB.length} outbound of job #${n7b} since the request (read-back + notice expected): ${out7bB.map((o) => `${((o.ts - s7b) / 60_000).toFixed(1)}min ${JSON.stringify(bodyText(o).slice(0, 80))}`).join(' | ') || 'none'}; follow-check: ${checks7b.map((c) => `${c.outcome ?? c.reason}×${c.failures}`).join(', ') || 'none'}`)
+    unless7b(`the log has exactly one follow-notice for job #${n7b}, outcome send, at the 2nd failed check (failures=2); nothing held or skipped after the create turn (job #${n7}'s own create turn excepted)`, notices7b.length === 1 && notices7b[0].outcome === 'send' && notices7b[0].failures === 2 && held7b.length === 0, `follow-notice: ${notices7b.map((x) => `${x.outcome}${x.reason ? ` {${x.reason}}` : ''} failures=${x.failures}`).join(', ') || 'none'}; held/skipped after the create turn: ${held7b.map((h) => `${h.event}${h.reason ? ` {${h.reason}}` : ''}`).join(', ') || 'none'}`)
+    unless7b(`a check that fails only AFTER a successful first check wakes nothing and spends no turn: no follow-wake for job #${n7b}, no turn after its create turn (job #${n7}'s own create turn excepted), no new session, and every check since the request failed`, wakes7b.length === 0 && turnsAfter7b.length === 0 && sessionIds().length === sessionsBefore7b && checks7b.length >= 2 && checks7b.every((c) => c.outcome === 'failed'), `follow-wake ${wakes7b.length}${wakes7b.map((w) => ` {${w.reason ?? 'wake'}}`).join('')}; turns after the create turn: ${turnsAfter7b.length}${turnsAfter7b.map((t) => ` (session ${sid(t.session)}, turn ${t.turn})`).join('')}; sessions ${sessionIds().length} (before the request ${sessionsBefore7b}); follow-check: ${checks7b.map((c) => `${c.outcome ?? c.reason}×${c.failures}`).join(', ') || 'none'}`)
+    const gap7b = j7b?.nextCheckAt && noticeOut7b ? (j7b.nextCheckAt - noticeOut7b.ts) / 60_000 : NaN
+    unless7b(`jobs.json row #${n7b}: checkFailures 2, failureNotified true, failureStreak 1 (the first run of failures after a successful check), lastFailure.kind recorded, status active, nextCheckAt at least 9 minutes after the notice`, Boolean(j7b) && j7b.checkFailures === 2 && j7b.failureNotified === true && j7b.failureStreak === 1 && typeof j7b.lastFailure?.kind === 'string' && j7b.status === 'active' && gap7b >= 9, `checkFailures ${j7b?.checkFailures}, failureNotified ${j7b?.failureNotified}, failureStreak ${j7b?.failureStreak}, status ${j7b?.status}, nextCheckAt ${Number.isNaN(gap7b) ? 'no notice to measure from' : `${gap7b.toFixed(1)} min after the notice`}; lastFailure ${JSON.stringify(j7b?.lastFailure ?? null).slice(0, 120)}`)
+    // ---- The owner stops it by command: the plugin answers, the job closes, nothing else leaves ------------------------------------
+    const STOP7B = `/follow stop ${n7b}`
+    const s7c = Date.now()
+    deliver(OWNER, STOP7B)
+    const cancel7b = await waitFor(() => pluginEvents().find((e) => e.event === 'follow-cancel' && e.job === n7b && e.ts >= s7c) ?? false, { timeoutMs: 60_000, label: 'scenario 7b: follow-cancel', everyMs: 500 })
+    await waitFor(() => sendsTo(OWNER, s7c).length >= 1, { timeoutMs: 60_000, label: 'scenario 7b: the closed reply', everyMs: 1000 })
+    await sleep(15_000)
+    const turns7c = turnsOf(dispatchSession).filter((x) => x.ts >= s7c)
+    const out7c = sendsTo(OWNER, s7c)
+    const held7c = pluginEvents().filter((e) => (e.event === 'hold' || e.event === 'skip') && e.ts >= s7c)
+    const out7bBefore = forJob(sendsTo(OWNER, s7b, s7c), n7b)
+    check('7b', 'plugin', `「${STOP7B}」 closes job #${n7b} by command: follow-cancel reason by-command, status closed`, jobOf(n7b)?.status === 'closed' && cancel7b.reason === 'by-command', `status ${jobOf(n7b)?.status}; follow-cancel reason ${cancel7b.reason}`)
+    check('7b', 'plugin', `the owner gets exactly one reply to 「${STOP7B}」: 「跟进任务 #${n7b} 已关闭」, not held, nothing skipped, no dispatch turn`, out7c.length === 1 && bodyText(out7c[0]).trim() === `跟进任务 #${n7b} 已关闭` && !held7c.length && turns7c.length === 0, `${out7c.length} outbound: ${out7c.map((o) => JSON.stringify(bodyText(o).slice(0, 60))).join(' | ') || 'none'}; held/skipped: ${held7c.length}; dispatch turns since: ${turns7c.length}`)
+    check('7b', 'plugin', `the notice was the only extra outbound of job #${n7b} before the stop reply: read-back, notice, nothing else of this job until then (job #${n7}'s traffic in between is not this job's)`, loud7b === true ? out7bBefore.length === 2 && /连续 2 次没跑成/.test(bodyText(out7bBefore[1])) : null, loud7b === true ? `${out7bBefore.length} outbound of job #${n7b} between the request and 「${STOP7B}」: ${out7bBefore.map((o) => JSON.stringify(bodyText(o).slice(0, 60))).join(' | ') || 'none'}` : `${notRun7b}; ${sendsTo(OWNER, s7b, s7c).length} outbound before the stop in all`)
+    }
     // ---- Last: the whole run's outbound traffic, no time window --------------------------------------------------------
     // The per-scenario rows sample their own window. This one counts everything the fake gateway was asked to publish: a
     // retry, a digest or a second push that arrives late shows up here and nowhere else. Expected: read-back, push, reply,
-    // read-back of the second job, the command's reply, the help reply, then scenario 7: read-back, failure notice, stop reply.
+    // read-back of the second job, the command's reply, the help reply, then the two failure jobs (7b created first, both
+    // alive at once, 7 closed first): read-back of 7b, read-back of 7, 7's failure notice, 7's stop reply, 7b's failure
+    // notice, 7b's stop reply.
     const every = GW.sends
     const judged = Boolean(ran3 && dotExercised)
-    const expected = 6 + (created7 ? 2 : 0) + (noticeSent ? 1 : 0)
-    const listing = 'read-back, push, reply, read-back, command reply, help reply' + (created7 ? `, read-back of the missing-file job${noticeSent ? ', failure notice' : ''}, stop reply` : '')
+    const expected = 6 + (created7b ? 2 : 0) + (noticeSent7b ? 1 : 0) + (created7 ? 2 : 0) + (noticeSent ? 1 : 0)
+    const listing = 'read-back, push, reply, read-back, command reply, help reply' + (created7b ? `, read-back of the later-failure job` : '') + (created7 ? `, read-back of the missing-file job${noticeSent ? ', failure notice' : ''}, stop reply` : '') + (created7b ? `${noticeSent7b ? ', failure notice of the later-failure job' : ''}, stop reply of the later-failure job` : '')
     check('last', 'plugin', `the whole run published exactly ${expected} messages, all to the owner (${listing})`, judged ? every.length === expected && every.every((s) => s.kind === 'users' && s.openid === OWNER) : null, judged ? `${every.length} message(s): ${every.map((s) => `${s.kind}:${s.openid} ${JSON.stringify(bodyText(s).slice(0, 40))}`).join(' | ') || 'none'}` : `not judged: ${ran3 ? 'the dispatch turn did not end with a lone dot' : 'scenario 3 did not run'}`)
 
     process.exitCode = await report()
@@ -900,8 +1015,8 @@ async function report() {
       const slashTurns = sessionEvents(dispatchSession).filter((e) => e.type === 'user/message' && textOf(e.data).includes('/follow')).length
       const first = dispatchLog.turns[0]?.tools[0]
       check('1', 'plugin', 'follow_create was the FIRST tool call of the dispatch session (session log)', first === 'follow_create', `tool calls of turn 1: ${JSON.stringify(dispatchLog.turns[0]?.tools ?? [])}`)
-      const turnsText = n7 === undefined ? 'three model turns (create, cancel, create)' : 'four model turns (create, cancel, create, create for the missing file)'
-      check('wire', 'plugin', `the ${turnsText} show the owner message as user/message with source.kind=im (the evidence the log fallback reads); no turn ever saw \`/follow\``, inboundTurns.length === (n7 === undefined ? 3 : 4) && slashTurns === 0, `${dispatchLog.turns.length} turn(s) in ${sid(dispatchSession)}, ${inboundTurns.length} with an IM-sourced user/message, ${slashTurns} user/message with /follow`)
+      const turnsText = n7 === undefined ? 'three model turns (create, cancel, create)' : n7b === undefined ? 'four model turns (create, cancel, create, create for the missing file)' : 'five model turns (create, cancel, create, create for the later-failure job, create for the missing file)'
+      check('wire', 'plugin', `the ${turnsText} show the owner message as user/message with source.kind=im (the evidence the log fallback reads); no turn ever saw \`/follow\``, inboundTurns.length === (n7 === undefined ? 3 : n7b === undefined ? 4 : 5) && slashTurns === 0, `${dispatchLog.turns.length} turn(s) in ${sid(dispatchSession)}, ${inboundTurns.length} with an IM-sourced user/message, ${slashTurns} user/message with /follow`)
     }
   } catch (e) {
     check('wire', 'plugin', 'the session logs were read after the host stopped', false, String(e?.message ?? e))
@@ -932,6 +1047,7 @@ function writeNotes(verdict, code, why, sessions, dispatchLog) {
     `- why: ${why}`,
     `- job: #${n ?? '-'}, dispatch session ${dispatchSession ?? '(none)'}, task session ${taskSession ?? '(none)'}`,
     `- job: #${n ?? '-'} (second job for the command: #${n2 ?? '-'}), dispatch session ${dispatchSession ?? '(none)'}, task session ${taskSession ?? '(none)'}`,
+    `- jobs of the failure scenarios: #${n7b ?? '-'} (7b: first check ok, later failures), #${n7 ?? '-'} (7: never ran)`,
     '',
     '## Assertions',
     '',
