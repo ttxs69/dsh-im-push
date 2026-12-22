@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { ACTIVE_MAX, REPORT_TEXT_HARD_MAX, clipReport, type FollowDeps, type ReportPush, type ReportReject, registerFollowTools, runDueChecks, startCheckTimer, type TimerDeps, describeJob, wakePrompt, NOT_INSTRUCTION, readbackText, TOLD, failureText, type FailureKind } from '../src/follow.ts'
@@ -683,6 +683,22 @@ test('a failed wake keeps the old baseline and counters so the next check tries 
   assert.equal(h.events.at(-1).level, 'error')
   assert.equal(j.failures, 1)
   assert.equal(j.nextCheckAt, h.now() + 5 * 60_000, 'next check one interval later')
+})
+
+test('a failing notice hand-off logs the error without the home path or a token in it', async (t) => {
+  const h = timerHost(t)
+  const j = h.job({ baseline: 'aaaaaaaaaaaaaaaa' })
+  h.deps.jobs.jobs.push(j)
+  writeFileSync(h.script, '#!/bin/sh\nexit 3\n', { mode: 0o700 })
+  await runDueChecks(h.deps)
+  h.deps.notifyFailure = () => {
+    throw new Error(`cannot reach ${homedir()}/.dsh/im-push/jobs.json: token=abc123 refused`)
+  }
+  j.nextCheckAt = h.now()
+  await runDueChecks(h.deps)
+  const reason = String(h.events.find((e) => e.event === 'error')?.reason)
+  assert.ok(reason.startsWith('follow-failure-notice: cannot reach'), reason)
+  assert.equal(reason.includes(homedir()) || reason.includes('abc123'), false, 'the log gets neither the home path nor the token')
 })
 
 test('consecutive script failures never wake the model: back off, tell the owner once, and tell again after a recovery', async (t) => {
