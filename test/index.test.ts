@@ -1102,9 +1102,11 @@ test('a turn that already sent the read-back drops its end text; a turn with no 
   await settle()
   assert.deepEqual([h.sent.length, events(h, 'skip').filter((l: any) => l.reason === 'plugin-sent-this-turn').length], [1, 1], 'one message: the read-back; the model\'s own last word is dropped and logged')
   // The next turn of the same session starts clean: its end text goes out.
-  imTurn(h, 's-dispatch', true)
-  h.turn('s-dispatch', '在盯 CI。')
-  await settle()
+  // One turn/start per turn, as the host emits it (ownerOpens + endTurn, not h.turn): a second turn/start after the IM message
+  // re-stamps the turn start, the owner's message is then no longer inside the turn and the text is held for the cooldown whenever the
+  // clock ticked between the two lines. The sends below land synchronously, so no fixed wait is needed.
+  ownerOpens(h, 's-dispatch', '再看一下 CI')
+  endTurn(h, 's-dispatch', '在盯 CI。')
   assert.deepEqual([h.sent.length, h.sent.at(-1)?.text], [2, '在盯 CI。'])
 })
 
