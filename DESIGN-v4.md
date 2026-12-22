@@ -1,46 +1,89 @@
 # DESIGN-v4：检查脚本失败不再唤醒任务会话
 
-基线 0.3.11（commit 59fc892）。范围：只有「检查脚本自己失败」这条路。改动面：`src/follow.ts`、`src/jobs.ts`、`src/index.ts`、单测、文档。
+基线 0.3.11（commit 59fc892）。范围：只有「检查脚本自己失败」这条路。改动面：`src/follow.ts`、`src/jobs.ts`、`src/index.ts`、`src/types.ts`（HeldItem）、单测、文档。
+
+修订 1（02592bb 之后）：三路设计审查（notes/d1-api-fit-v4.md、d2-reliability-v4.md、d3-taste-v4.md）提的 Blocker 与 Major 已并入本文。要点：通知阈值用独立 `checkFailures`，不共用会被 `failWake` 递增的 `failures`；通知用持久位 `failureNotified`，不靠 `=== 2`；通知被 gate 跳过时不置位，下次失败再试；进 held 的通知带任务号，释放时任务已恢复/关闭就丢弃；`Job.lastFailure` 进 `follow_list`，分派会话能看到失败类型；不缩窄 `PendingWake.reason`。
 
 ## 1 生产证据（2026-12-22）
 
-- 任务 7、8 的抓取脚本超时（`timeout after 30000ms`）多次。旧逻辑 `tickJob`：同一次连续失败里第一次 `script-failed` 会以 reason `script-failed` 唤醒任务会话，之后才只退避。一旦中间有一次成功（`same` 把 `failures` 清零），下一次失败又会唤醒一次。
+- 任务 7、8 的抓取脚本超时多次。旧逻辑 `tickJob`：同一次连续失败里第一次 `script-failed` 会以 reason `script-failed` 唤醒任务会话，之后才只退避。一旦中间有一次成功（`same` 把 `failures` 清零），下一次失败又会唤醒一次。
 - 任务会话的预设 `im-push-task` 只有 `follow_report` 一个工具。模型没法查脚本、没法抓网页，三次失败唤醒：任务 7 推了一条「本次会话没有可用的网页抓取/脚本执行工具」给 owner（owner 回「为什么没有工具」，重建了任务）；任务 8 两次沉默，白花 2,253 和 2,993 token，owner 什么也没收到。
 - 结论：失败时叫醒一个只有 follow_report 的模型，它除了道歉或沉默什么也做不了。这条唤醒必须删掉。
 
 ## 2 改什么
 
-### 2.1 `tickJob`：`script-failed` 一律不唤醒、不退编号以外的事
+### 2.0 `Job` 新增字段（`src/jobs.ts`）
 
-`src/follow.ts` 的 `tickJob`，在「`!outcome.changed` 或 `baseline`」分支、`exhausted` 的 close、之后：
+- `checkFailures?: number`：连续「检查脚本失败」的次数。只在 `script-failed` 时加一，任何非 `script-failed` 的检查结果（`same`、`changed`、`model`）清零。通知阈值只看它。
+- `failureNotified?: boolean`：这轮连续失败已经交给 gate 一条通知（发出或进了 held）。清零与 `checkFailures` 同时。
+- `lastFailure?: { at: number; kind: FailureKind }`：最近一次脚本失败的时间和类型，给人看（`follow_list`）。`FailureKind` 在 `src/follow.ts`，`Job` 在 `src/jobs.ts`；jobs.ts 不能反向 import follow.ts，类型可放宽为 `string` 或把 `FailureKind`/`failureText` 挪到 types/jobs（implementer 选一种，不让 jobs.ts import follow.ts，那会成环）。
+- `failures` 保持原义：检查失败 + 唤醒失败共用，驱动退避。`validateJob` 对三个新字段做形状校验（非负整数 / 布尔 / 对象）。
+- `PendingWake.reason` 不收窄：`validateJob` 用 `WAKE_REASONS = CHECK_REASONS`（jobs.ts:214-215），收窄会让旧数据里带 `script-failed` 的 pendingWake 被 `loadJobs` 整行丢掉。
 
-- 两种情况合并成一条路：`outcome.reason === 'script-failed'` 时不看 `failures`，直接 `job.failures = (job.failures ?? 0) + 1`，`job.nextCheckAt = at + backoffMs(job)`（间隔 × 2^(failures−1)，封顶 `MAX_BACKOFF_MS` 6 小时），保存，记现有 `follow-check` failed 行，return。**不调 `schedule.create`，不建 `pendingWake`。**
-- 删掉现在「首次失败唤醒任务会话」整段（`if (outcome.reason === 'script-failed' && (job.failures ?? 0) >= 1)` 和后面 wake 前 `if (outcome.reason === 'script-failed') job.failures = Math.max(...)` 的遗留）。
-- `changed`（脚本成功且输出变）与 `model` 两种唤醒不变。脚本成功（`same`/`changed`）时现有的 `job.failures = 0` 保留。
-- 顺序：先走完现有的 `exhausted(job, at)` close（count 用满、until 到期），再进 script-failed 分支。现有「`outcome.digest !== undefined` 就写 `job.baseline`」保留。
+### 2.1 `tickJob`：`script-failed` 一律不唤醒
+
+`src/follow.ts` 的 `tickJob`：先照旧走 `exhausted(job, at)` 的 close；之后**在** `if (!deps.schedule)` 与 pendingWake/schedule 分支之前，加一条独立分支：
+
+```ts
+if (outcome.reason === 'script-failed') {
+  const kind = classifyFailure(outcome.error, outcome.errorKind)
+  job.checkFailures = (job.checkFailures ?? 0) + 1
+  job.failures = (job.failures ?? 0) + 1
+  job.lastFailure = { at, kind }
+  job.nextCheckAt = at + backoffMs(job)   // 间隔 × 2^(failures−1)，封顶 MAX_BACKOFF_MS 6 小时
+  if (job.checkFailures >= FAILURE_NOTICE_AFTER && job.failureNotified !== true) {
+    job.failureNotified = true
+    deps.save()
+    try { deps.notifyFailure(job, failureNoticeText(job, kind)) } catch (e) { deps.emit({ ts: now(), event: 'error', ... }) }
+  }
+  deps.emit({ ts: now(), event: 'follow-check', job: job.n, outcome: 'failed', reason: redactShort(outcome.error ?? 'script failed'), failures: job.failures, next: job.nextCheckAt, level: 'warn' })
+  deps.save()
+  return
+}
+```
+
+- 删掉现在「首次失败唤醒任务会话」整段（`if (outcome.reason === 'script-failed' && (job.failures ?? 0) >= 1)` 约 :929-934）和 wake 前 `if (outcome.reason === 'script-failed') job.failures = Math.max(...)`（约 :976）。**不调 `schedule.create`，不建 `pendingWake`。**
+- `changed`（脚本成功且输出变）与 `model` 两种唤醒不变；它们的 `job.failures = 0`（约 :909）旁边同时 `job.checkFailures = 0; job.failureNotified = false`。注意现有那行条件是 `outcome.reason !== 'script-failed'`，保留它把 `failures` 清零。
+- 创建时第一次检查（`runFirstCheck` 之后，约 :505）：`first.run.status === 'failed'` 时 `job.failures = 1` 之外，还要 `job.checkFailures = 1`，`job.lastFailure = { at: now(), kind: first.run.failed }`。这样第一次定时检查再失败时 `checkFailures === 2` 就通知，文案「连续 2 次没跑成」与事实（创建那次 + 这一次）一致。
+- 非 `sleep` 的 tick 路径里 `outcome.changed === false`（`same`）也在这之前清零（原逻辑已清零 failures，这里同样清零两个新字段）。
 
 ### 2.2 连续第 2 次失败：插件直接告诉 owner 一条
 
-- 常量 `FAILURE_NOTICE_AFTER = 2`（`follow.ts` 或 `jobs.ts`）。`tickJob` 在 **`job.failures === FAILURE_NOTICE_AFTER`** 时调用 `deps.notifyFailure?.(job, text)`。`failures` 只在成功检查时归零，所以一条连续失败里恰好触发一次；恢复后再连续失败 2 次会再通知一次。
-- 文案由 `follow.ts` 生成，人话、不含内部术语、带编号和停法：
+- 常量 `FAILURE_NOTICE_AFTER = 2`（放 `src/jobs.ts` 或 `src/follow.ts`，被 `follow.ts` 与 `index.ts` 共用）。触发条件是 `job.checkFailures >= FAILURE_NOTICE_AFTER && job.failureNotified !== true`，不是 `=== 2`：升级上来的老任务 `checkFailures` 为空，第一次失败记 1，第二次记 2 → 通知；`failureNotified` 持久化，重载不会重复通知；`failWake` 只动 `failures`，不会把通知提前或推后。
+- `notifyFailure(job: Job, text: string): void` 在 `TimerDeps` 里是**必填**（不加 `?`），`index.ts` 的 `startCheckTimer` deps 里必须接上。
+- 文案 `failureNoticeText(job, kind)`：
   `#8 的检查连续 2 次没跑成（脚本超时），先放慢重试。想换个查法回我一句，不想盯了发 /follow stop 8。`
-  括号里用真实失败类型：超时 / 脚本报错（退出码非零）/ 找不到脚本 / 脚本被改过。现在 `CheckOutcome` 只带 `error` 字符串，`checkJob` 在失败时把 `r.kind` 丢了；给 `CheckOutcome` 加 `errorKind?: RunFailure`，由 `checkJob` 填上（`r.ok === false` 的三处、以及异常处按现有 `classifyFailure` 规则）。`tickJob` 用 `failureText(classifyFailure(outcome.error, outcome.errorKind))` 或等价映射。
-- `TimerDeps` 加 `notifyFailure?(job: Job, text: string): void`。`index.ts` 在 `startCheckTimer` 的 deps 里接上，写法照 `closeNotify`：`TurnOutcome { sessionId: 'follow-<n>', turn: 0, completed: true, text, inputTokens: 0 }`，`decide(gateInput(text, sessionId, 0, false))`；`skip` 且原因是 `daily-limit` / `budget` 时改成 `{ kind: 'hold', reason: 'quiet' }`，其余照 `dispatch(decision, outcome, undefined, job.n, { op: 'follow-failed:<n>:<at>' })`。
-- 这是系统消息，不是命中规则：**不加** `job.pushes.count`，不碰 `end.done`，不改 `job.status`，不走 `follow_report`。全局的 dailyLimit、静默期、冷却、熔断、去重仍由 gate 管。`follow-failed:` 的 op 用 `now()` 唯一化。
-- 新事件：`follow-notice`（event，job，reason: 'script-failed'，failures）。写清进 README 事件清单。
+  数字 2 用 `FAILURE_NOTICE_AFTER` 插值；括号里用 `failureText(kind)`：`脚本超时` / `找不到脚本或解释器` / `脚本在开始前被改过，没跑` / `脚本报错（退出码非零）` / 新增 `脚本输出超过上限`。
+- `CheckOutcome` 加 `errorKind?: RunFailure`；`checkJob` 在 `runScript` 失败那一处（jobs.ts:335 的 `if (!r.ok)`）填 `errorKind: r.kind`。其余 script-failed 来源没有 runner kind：`:330` 路径错、`:333` 被改过（`classifyFailure` 能从错误文本认出 ENOENT / modified），`tickJob` catch 里的异常（无 kind）。`classifyFailure(error, kind)` 加 `if (kind === 'output-limit') return 'output-limit'`（`FailureKind` 联合加 `'output-limit'`，`failureText` 加对应中文），否则 `classifyFailure('...', 'output-limit')` 会落到「退出码非零」。
+- `index.ts` 的 `notifyFailure` 写法照 `closeNotify`：
+  - `outcome: TurnOutcome = { sessionId: 'follow-<n>', turn: 0, completed: true, text, inputTokens: 0 }`；
+  - `decision = decide(gateInput(text, 'follow-<n>', 0, false))`；
+  - `skip` 且原因 `daily-limit` / `budget` → `{ kind: 'hold', reason: 'quiet' }`（照 `closeNotify`）；
+  - **`skip`（disabled、duplicate、unbound、no-chat 等任何原因）：`job.failureNotified = false; saveJobsNow()`，这次没送出去，下一次失败再走一遍 gate。** 只认 `skip` 不认 `hold`：进 held 算已交给 owner。
+  - `dispatch(d, outcome, undefined, job.n, { op: 'follow-failed:<n>:<now()>', held: { failureNotice: true } })`；
+  - 先 `emit({ ts: now(), event: 'follow-notice', job: job.n, outcome: d.kind, reason: d.kind === 'skip' ? d.reason : undefined, failures: job.checkFailures })`。
+- 通知是系统消息：**不加** `job.pushes.count`，不碰 `end.done`，不改 `job.status`，不走 `follow_report`。它走同一套 gate 与 send：静默期/冷却/熔断 hold，被 gate 放行时由 deliver 计 `day.count += 1`，所以**占当天 dailyLimit 的一个名额**；如果它是第 6 条，`blocked()==='limit'` 会让所有任务今天不再检查，到午夜 rollover 恢复（现有行为，接受）。
+- 发送失败的重试由 deliver 照旧处理（含 `:r1`、拒收熔断）；不额外处理。
 
-### 2.3 删 rule 0
+### 2.3 held 的失败通知在释放时校验（不传真话）
+
+- `HeldItem`（`src/types.ts`）加 `job?: number` 与 `failureNotice?: boolean`。`dispatch` 的 `after` 参数加 `held?: { failureNotice?: boolean }`，hold 分支 `state.held.push({ text, ts: now(), reason: decision.reason, ...(job !== undefined ? { job } : {}), ...after?.held })`。只有 `notifyFailure` 传 `held: { failureNotice: true }`，其它 hold（pushReport、exhausted、closeNotify）不带这个标记，行为不变。
+- `releaseHeld` 在 `state.held.splice(...)` 之后：把 `h.failureNotice === true` 且 `jobs.jobs` 里 `n === h.job` 的任务不再满足「`status === 'active'` 且 `(checkFailures ?? 0) >= FAILURE_NOTICE_AFTER`」的条目**丢弃**，每条记 `emit({ ts, event: 'skip', reason: 'notice-stale', job: h.job })`；剩下的才组 digest。全部被丢时直接 return（不发送，清掉 scheduleRelease）。`inFlight` 只放剩下的。
+- 场景：23:00、23:30 两次失败，通知进 held；00:30 任务恢复成功 → `checkFailures = 0` → 08:00 释放时该条被丢，不会说「连续 2 次没跑成」；没恢复则 08:00 照常随 digest 发出。midnight rollover 先 `releaseHeld()` 再检查时间，hold 跨天保留本来就成立。
+- `digestOp` 用剩下的 held 计算，不必改。
+
+### 2.4 删 rule 0
 
 没有 `script-failed` 的唤醒以后，rule 0（「检查本身坏了」）永远不会被合法引用。删干净：
 
-- `follow_report` 的 schema 描述与 `reject('rule-zero-not-failed', …)` 分支；`ReportReject` 联合类型里的 `rule-zero-not-failed`；`wakePrompt` 里的 `0. 检查本身坏了…` 一行、`script-failed` 那一支（`检查脚本失败：…`）和未再使用的 `classifyFailure(outcome.error)` 调用。
-- rule 范围改为 1..rules.length；0 或负数报现有的 `rule-range`。
-- `wakePrompt` 变成只处理 `changed` 与 `model` 两种唤醒；`PendingWake.reason` 的类型可以顺手收窄到 `'changed' | 'model'`（`CheckReason` 仍保留 `script-failed` 供 `lastCheckReason` 用）。若收窄导致旧数据兼容顾虑，可保持 `CheckReason` 不动，写进备注。
+- `follow_report` 的 schema 描述与 `reject('rule-zero-not-failed', …)` 分支；`ReportReject` 联合类型里的 `rule-zero-not-failed`；`wakePrompt` 里的 `0. 检查本身坏了…` 一行、`script-failed` 那一支（`检查脚本失败：…`）和未再使用的 `classifyFailure(outcome.error)` 调用。所有用户可见字符串：`follow.ts:565` 的 `脚本失败填 0`、`:572` 的 `0 到 N` 改成 1..N；`:580,:616,:617` 的 guard 变无条件。
+- rule 范围 1..rules.length；0 或负数报现有 `rule-range`。
+- `PendingWake.reason` 不收窄（见 2.0）。
 
-### 2.4 失败后的处理回到分派会话
+### 2.5 失败后的处理回到分派会话
 
 - 不新开自动唤醒，不加新工具，不放宽 `caller` 证明。owner 看到 2.2 的通知后回一句（例如「换个查法」），这条入站消息走现有 dsh-im → 分派会话 `im-push`；它有你原话的上下文，有 `follow_list` / `follow_cancel` / `follow_create`，可以决定重写一个新任务（`follow_create` 支持 replaces）还是关掉。
-- 分派会话没有 bash / 网页工具，诊断不了超时；所以不让它自动被叫醒来猜。通知文案里「想换个查法回我一句」就是这个入口。
+- 分派会话没有 bash / 网页工具，诊断不了超时本身；所以只把**事实**给它：`describeJob`（`src/follow.ts:758-773`）里 `checkFailures > 0` 时显示 `已连续失败 <checkFailures> 次检查（<failureText(kind)>，上次 <本地时间>）`，`lastFailure` 为空时只说次数；`checkFailures` 为 0 而 `failures > 0`（唤醒失败）保留现有 `已连续失败 N 次`。它调 `follow_list` 就能看到「检查连续失败 2 次（脚本超时，12-22 18:18）」，据此决定换数据源还是关掉。
 
 ## 3 不做
 
@@ -51,18 +94,20 @@
 
 ## 4 验收
 
-- 单测（`test/follow.test.ts` 的 timerHost、`test/jobs.test.ts`）：
-  1. 脚本失败第 1 次：`creates.length === 0`，`failures === 1`，`nextCheckAt === at + interval`，无通知；
-  2. 第 2 次：`failures === 2`，`nextCheckAt === at + 2×interval`，`notifyFailure` 被调一次，文案含 `#1`、失败类型、`/follow stop 1`；第 3、4… 次不再通知，退避翻倍到 6 小时封顶；
-  3. 成功后 `failures === 0`；再连续失败 2 次又通知一次；成功后的变化照旧唤醒；
-  4. `exhausted`（count 用满 / until 到期）仍先 close，不通知失败；
-  5. `follow_report` 的 rule 0 被拒为 `rule-range`；`wakePrompt` 不含「检查本身坏了」；
-  6. `index.test.ts`：`notifyFailure` 路径经 gate 发出带 op `follow-failed:` 的消息，不加 job.pushes，不触发 pause；静默期时 hold 进 digest。
-- 隔离宿主 e2e（`npm run e2e:inbound`，约 13 分钟）：现有 6 个场景全过；新增场景证明真实宿主里脚本失败两次后任务会话零轮、owner 收到一条通知。若加场景代价过大，至少跑现有 e2e 证明没回归，并单独用单测覆盖失败路径。
+- 单测（`test/follow.test.ts` 的 timerHost、`test/index.test.ts`、`test/jobs.test.ts`）；**现有断言旧行为的测试要改写**（follow.test.ts:681-710、:435-444、:575-579；index.test.ts:421-431、:577-580；jobs.test.ts:168-169）：
+  1. 脚本失败第 1 次：`creates.length === 0`（不建 schedule、无 pendingWake），`failures === 1`，`checkFailures === 1`，`nextCheckAt === at + interval`，`notifyFailure` 没被调；`lastFailure.kind === 'timeout'`（超时场景）。
+  2. 第 2 次：`failures === 2`，`nextCheckAt === at + 2×interval`，`notifyFailure` 调一次，文案含 `#1`、`脚本超时`、`连续 2 次`、`/follow stop 1`，`failureNotified === true`；第 3、4 次不再通知，退避翻倍到 6 小时封顶。
+  3. 成功后 `failures === 0`、`checkFailures === 0`、`failureNotified` 清除；再连续失败 2 次又通知一次；成功后的变化照旧唤醒。
+  4. `failWake` 使 `failures` 变 1 后紧接一次 `script-failed`：`failures=2` 但 `checkFailures=1` → 不通知。
+  5. `exhausted`（count 用满 / until 到期）仍先 close，不通知失败。
+  6. `follow_report` 的 rule 0 被拒为 `rule-range`；`wakePrompt` 不含「检查本身坏了」；`follow_list` 在失败时含类型与时间。
+  7. `index.test.ts`：`notifyFailure` 经 gate 发出带 op `follow-failed:` 的消息，不加 job.pushes，不触发 pause；静默期 → 进 held 带 `job` 与 `failureNotice`，08:00 释放时任务仍失败则 digest 含它；释放前成功则被丢、记 `notice-stale`、不发；`duplicate`/`unbound` skip → `failureNotified` 被清，下次失败再试。
+  8. 创建时首检失败 → `checkFailures=1`；下一次定时失败即通知。
+- 隔离宿主 e2e（`npm run e2e:inbound`，约 13 分钟）：现有 6 个场景必须全过（证明没回归）。失败路径靠单测 + `timerHost` 伪时钟；e2e 不加新场景（每次 tick 60s、最小间隔 5 分钟，等两次失败要改 jobs.json，不值）。
 - 生产：发版 0.4.0，部署，热重载后看 loaded；无脚本失败任务时不产生任何新消息。
 
 ## 5 未验证 / 留给后续
 
-- 生产上没有下一次真实失败可等；失败路径靠单测与隔离宿主。
-- `follow_list` 仍只在有失败计数时显示「已连续失败 n 次」，不带失败原因原文；需要时再加。
+- 生产上没有下一次真实失败可等；失败路径靠单测与伪时钟集成测试。
 - 升级瞬间可能残留一条旧版发出的 `script-failed` 唤醒（≤15 分钟 TTL）：模型引用 rule 0 会被拒为 `rule-range`，随后按 failed wake 退避。不专门兼容。
+- `backoffMs` 对 `everyMinutes > 360` 的任务，第一次失败就把间隔从 >6h 降到 6h 封顶（现有行为，未改）。
