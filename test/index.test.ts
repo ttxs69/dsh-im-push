@@ -1157,6 +1157,21 @@ test('a failed check streak tells the owner through the gate without counting a 
   h.dispose()
 })
 
+test('a failure notice does not wait for the cooldown: a push confirmed shortly before it does not hold it', async (t) => {
+  // cooldownMinutes stays at its default of 30, so the gate compares lastConfirmedAt with a 30 minute window however recent it is.
+  const h = host(t, {}, [], oneFailedCheck)
+  ownerSays(h)
+  h.turn('s1', '刚推过一条')
+  await until('the turn text is confirmed and anchors the cooldown', () => h.state().day.lastConfirmedAt !== undefined)
+  await until('the second failed check sends the notice', () => h.sent.some((s: any) => String(s.op).startsWith('follow-failed:1:')))
+  assert.equal(h.sent.at(-1)?.text, noticeAfterTwo)
+  assert.ok(h.log().some((l: any) => l.event === 'follow-notice' && l.job === 1 && l.outcome === 'send'), 'no hold: the notice is not subject to the cooldown')
+  assert.equal(h.log().some((l: any) => l.event === 'hold' && l.job === 1), false)
+  assert.equal(h.state().held.some((x: any) => x.failureNotice === true), false)
+  assert.deepEqual([h.state().day.count, h.state().day.lastConfirmedAt !== undefined], [2, true], 'the notice takes a daily slot like any push and moves the cooldown anchor')
+  h.dispose()
+})
+
 test('a notice inside quiet hours is held; once the window ends the digest carries it', async (t) => {
   const h = host(t, { quietHours: '00:00-23:59', cooldownMinutes: 0 }, [], oneFailedCheck)
   ownerSays(h)
