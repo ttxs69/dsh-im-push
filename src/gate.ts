@@ -19,8 +19,8 @@ export interface GateInput {
    *  quiet hours and the daily limit (all meant for unsolicited pushes) neither hold nor drop it. The circuit still does.
    *  Not for a follow job's hit: the owner did not just write, so it keeps the quiet-hours hold and the daily limit. */
   requested?: boolean
-  /** A notice the plugin owes the owner without being asked (the day's budget ran out with jobs still active): the cooldown
-   *  does not hold it; quiet hours and the daily limit still do, since the owner did not just write. */
+  /** A notice the plugin owes the owner without being asked (the day's budget ran out with jobs still active; a job's checks keep
+   *  failing): the cooldown does not hold it; quiet hours and the daily limit still do, since the owner did not just write. */
   cooldownFree?: boolean
   /** The answer to an owner command: the same text twice in a minute is two answers, not a duplicate push. */
   command?: boolean

@@ -589,7 +589,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   /** A job's check failed FAILURE_NOTICE_AFTER times in a row: tell the owner once per streak, through the normal gate and send chain. */
   const notifyFailure = (job: Job, text: string): void => {
     const outcome: TurnOutcome = { sessionId: `follow-${job.n}`, turn: 0, completed: true, text, inputTokens: 0 }
-    const decision = decide(gateInput(text, `follow-${job.n}`, 0, false))
+    // The cooldown does not hold the notice: the job is already broken, nothing else of it will arrive, and it is once per streak (the read-back at creation would otherwise delay it by the whole cooldown).
+    const decision = decide({ ...gateInput(text, `follow-${job.n}`, 0, false), cooldownFree: true })
     // When the day's quota is gone the notice waits in the digest instead of being dropped.
     const d: Decision = decision.kind === 'skip' && (decision.reason === 'daily-limit' || decision.reason === 'budget') ? { kind: 'hold', reason: 'quiet' } : decision
     // A skip that is not turned into a hold did not reach the owner: the next failed check tries the gate again.
