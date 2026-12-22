@@ -125,3 +125,15 @@
 - 0.3.10（3e8c305、4eb894c）：follow-create 的失败事件带 `cause`（caller / internal 归插件，input / limit / budget 归模型），e2e 按字段判类而非 reason 文案前缀。为什么：r4-e2e-class 的 B1/M1/M2——script-syntax 不在任一桶、插件侧 failed 被当模型侧、文案一改判类就翻。生产 00:18:54 loaded、task-preset ok。
 - 00:36 e2e 用 0.3.10 复跑（3e8c305 的 cause 判类，750.3s，exit 0，25 行全 PASS，notes/e2-inbound-cause.md）。回到 0.3.10 时是第一次没有模型波动也没有改测试的纯绿。
 - 00:38 r5-cause-fix 审查 3e8c305：approve，无 Blocker。采纳的 Major/Minor 进 0.3.11（95c68bd、3df8b83，189 测试）：failed() 的 cause 默认值改 internal（漏写时算插件侧，宁严不宽）；主动列表满（ACTIVE_MAX）的拒绝记 limit；非 ArgError 的意外异常在重新抛出前记一条 internal 的 follow-create failed error 事件；README 事件清单补 cause 与 script-syntax。生产 00:38:05 loaded、task-preset ok。未采纳：e2e 在 job 建好后的模型侧拒绝仍可能超时算 plugin FAIL（同样会被 precondition 行先标出）。
+
+## 2026-12-23 DESIGN-v4：检查脚本失败不再唤醒任务会话
+
+- 设计（DESIGN-v4.md，e0ed71c、24a6315）。为什么：2026-12-22 生产任务 7、8 的抓取脚本连续超时。旧的 tickJob 在每段连续失败的第一次 script-failed 就唤醒任务会话；任务预设只有 follow_report，模型查不了超时本身，任务 7 推了一条道歉，任务 8 两次沉默，白花 2,253 和 2,993 token。决定：脚本失败一律不唤醒，按 failures 退避（间隔 ×2^k，上限 6 小时）；新增 checkFailures 只数连续的脚本失败（failWake 也会把 failures 加一，不能共用）、failureNotified（这段连续失败已把通知交给门控）、failureStreak（段号，只增不清）、lastFailure { at, kind }；连续 2 次失败起每段发一条插件自己写的通知，走同一道门控和发送链，占当天额度的一条、不占任务自己的 2 条；daily-limit 与 budget 的跳过转成 hold，其它跳过清回 failureNotified 下次再试；队列里的通知发出前核对任务 active、checkFailures ≥ 2、failureStreak 未变，否则丢并记 skip notice-stale；rule 0 删除，范围改为 1..rules.length。三路设计审查（notes/d1-api-fit-v4.md、d2-reliability-v4.md、d3-taste-v4.md）的 Blocker 与 Major 已并入。
+- 实现（379fa99，0.4.0 待发版）。审查 r6-state-v4impl（notes/r6-state-v4impl.md，Blocker 0、Major 1）后修 A–F，单测 201 → 209：
+  - A M-1：合并队列满时丢掉的最旧一条若是失败通知，failureNotified 一直是 true，这段连续失败再也不通知。新增 evictHeld（src/index.ts）给 dispatch 的 hold 分支和合并发送失败放回后的截断共用，被丢的是 failureNotice 且任务的 failureStreak 等于它的 streak 时清回 false 并立即保存；held-dropped 事件记被丢那条的 job（dropped.job ?? job）。放回后的截断仍丢最新的几条，选择没改。
+  - B：tickJob 把 lastCheckAt 写在 await checkJob 之前、status 守卫之前，检查中途被 /follow stop 关掉的任务会带上这次时间。挪到守卫之后，静默期分支照旧写。
+  - C：upgradeJob 没给旧行补 checkFailures，升级后第一次失败算第 1 次，通知要再等一次退避（最长 6 小时）。现在 failures > 0 的行补 checkFailures=1、failureStreak=1。
+  - D：notifyFailure 抛错的 catch 只过 redactShort，异常里的路径和短 token 会进日志。改为先 scrubReport 再 redactShort。
+  - E：describeJob 把 jobs.json 里的自由字符串 lastFailure.kind 交给 failureText，默认分支原样回显给 owner。未知 kind 固定显示「原因未知」。
+  - F 补测：daily-limit 与 budget 的跳过转成 hold 且不清 failureNotified；23:59 入队列的通知过零点后在静默期结束发出（只 mock Date，定时器走真实时间）；follow_create 首次检查失败的字段跨 dispose → apply 保留，下一次失败即通知；两个变异（去掉 hold 转换、把当前段当旧段）都被新测试杀死。
+  - 没改的 base 问题：apply 时不调 scheduleRelease，重载后队列里的内容要等一轮、一条消息或零点才发出；state.ts normalize 的注释说加载时会裁 held，实际不裁；dispose 之后挤掉通知清回的 false 不落盘（saveJobsNow 空操作，与其它清回一样）。rule 0 的字样只剩 DESIGN-v2（历史设计）和本文件 0.3.1 的旧条目，不改历史。

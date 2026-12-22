@@ -47,7 +47,7 @@ owner 在聊天里说「盯着 X，有结果告诉我」，分派会话用 `foll
 
 脚本无 shell 运行，环境变量只有 `PATH`、`HOME`、`LANG`，其余一概不继承（没有 API key、没有 DSH 的变量）。脚本里跑 git 时，插件用 `GIT_CONFIG_*` 钉住会执行命令的配置项（`core.sshCommand`、`core.gitProxy`、`credential.helper`、`core.askPass`、`gpg.program` 等），再用环境变量 `GIT_ALLOW_PROTOCOL=file:http:https:ssh` 封掉 `git://`、`ext::` 这类会触发它们的传输，`GIT_SSH_COMMAND=/usr/bin/ssh`——仓库自己的 `.git/config` 对 `core.gitProxy` 这类项先于命令级配置生效，只靠配置项钉不住。钉不住的还有仓库自己 `.git/config` 里的 `diff.external`、`remote.*.uploadpack`、`alias.*`：脚本在不受信任的仓库里跑相应的 git 子命令时它们照样执行命令，所以检查脚本只在自己写的仓库里跑 git。注意反向的一条：有写文件工具的会话可以往 `checks/` 里写脚本，脚本以宿主用户身份执行，所以这个目录只给自己信任的会话用，不要把它开放给不信任的会话或群。
 
-到点先跑脚本：输出（stdout+stderr 的 sha-256 前 16 位）没变只推进下一次检查时间，不打扰；变了或脚本失败才唤醒任务的会话叫模型判断，值得说才推（过门控，带 operationId，记事件），推送以「#n 」开头，不带规则后缀（命中的规则编号只记在日志 follow-report 的 op 里）：「#3 CI 连续红了 3 次」；`count` 型只数命中规则（rule ≥ 1）的推送；推送成功后工具替模型结束本轮，模型不用再回「。」；model 型每次到点都叫模型。脚本连续失败只唤醒一次，之后按 2 倍指数退避（上限 6 小时）且不唤醒，成功一次清零。唤醒发出去 15 分钟会话还没轮到，就当作没醒：不计失败、不退避，下一次检查到点再试。任务自己结束时说原因：`result` 型就是命中那条推送；`count` 型推「#3 已推满 5 次，停止盯：<watch>」；`until` 型推「#3 到了 12/25，停止盯：<watch>」。owner 想停、说做完了、说结果没用，怎么说都行（「都取消吧」「不想盯了」「#2 没用」），插件不认词：每条 owner 消息都进分派会话，由模型调 `follow_cancel`（`n` 或 `all: true`，`feedback: done | useless` 记到任务行上）再回一句。插件自己只保证工具答得对：编号不存在回「没有 #n」，已关闭回「#n 已经关闭」，任务已汇报后带 feedback 只记反馈不重复关。回读末句是「不想盯了直接说」，插件不承诺任何「回某个词立刻停」的词：用自然语言说，任务只在分派会话的模型调了 `follow_cancel` 时才停；模型只回话没调工具，任务照跑，owner 想确认就用 `/follow list` 查。想不花一轮就停，用下面的命令。一轮里最多建 3 个任务，超过工具拒「本轮建的跟进任务已到上限」，下一轮再建。`follow_list` 用 owner 看得懂的中文列出进行中的任务和最近 3 条已结束的（盯着什么、多久查一次、下次什么时候、会推什么、今天推了几条），计时器只在停了的时候才提。
+到点先跑脚本：输出（stdout+stderr 的 sha-256 前 16 位）没变只推进下一次检查时间，不打扰；变了才唤醒任务的会话叫模型判断，值得说才推（过门控，带 operationId，记事件），推送以「#n 」开头，不带规则后缀（命中的规则编号只记在日志 follow-report 的 op 里）：「#3 CI 连续红了 3 次」；`count` 型只数命中规则（rule ≥ 1）的推送；推送成功后工具替模型结束本轮，模型不用再回「。」；model 型每次到点都叫模型。脚本失败不叫模型，下一次检查按 2 倍指数退避（上限 6 小时），成功一次清零。连续 2 次失败起，插件用自己的话给 owner 发一条通知，每段连续失败只发一条：「#8 的检查连续 2 次没跑成（脚本超时），先放慢重试。想换个查法回我一句，不想盯了发 /follow stop 8。」通知走同一道门控和发送链，占当天推送额度的一条，不占任务自己的 2 条；静默期、冷却或当天额度用完时进合并队列。被门控跳过的通知不发，下一次失败再试。队列里的通知到发出时任务已恢复或已关闭就丢，记 skip 行 reason=notice-stale。合并队列满 25 条时被挤掉的通知同样在下一次失败时重发。唤醒发出去 15 分钟会话还没轮到，就当作没醒：不计失败、不退避，下一次检查到点再试。任务自己结束时说原因：`result` 型就是命中那条推送；`count` 型推「#3 已推满 5 次，停止盯：<watch>」；`until` 型推「#3 到了 12/25，停止盯：<watch>」。owner 想停、说做完了、说结果没用，怎么说都行（「都取消吧」「不想盯了」「#2 没用」），插件不认词：每条 owner 消息都进分派会话，由模型调 `follow_cancel`（`n` 或 `all: true`，`feedback: done | useless` 记到任务行上）再回一句。插件自己只保证工具答得对：编号不存在回「没有 #n」，已关闭回「#n 已经关闭」，任务已汇报后带 feedback 只记反馈不重复关。回读末句是「不想盯了直接说」，插件不承诺任何「回某个词立刻停」的词：用自然语言说，任务只在分派会话的模型调了 `follow_cancel` 时才停；模型只回话没调工具，任务照跑，owner 想确认就用 `/follow list` 查。想不花一轮就停，用下面的命令。一轮里最多建 3 个任务，超过工具拒「本轮建的跟进任务已到上限」，下一轮再建。`follow_list` 用 owner 看得懂的中文列出进行中的任务和最近 3 条已结束的（盯着什么、多久查一次、下次什么时候、会推什么、今天推了几条），计时器只在停了的时候才提。
 
 ## 命令（不叫模型）
 
@@ -99,9 +99,9 @@ owner 私聊里以 `/follow` 开头的消息由插件直接处理，不进分派
 
 ## 文件
 
-- `$DSH_HOME/logs/im-push.jsonl`：每行一个事件，`ts` 是 epoch 毫秒。loaded / turn / send / result / retry / circuit / hold（reason=quiet|cooldown|circuit）/ digest / digest-dropped / truncated / budget / pause / resume / rollover / skip / hint / error；跟进任务：follow-create（ok|failed|script-syntax；failed 与 script-syntax 带 cause: caller|internal|input|limit|budget——前两者是插件要负责的，后三者是模型的调用或被配置的额度；ok 时带 proof: live|log：证明 owner 的证据是本实例亲眼看到的入站消息，还是回读会话日志）/ follow-drop（加载时丢弃的非法行）/ follow-check（baseline|changed|same|script-failed|model|skipped:budget|skipped:circuit|failed）/ follow-wake（ok|failed|held）/ follow-report / follow-close / follow-cancel。不含正文、openid、chat key。
+- `$DSH_HOME/logs/im-push.jsonl`：每行一个事件，`ts` 是 epoch 毫秒。loaded / turn / send / result / retry / circuit / hold（reason=quiet|cooldown|circuit）/ digest / digest-dropped / truncated / budget / pause / resume / rollover / skip / hint / error；跟进任务：follow-create（ok|failed|script-syntax；failed 与 script-syntax 带 cause: caller|internal|input|limit|budget——前两者是插件要负责的，后三者是模型的调用或被配置的额度；ok 时带 proof: live|log：证明 owner 的证据是本实例亲眼看到的入站消息，还是回读会话日志）/ follow-drop（加载时丢弃的非法行）/ follow-check（outcome=failed 带 reason、failures、next；reason=skipped:budget|circuit|limit；零点 rollover 时每个任务一行 reason=day …）/ follow-wake（ok|failed|held）/ follow-report / follow-close / follow-cancel / follow-notice（job、outcome=send|hold|skip、failures；skip 带 reason）。skip 的 reason=notice-stale 是队列里的失败通知在发出前被丢，任务已恢复或已关闭；held-dropped 是合并队列满 25 条挤掉的条目，job 与 ts_of 指向被挤掉的那条。不含正文、openid、chat key。
 - `$DSH_HOME/im-push/state.json`（0600，目录 0700）：当天计数、最近 10 条、held、boundTo、circuitOpenAt、paused 任务 id、holder pid。损坏或被另一个活着的进程持有时拒绝加载并记 error，不猜预算。
-- `$DSH_HOME/im-push/jobs.json`（0600）：跟进任务表。每个任务带：编号、状态（active / reported / closed）、origin（聊天 key、owner 那条消息的 key、时间、正文前 500 字）、watch、check（脚本路径和 args，或 model 型的问题）、everyMinutes、end、脚本输出基线、下次检查时间、任务会话 id、schedule id、连续失败次数、结果和反馈的时间与消息 key。不含 openid。
+- `$DSH_HOME/im-push/jobs.json`（0600）：跟进任务表。每个任务带：编号、状态（active / reported / closed）、origin（聊天 key、owner 那条消息的 key、时间、正文前 500 字）、watch、check（脚本路径和 args，或 model 型的问题）、everyMinutes、end、脚本输出基线、下次检查时间、任务会话 id、schedule id、连续失败次数 failures、连续脚本失败次数 checkFailures、failureNotified（这段连续失败已把通知交给门控）、failureStreak、最近一次脚本失败的时间与类型 lastFailure、结果和反馈的时间与消息 key。不含 openid。
 - `$DSH_HOME/im-push/checks/`（0700）：检查脚本。
 
 ## 宿主侧留存
@@ -125,6 +125,7 @@ cat ~/.dsh/im-push/state.json | jq '{day, held: (.held|length), circuitOpenAt, p
 | 该来的没来 | turn 行的 reason（当天 token 与 turn 数）；pause 行（任务被暂停） |
 | 发了但 QQ 没收到 | result 行 outcome：failed:refused（用户关了主动消息）/ failed:too-long / uncertain |
 | 一直合并不发 | hold 行的 reason；digest-dropped 表示发失败已放回 |
+| 任务一直没动静 | follow-check 行 outcome=failed 的 failures 与 next；follow-notice 行看通知发了、进了队列还是被跳过（skip 的 reason）；`/follow list` 的「已连续失败 n 次检查」 |
 
 ## 验证
 
