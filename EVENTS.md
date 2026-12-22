@@ -137,3 +137,4 @@
   - E：describeJob 把 jobs.json 里的自由字符串 lastFailure.kind 交给 failureText，默认分支原样回显给 owner。未知 kind 固定显示「原因未知」。
   - F 补测：daily-limit 与 budget 的跳过转成 hold 且不清 failureNotified；23:59 入队列的通知过零点后在静默期结束发出（只 mock Date，定时器走真实时间）；follow_create 首次检查失败的字段跨 dispose → apply 保留，下一次失败即通知；两个变异（去掉 hold 转换、把当前段当旧段）都被新测试杀死。
   - 没改的 base 问题：apply 时不调 scheduleRelease，重载后队列里的内容要等一轮、一条消息或零点才发出；state.ts normalize 的注释说加载时会裁 held，实际不裁；dispose 之后挤掉通知清回的 false 不落盘（saveJobsNow 空操作，与其它清回一样）。rule 0 的字样只剩 DESIGN-v2（历史设计）和本文件 0.3.1 的旧条目，不改历史。
+  - 冷却（e2e 发现）：通知被 30 分钟冷却压住，因为建任务的回读给 lastConfirmedAt 锚了点，5 到 15 分钟间隔的任务要等冷却结束才拿到通知。改成 cooldownFree（与预算耗尽通知同一路径）：任务已经坏了，它不会有别的消息，通知一段只发一条，等待没有意义。静默期、日上限、预算、去重、熔断照常。单测 209 → 210。

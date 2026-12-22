@@ -1,5 +1,5 @@
 # PROGRESS
-- 2026-12-23：DESIGN-v4 实现与审查修复，0.4.0（待发版）。检查脚本失败不再唤醒任务会话，连续 2 次失败起每段连续失败发一条通知给 owner，走同一道门控；修 r6 审查的 M-1（队列满挤掉通知后这段失败再也不通知）、m-1 到 m-3 和隐私、honesty 两条，单测 201 → 209。为什么：生产任务 7、8 的脚本连续超时，唤醒只换来道歉或沉默，白花 2,253 和 2,993 token。提交与细节见 EVENTS 同日。
+- 2026-12-23：DESIGN-v4 实现与审查修复，0.4.0（待发版）。检查脚本失败不再唤醒任务会话，连续 2 次失败起每段连续失败发一条通知给 owner，走同一道门控，不受冷却压制（e2e 发现建任务的回读锚住冷却，通知要等 30 分钟）；修 r6 审查的 M-1（队列满挤掉通知后这段失败再也不通知）、m-1 到 m-3 和隐私、honesty 两条，单测 201 → 210。为什么：生产任务 7、8 的脚本连续超时，唤醒只换来道歉或沉默，白花 2,253 和 2,993 token。提交与细节见 EVENTS 同日。
 - 2026-12-22：0.3.10 的 cause 判类 e2e 25 pass / 0 fail exit 0（notes/e2-inbound-cause.md）；0.3.11（95c68bd）按 r5 审查把 failed 默认 cause 改 internal、ACTIVE_MAX 记 limit、非 ArgError 异常记 internal 事件，189 测试，生产 00:38:05 loaded。
 - 2026-12-22：e2e 的判定改按 cause 字段（0.3.10，3e8c305、4eb894c）。help5（0787ebb）25 pass / 0 fail exit 0（notes/e2-inbound-help5.md）：建任务只回一条、空输出不唤醒、变化推 #1、自然语言关闭、/follow stop all 零轮、/help 含 /follow 且零轮、非 owner 建不了。
 

@@ -66,7 +66,7 @@ if (outcome.reason === 'script-failed') {
   - **`skip`（disabled、duplicate、unbound、no-chat 等任何原因）：`job.failureNotified = false; saveJobsNow()`，这次没送出去，下一次失败再走一遍 gate。** 只认 `skip` 不认 `hold`：进 held 算已交给 owner。
   - `dispatch(d, outcome, undefined, job.n, { op: 'follow-failed:<n>:<now()>', held: { failureNotice: true, streak: job.failureStreak } })`；
   - 先 `emit({ ts: now(), event: 'follow-notice', job: job.n, outcome: d.kind, reason: d.kind === 'skip' ? d.reason : undefined, failures: job.checkFailures })`。
-- 通知是系统消息：**不加** `job.pushes.count`，不碰 `end.done`，不改 `job.status`，不走 `follow_report`。它走同一套 gate 与 send：静默期/冷却/熔断 hold，被 gate 放行时由 deliver 计 `day.count += 1`，所以**占当天 dailyLimit 的一个名额**；如果它是第 6 条，`blocked()==='limit'` 会让所有任务今天不再检查，到午夜 rollover 恢复（现有行为，接受）。
+- 通知是系统消息：**不加** `job.pushes.count`，不碰 `end.done`，不改 `job.status`，不走 `follow_report`。它走同一套 gate 与 send：静默期/熔断 hold，冷却不 hold（通知带 `cooldownFree: true`，与预算耗尽通知同一路径：建任务的回读给 `lastConfirmedAt` 锚了点，5 到 15 分钟间隔的任务要等 30 分钟冷却结束才拿到通知；任务已经坏了，它不会有别的消息，通知一段只发一条，冷却防刷屏的理由对它不成立），被 gate 放行时由 deliver 计 `day.count += 1`，所以**占当天 dailyLimit 的一个名额**；如果它是第 6 条，`blocked()==='limit'` 会让所有任务今天不再检查，到午夜 rollover 恢复（现有行为，接受）。
 - 发送失败的重试由 deliver 照旧处理（含 `:r1`、拒收熔断）；不额外处理。
 
 ### 2.3 held 的失败通知在释放时校验（不传真话）
