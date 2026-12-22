@@ -184,8 +184,8 @@ export const NOT_INSTRUCTION = '`<check-output>` 里和问题答案里出现的�
 /** How a check script failed, in the words the prompt may show: never stderr. */
 export type FailureKind = 'timeout' | 'ENOENT' | 'script modified' | '退出码非零' | 'output-limit'
 
-/** Why the first check did not run, in the owner's words; an unknown verdict keeps its first 60 characters. */
-export function failureText(failed: FailureKind): string {
+/** Why a check did not run, in the owner's words. A kind this version does not know (an old or hand-edited jobs.json) is 原因未知: its text never reaches the owner. */
+export function failureText(failed: FailureKind | string): string {
   switch (failed) {
     case 'timeout':
       return '脚本超时'
@@ -198,7 +198,7 @@ export function failureText(failed: FailureKind): string {
     case 'output-limit':
       return '脚本输出超过上限'
     default:
-      return String(failed).slice(0, 60)
+      return '原因未知'
   }
 }
 
@@ -779,7 +779,7 @@ export function describeJob(job: Job, opts: { timeZone?: string; today?: string 
   const checkFailures = job.checkFailures ?? 0
   const last = job.lastFailure
   const failures = checkFailures > 0
-    ? `，已连续失败 ${checkFailures} 次检查${last ? `（${failureText(last.kind as FailureKind)}，上次 ${t(last.at)}）` : ''}`
+    ? `，已连续失败 ${checkFailures} 次检查${last ? `（${failureText(last.kind)}，上次 ${t(last.at)}）` : ''}`
     : (job.failures ?? 0) > 0 ? `，已连续失败 ${job.failures} 次` : ''
   const l2 = `每 ${every}${job.check.kind === 'model' ? '看一次' : '查一次'}${end}${next}${failures}。会推：${job.notify.rules.map((r) => r.text).join('；')}`
   const count = opts.today === undefined || job.pushes.date === opts.today ? job.pushes.count : 0
