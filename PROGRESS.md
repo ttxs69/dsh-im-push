@@ -1,5 +1,5 @@
 # PROGRESS
-- 2026-12-23：DESIGN-v4 实现与审查修复，0.4.0（待发版）。检查脚本失败不再唤醒任务会话，连续 2 次失败起每段连续失败发一条通知给 owner，走同一道门控，不受冷却压制（e2e 发现建任务的回读锚住冷却，通知要等 30 分钟）；修 r6 审查的 M-1（队列满挤掉通知后这段失败再也不通知）、m-1 到 m-3 和隐私、honesty 两条，单测 201 → 210。为什么：生产任务 7、8 的脚本连续超时，唤醒只换来道歉或沉默，白花 2,253 和 2,993 token。提交与细节见 EVENTS 同日。
+- 2026-12-23：DESIGN-v4 实现与审查修复，0.4.0 发版（4b535a8，tag v0.4.0；scripts/release.sh 以 RELEASE_LEVEL=minor 发出，生产 02:56 HKT loaded）。检查脚本失败不再唤醒任务会话，连续 2 次失败起每段连续失败发一条通知给 owner，走同一道门控，不受冷却压制（e2e 发现建任务的回读锚住冷却，通知要等 30 分钟）；修 r6 审查的 M-1（队列满挤掉通知后这段失败再也不通知）、m-1 到 m-3 和隐私、honesty 两条，单测 201 → 210。为什么：生产任务 7、8 的脚本连续超时，唤醒只换来道歉或沉默，白花 2,253 和 2,993 token。提交：379fa99 实现；审查修复 abffe66、d7501ba、ab0b6b3、f1fe7fa、50c7a85，测试 ca918a3、33e9809、aae3d45、e1799b8、e00819d；冷却豁免 85eaac3（测试 50cf5ed）；e2e 场景 7 7315096、404a48f；发版脚本 3e28421、5cb802d；文档 02592bb、e0ed71c、24a6315、38d380d、9ae8bfa；发版 0f2a13d、4b535a8。e2e 两次：v4b 33/35（两行失败是场景自身的缺陷，404a48f 修），v4c 35/35 exit 0，生产默认冷却 30 在生效。细节见 EVENTS 同日。
 - 2026-12-22：0.3.10 的 cause 判类 e2e 25 pass / 0 fail exit 0（notes/e2-inbound-cause.md）；0.3.11（95c68bd）按 r5 审查把 failed 默认 cause 改 internal、ACTIVE_MAX 记 limit、非 ArgError 异常记 internal 事件，189 测试，生产 00:38:05 loaded。
 - 2026-12-22：e2e 的判定改按 cause 字段（0.3.10，3e8c305、4eb894c）。help5（0787ebb）25 pass / 0 fail exit 0（notes/e2-inbound-help5.md）：建任务只回一条、空输出不唤醒、变化推 #1、自然语言关闭、/follow stop all 零轮、/help 含 /follow 且零轮、非 owner 建不了。
 
