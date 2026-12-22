@@ -316,6 +316,23 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
     })
 
   /**
+   * Held items dropped to keep the list within HELD_MAX. A dropped failure notice never reached the owner, so its job
+   * owes a notice for the same streak again (DESIGN-v4 §2.2); the log line names the dropped item.
+   */
+  const evictHeld = (dropped: PushState['held'], of: Pick<EventRecord, 'session' | 'turn' | 'job'> = {}): void => {
+    let owed = false
+    for (const h of dropped) {
+      const j = h.failureNotice === true ? jobs.jobs.find((x) => x.n === h.job) : undefined
+      if (j !== undefined && j.failureStreak === h.streak) {
+        j.failureNotified = false
+        owed = true
+      }
+      emit({ ts: now(), event: 'skip', reason: 'held-dropped', session: of.session, turn: of.turn, ts_of: h.ts, job: h.job ?? of.job })
+    }
+    if (owed) saveJobsNow()
+  }
+
+  /**
    * Hand held content out as one digest. The items leave the list only when the chat got them;
    * otherwise they go back and the next trigger (a turn, an inbound message, a timer) tries again.
    */
@@ -348,7 +365,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       inFlight = undefined
       if (!reached) {
         state.held.unshift(...live.filter((h) => !state.held.includes(h)))
-        if (state.held.length > HELD_MAX) state.held.splice(HELD_MAX, state.held.length - HELD_MAX)
+        evictHeld(state.held.splice(HELD_MAX))
         emit({ ts: now(), event: 'digest-dropped', op, items: live.length, level: 'warn' })
       }
       if (disposed) {
@@ -486,10 +503,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       if (after?.command !== true && state.day.count + 1 >= config.dailyLimit) pokeTimer?.()
       if (after?.done) void sent.then(after.done, () => after.done?.(false))
     } else if (decision.kind === 'hold') {
-      if (state.held.length >= HELD_MAX) {
-        const dropped = state.held.shift()
-        emit({ ts: now(), event: 'skip', reason: 'held-dropped', session: outcome.sessionId, turn: outcome.turn, ts_of: dropped?.ts, job })
-      }
+      if (state.held.length >= HELD_MAX) evictHeld(state.held.splice(0, state.held.length - HELD_MAX + 1), { job, session: outcome.sessionId, turn: outcome.turn })
       state.held.push({ text: outcome.text.slice(0, config.maxChars), ts: now(), reason: decision.reason, ...(job !== undefined ? { job } : {}), ...after?.held })
       emit({ ts: now(), event: 'hold', session: outcome.sessionId, turn: outcome.turn, reason: decision.reason, job })
       scheduleRelease()
