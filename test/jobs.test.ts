@@ -189,6 +189,9 @@ test('prompts name the job, carry the output and the rules, and leave every inst
   assert.ok(head(failed, { timeZone: 'Asia/Shanghai' })[1].includes('已连续失败 2 次检查（脚本超时，上次 12-22 18:18）'), head(failed, { timeZone: 'Asia/Shanghai' })[1])
   assert.ok(head({ ...failed, lastFailure: undefined })[1].includes('已连续失败 2 次检查。会推'), 'without lastFailure only the count is said')
   assert.ok(head({ ...failed, checkFailures: 0 })[1].includes('已连续失败 2 次。会推'), 'a wake failure keeps the old wording')
+  const unknown = head({ ...failed, lastFailure: { at: Date.UTC(2026, 11, 22, 10, 18), kind: '/Users/x/.dsh token=abc' } }, { timeZone: 'Asia/Shanghai' })[1]
+  assert.ok(unknown.includes('已连续失败 2 次检查（原因未知，上次 12-22 18:18）'), unknown)
+  assert.equal(/Users\/x|token=abc/.test(unknown), false, 'a kind that is not a known one is never echoed')
 })
 
 test('next lookup covers only active jobs; the session lookup knows every job', () => {
@@ -302,6 +305,19 @@ test('a v1 row is upgraded in memory on every load, never rewritten; a disallowe
   const again: string[] = []
   assert.equal(loadJobs(h.file, { checksDir: h.checks, onDrop: (_j, r) => again.push(r) }).jobs.length, 0)
   assert.deepEqual(again, ['bad notify'])
+})
+
+test('a row from before failure notices loads with one failed check counted, so its next failure notifies', (t) => {
+  const h = home(t)
+  h.script('check.sh', 'echo hi')
+  // Written by 0.3.11: `failures` counts, `checkFailures` and `failureStreak` do not exist yet.
+  const failing = { ...job({ n: 7 }), check: { kind: 'script', path: 'check.sh' }, failures: 3 }
+  const healthy = { ...job({ n: 8 }), check: { kind: 'script', path: 'check.sh' } }
+  writeFileSync(h.file, JSON.stringify({ version: 2, nextN: 9, jobs: [failing, healthy] }))
+  const loaded = loadJobs(h.file, { checksDir: h.checks })
+  const [a, b] = loaded.jobs as Job[]
+  assert.deepEqual([a.checkFailures, a.failureStreak, a.failures], [1, 1, 3])
+  assert.deepEqual([b.checkFailures, b.failureStreak], [undefined, undefined], 'a row without failures gets no streak')
 })
 
 test('jobForSession also recognises the session a pending wake reserved before the schedule entry exists', (t) => {
