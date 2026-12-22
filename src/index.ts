@@ -247,7 +247,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
       // The calling turn has then said its piece: its own end text is dropped (see pluginSent).
       tellUser: (text, n, sessionId) => {
         if (typeof sessionId === 'string') pluginSent.add(sessionId)
-        return send(`follow-create:${n}:${now()}`, text, undefined, undefined, quoteFor(), n)
+        return send(`follow-create:${n}:${now()}`, text, undefined, undefined, quoteFor(), n, false, true)
       },
       reportRejected: (sessionId: string, _job: Job, code: string) => {
         lastReject.set(sessionId, code)
@@ -291,7 +291,8 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   /** Passive replies are allowed only inside the platform window after the owner's last message (QQ: 60 min, 4 replies). */
   const PASSIVE_WINDOW_MS = 55 * 60_000
   const quoteFor = (): string | undefined => (state.inbound && now() - state.inbound.at < PASSIVE_WINDOW_MS ? state.inbound.key : undefined)
-  const send = (op: string, text: string, session?: string, turn?: number, quote?: string, job?: number, command = false): Promise<boolean> =>
+  /** One send through the chain. command: the answer to an owner command. requested: the reply to what the owner just wrote. Neither counts against the daily limit. */
+  const send = (op: string, text: string, session?: string, turn?: number, quote?: string, job?: number, command = false, requested = false): Promise<boolean> =>
     deliver(
       {
         send: (id, body) => ctx.im!.send(key, body, quote === undefined ? { operationId: id } : { operationId: id, quote }),
@@ -302,6 +303,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
         disposed: () => disposed,
         canRetry: () => state.day.count < config.dailyLimit && state.circuitOpenAt === undefined && !inQuiet(now(), quietRange, config.timeZone),
         command,
+        requested,
         session,
         turn,
         job,
@@ -498,9 +500,9 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   const dispatch = (decision: Decision, outcome: TurnOutcome, quote?: string, job?: number, after?: { op?: string; command?: boolean; done?(reached: boolean): void; held?: { failureNotice?: boolean; streak?: number } }): void => {
     if (decision.kind === 'send') {
       if (decision.truncated > 0) emit({ ts: now(), event: 'truncated', session: outcome.sessionId, turn: outcome.turn, truncated: decision.truncated, job })
-      const sent = send(after?.op ?? decision.op, decision.text, outcome.sessionId, outcome.turn, quote, job, after?.command === true)
-      // The last push of the day spends the limit: let the timer tell the owner now.
-      if (after?.command !== true && state.day.count + 1 >= config.dailyLimit) pokeTimer?.()
+      const sent = send(after?.op ?? decision.op, decision.text, outcome.sessionId, outcome.turn, quote, job, after?.command === true, decision.requested)
+      // The last push of the day spends the limit: let the timer tell the owner now. An answer the owner asked for spends none of it.
+      if (after?.command !== true && !decision.requested && state.day.count + 1 >= config.dailyLimit) pokeTimer?.()
       if (after?.done) void sent.then(after.done, () => after.done?.(false))
     } else if (decision.kind === 'hold') {
       if (state.held.length >= HELD_MAX) evictHeld(state.held.splice(0, state.held.length - HELD_MAX + 1), { job, session: outcome.sessionId, turn: outcome.turn })

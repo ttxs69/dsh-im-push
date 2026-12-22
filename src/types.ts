@@ -73,7 +73,8 @@ export interface TurnOutcome {
 }
 
 export type Decision =
-  | { kind: 'send'; text: string; op: string; truncated: number }
+  // requested: the owner just wrote and this is the answer, so the send chain does not count it against the daily limit.
+  | { kind: 'send'; text: string; op: string; truncated: number; requested: boolean }
   | { kind: 'hold'; reason: HeldItem['reason'] }
   | { kind: 'skip'; reason: 'quiet' | 'duplicate' | 'daily-limit' | 'budget' | 'disabled' | 'no-chat' | 'unbound' }
 

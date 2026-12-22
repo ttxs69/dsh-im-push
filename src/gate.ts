@@ -66,7 +66,7 @@ export function decide(input: GateInput): Decision {
   if (!input.bound) return { kind: 'skip', reason: 'unbound' }
   if (!input.hasChat) return { kind: 'skip', reason: 'no-chat' }
   const t = truncate(outcome.text, config.maxChars)
-  return { kind: 'send', text: t.text, op: opId(outcome), truncated: t.truncated }
+  return { kind: 'send', text: t.text, op: opId(outcome), truncated: t.truncated, requested: input.requested === true }
 }
 
 /**

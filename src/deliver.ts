@@ -32,6 +32,8 @@ export interface DeliverDeps {
   job?: number
   /** The answer to an owner command: it spends none of the day's push quota (no count, no cooldown anchor). */
   command?: boolean
+  /** The owner just wrote and this is the reply (the end text of the turn their message opened, the read-back of a new job): it spends none of the day's push quota either. The cooldown is still anchored by it. */
+  requested?: boolean
   onCircuitOpen?: (at: number) => void
 }
 
@@ -79,7 +81,8 @@ export async function deliver(deps: DeliverDeps, op: string, text: string): Prom
       record(id, 'aborted:disposed', 'warn')
       return
     }
-    if (!deps.command) state.day.count += 1
+    // Only an unsolicited push spends the daily limit; what the owner asked for does not.
+    if (!deps.command && !deps.requested) state.day.count += 1
     emit({ ...base, ts: deps.now(), event: 'send', op: id, chars: body.length })
     let result: SendResultLike | undefined
     try {
