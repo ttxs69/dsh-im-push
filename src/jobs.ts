@@ -239,6 +239,12 @@ export function upgradeJob(raw: Record<string, unknown>, opts: { checksDir?: str
   raw.goal ??= raw.watch
   raw.notify ??= structuredClone(DEFAULT_NOTIFY)
   raw.pushes ??= { date: opts.today, count: 0 }
+  // A row from before failure notices (DESIGN-v4) counts its failed checks in `failures` alone. Without this seed its
+  // first failure after the upgrade would open a streak (no notice) while the backoff already runs at `failures` + 1.
+  if (typeof raw.failures === 'number' && raw.failures > 0) {
+    raw.checkFailures ??= 1
+    raw.failureStreak ??= 1
+  }
   // The first report is gone (DESIGN-v3 §2.1): the field is dropped, and a wake that only owed it is not owed.
   delete raw.firstReport
   if ((raw.pendingWake as { reason?: string } | undefined)?.reason === 'first') delete raw.pendingWake
