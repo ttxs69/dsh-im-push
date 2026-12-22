@@ -3,10 +3,12 @@
 #
 #   scripts/release.sh                       test, commit lib, bump, pack, install, compare
 #   RELEASE_DRY_RUN=1 scripts/release.sh     the same checks, then print the plan; stops before the first commit
+#   RELEASE_LEVEL=minor scripts/release.sh    bump minor (default patch); major also accepted
 #   scripts/release.sh --verify              wait for the `loaded` line of the installed build and check what follows
 #
 # DSH_HOME (default ~/.dsh) and DSH_PROFILE (default web) name the profile that gets the build.
 # RELEASE_MARKER (default /tmp/dsh-im-push-release.json) remembers {version, installedAt, loadedAt}.
+# RELEASE_LEVEL (patch | minor | major) is the semver step of the bump.
 # Rerun at any point: once the profile carries this version and a `loaded` line newer than its files,
 # the script prints `already released <version>` and exits 0.
 set -euo pipefail
@@ -149,12 +151,14 @@ case "$state" in
 esac
 
 version="$(pkg version)"
-next="$(node -p "const v = require('./package.json').version.split('.'); v[2]++; v.join('.')")"
+level="${RELEASE_LEVEL:-patch}"
+case "$level" in patch|minor|major) ;; *) die "RELEASE_LEVEL must be patch, minor or major, got '$level'" ;; esac
+next="$(RELEASE_LEVEL="$level" node -p "const v = require('./package.json').version.split('.').map(Number); const l = process.env.RELEASE_LEVEL; if (l === 'major') { v[0]++; v[1] = 0; v[2] = 0 } else if (l === 'minor') { v[1]++; v[2] = 0 } else v[2]++; v.join('.')")"
 tarball="$(pkg name)-$next.tgz"
 
 if [ "${RELEASE_DRY_RUN:-0}" = 1 ]; then
   say "dry run: npm test passed, nothing committed, bumped, packed or installed"
-  say "dry run: would bump $version -> $next (npm version patch: commit 'chore(release): $next', tag v$next)"
+  say "dry run: would bump $version -> $next (npm version $level: commit 'chore(release): $next', tag v$next)"
   say "dry run: would pack /tmp/$tarball and check package/package.json == $next"
   say "dry run: would run: dsh plugin --profile $PROFILE add /tmp/$tarball"
   say "dry run: would re-compare the lib hashes, write $MARKER, then print: $RELOAD"
@@ -162,7 +166,7 @@ if [ "${RELEASE_DRY_RUN:-0}" = 1 ]; then
 fi
 
 # 5. Version commit and tag.
-new="$(npm version patch -m 'chore(release): %s' | tail -n 1)"
+new="$(npm version "$level" -m 'chore(release): %s' | tail -n 1)"
 new="${new#v}"
 [ "$new" = "$next" ] || die "npm version made $new, expected $next"
 say "bumped $version -> $next (commit + tag v$new)"
