@@ -30,6 +30,7 @@
 //      removes the file: a LATER failed check wakes nothing (no follow-wake, no turn, no new session — 0.3.11 woke the model once
 //      here), the 2nd failed check is ONE notice naming the failure kind, jobs.json has checkFailures 2 / failureStreak 1, and
 //      `/follow stop n` closes it. Its job is created before 7's and stopped after it: both alive at once, every count keyed by #n.
+//      The suite sets dailyLimit 12 (the production value): the default 6 is spent before the two failure notices.
 //   Last: the whole run published exactly twelve messages, all to the owner (fake gateway REST, no time window).
 //
 // Steps: npm run check → npm pack → fresh DSH_HOME → dsh plugin add <bundle> <tarball> → one patch (deploy
@@ -399,6 +400,10 @@ function writePatch() {
     `        ownerOpenId: ${OWNER}`,
     '        preset: im-push',
     '        taskPreset: im-push-task',
+    // The production value (~/.dsh/profiles/web/cordis.patch.yml). The default 6 is spent by the read-backs and replies before the
+    // two failure notices (read-back, push, cancel reply, two more read-backs = 6 counted sends; /follow and /help replies are commands
+    // and do not count): at 6 the gate skips the notices as daily-limit and the timer sleeps until midnight, so no check runs at all.
+    '        dailyLimit: 12',
     '        timeZone: Asia/Hong_Kong',
     '',
     '- id: llm-pi-ai',
