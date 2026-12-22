@@ -152,12 +152,12 @@ key 只从启动它的环境来（`E2E_API_KEY_ENV` 可换名字），不落盘�
 
 ## 发版
 
-发版只走 `scripts/release.sh`（`npm run release`）：它把构建装进正在跑的 profile，`--verify` 证明宿主加载了这个构建。顺序：`lib/` 之外有未提交改动就拒绝启动（`uncommitted changes outside lib/: commit or remove them first`）；`npm test`；`lib/` 有改动就提交 `build: lib`；逐文件比对仓库 `lib/` 与 `~/.dsh/profiles/web/node_modules/dsh-im-push/lib` 的 sha-256；`npm version`（提交 `chore(release): x.y.z`，打 tag `vx.y.z`）；`npm pack` 后 `dsh plugin --profile web add` 装进 profile；再比对一次，写标记 `/tmp/dsh-im-push-release.json`。
+发版只走 `scripts/release.sh`（`npm run release`）：它把构建装进正在跑的 profile，`--verify` 证明宿主加载了这个构建。顺序：`lib/` 之外有未提交改动就拒绝启动（`uncommitted changes outside lib/: commit or remove them first`）；`npm test`；`lib/` 有改动就提交 `build: lib`；然后由 git 定步骤：`refs/tags/v<当前版本>` 指向 HEAD 就是这个构建已经 bump 过，这时逐文件比对包发出的每个文件（`npm pack --dry-run --json` 列出的 `lib/*.js`、`package.json`、README）与 profile 里安装的那份的 sha-256，相同就按日志报告（`already released x.y.z`，或还没 loaded 时提示重载）退出 0，不相同就把 tagged 的构建重装一遍、不再 bump；没有 tag 才走 `npm version`（提交 `chore(release): x.y.z`，打 tag `vx.y.z`；`v<下一版本>` 已存在、或版本号不是 `x.y.z`，都在提交前拒绝）；`npm pack` 到 `~/.cache/dsh-im-push/`（profile 的 package.json 和 lockfile 钉住这个路径，包要留着）后 `dsh plugin --profile web add` 装进 profile；再比对一次，写标记 `/tmp/dsh-im-push-release.json`（丢了重跑会重建）。
 
 | 用法 | 做什么 |
 |---|---|
 | `scripts/release.sh` | 上面整条。`RELEASE_LEVEL` 选版本位：`patch`（默认）、`minor`、`major` |
-| `RELEASE_DRY_RUN=1 scripts/release.sh` | 同样的检查，然后只打印计划（会 bump 到哪个版本、会装哪个包），不提交、不 bump、不安装 |
+| `RELEASE_DRY_RUN=1 scripts/release.sh` | 同样的检查，然后只打印计划（会 bump 到哪个版本、会装哪个包），不提交、不 bump、不安装、不写标记（`--verify` 也一样） |
 | `scripts/release.sh --verify` | 等已安装构建的 `loaded` 日志行（最多 240 秒），再确认其后第一条 task-preset 事件 outcome=ok；通过打印 `installed version x.y.z is live` |
 
-脚本做不了的一步是重载：装完后用 plugin_manager 把 include:im-push 先 false 再 true（工具会答 restart-required / unmanaged-plugin，以 `~/.dsh/logs/im-push.jsonl` 的 loaded 行为准），再跑 `scripts/release.sh --verify`。重跑是幂等的：profile 已装着这个版本且 loaded 行比它的文件新，就打印 `already released x.y.z` 退出 0。`DSH_HOME`（默认 `~/.dsh`）、`DSH_PROFILE`（默认 `web`）、`RELEASE_MARKER` 可改默认值。
+脚本做不了的一步是重载：装完后用 plugin_manager 把 include:im-push 先 false 再 true（工具会答 restart-required / unmanaged-plugin，以 `~/.dsh/logs/im-push.jsonl` 的 loaded 行为准），再跑 `scripts/release.sh --verify`。重跑是幂等的，每一步从 git 和 profile 的实际状态推出来，不记上一次跑到哪：tag 在 HEAD、profile 里是这份文件且 loaded 行比它的文件新，就打印 `already released x.y.z` 退出 0；`--verify` 失败后重跑会重新读日志，不会再要一次重载。`DSH_HOME`（默认 `~/.dsh`）、`DSH_PROFILE`（默认 `web`）、`RELEASE_MARKER` 可改默认值。
