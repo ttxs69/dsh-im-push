@@ -30,7 +30,9 @@
 //      removes the file: a LATER failed check wakes nothing (no follow-wake, no turn, no new session — 0.3.11 woke the model once
 //      here), the 2nd failed check is ONE notice naming the failure kind, jobs.json has checkFailures 2 / failureStreak 1, and
 //      `/follow stop n` closes it. Its job is created before 7's and stopped after it: both alive at once, every count keyed by #n.
-//      The suite sets dailyLimit 12 (the production value): the default 6 is spent before the two failure notices.
+//      The suite sets dailyLimit 12 (the production value). Under the current rule only unsolicited pushes count (3 here: the push of
+//      scenario 3 and the two failure notices); the default 6 would fit too. It did not under the old rule, which also counted the
+//      read-backs and the replies to the owner (8): the notices were skipped as daily-limit and the timer slept until midnight.
 //   Last: the whole run published exactly twelve messages, all to the owner (fake gateway REST, no time window).
 //
 // Steps: npm run check → npm pack → fresh DSH_HOME → dsh plugin add <bundle> <tarball> → one patch (deploy
@@ -400,9 +402,11 @@ function writePatch() {
     `        ownerOpenId: ${OWNER}`,
     '        preset: im-push',
     '        taskPreset: im-push-task',
-    // The production value (~/.dsh/profiles/web/cordis.patch.yml). The default 6 is spent by the read-backs and replies before the
-    // two failure notices (read-back, push, cancel reply, two more read-backs = 6 counted sends; /follow and /help replies are commands
-    // and do not count): at 6 the gate skips the notices as daily-limit and the timer sleeps until midnight, so no check runs at all.
+    // The production value (~/.dsh/profiles/web/cordis.patch.yml); the suite mirrors production. Counted sends in this run, 3, all
+    // unsolicited: the push of scenario 3 and the two failure notices (7 and 7b go out cooldown-free but not requested). Read-backs,
+    // the end text of owner-triggered turns and the /follow, /help replies spend none of the limit (deliver.ts: only an unsolicited
+    // push counts). The old rule counted the first six sends before the notices (read-back, push, cancel reply, read-back, two more
+    // read-backs): at the default 6 the gate skipped both notices as daily-limit and the timer slept until midnight.
     '        dailyLimit: 12',
     '        timeZone: Asia/Hong_Kong',
     '',
