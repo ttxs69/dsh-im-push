@@ -906,8 +906,8 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
     return
   }
   if ((job.nextCheckAt ?? Infinity) > at) return
-  job.lastCheckAt = at
   if (job.check.kind === 'model' && quiet) {
+    job.lastCheckAt = at
     job.nextCheckAt = deps.quietEnd?.() ?? at + interval
     job.lastCheckReason = 'quiet'
     deps.save()
@@ -921,6 +921,7 @@ async function tickJob(deps: TimerDeps, job: Job): Promise<void> {
   }
   // A job closed while checkJob was awaited (/follow stop, replaces): this late result writes nothing and tells nobody.
   if (job.status !== 'active') return
+  job.lastCheckAt = at
   job.lastCheckReason = outcome.reason
   bumpDay(deps, job, 'checks')
   if (outcome.changed && outcome.reason !== 'baseline') bumpDay(deps, job, 'changed')
