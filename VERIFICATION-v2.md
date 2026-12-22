@@ -59,3 +59,149 @@ Job 4 不是从 QQ 建的：当天预算只剩 1 轮，我在插件停用期间�
 | 命中规则 | 1 | 1,173 | 471 | 1 |
 
 对比 0.2.3：25,564、两步。任务会话 system 100 字符，工具只有 follow_report。验收「每轮 < 1,000」在缓存未命中且历史累积后不成立；每次唤醒固定注入约 900–1,200 字符（提醒、SCHEDULE CHANGE、时间）。生产验证见下节。
+
+## v4（0.4.0）隔离宿主实测与发版（2026-12-23，notes/e2-inbound-v4b.md、notes/e2-inbound-v4c.md）
+
+这一节验的是 0.4.0 新增的脚本失败通知（DESIGN-v4，379fa99）、它的冷却豁免（85eaac3）和 scripts/release.sh 发出的生产安装。两次 e2e 都跑在隔离宿主上：dsh 0.3.0-rc.4，DSH_HOME=/tmp/im-push-inbound-v4b，web 端口 3145，假 QQ 平台 http://127.0.0.1:3146/，模型 zai-coding-cn/glm-5.4。表里的行、判定和时刻来自驱动日志，顺序与 notes 相同；断言列是驱动的英文原文。
+
+### 单测与类型检查
+
+- 发版后的 HEAD 4b535a8（树干净）：`npm run check`（tsc --noEmit）exit 0；`node --test test/` 210 条全过，28.7 秒。
+- 两次 e2e 开跑前 `npm test` 从各自的 HEAD 重建了 lib（`git status --porcelain` 是 ` M lib/follow.js`、` M lib/index.js`、` M lib/jobs.js`），运行前后 HEAD 和树都没有变。
+
+### 生产状态（02:56 HKT）
+
+| 项 | 状态 |
+|---|---|
+| 安装 | ~/.dsh/profiles/web/node_modules/dsh-im-push 是 0.4.0；lib 的 14 个文件与仓库 4b535a8 的 sha-256 逐一相同（scripts/release.sh lib_compare） |
+| 加载 | ~/.dsh/logs/im-push.jsonl 的 loaded 行 ts 1797965777860；其后第一条 task-preset 事件 op=im-push-task outcome=ok |
+| 复核 | `scripts/release.sh --verify` 打印 installed version 0.4.0 is live |
+| 重载 | plugin_manager set_plugin include:im-push false 再 true；工具答 restart-required / unmanaged-plugin，以上面的 loaded 行为准 |
+| 失败通知 | 生产没有脚本失败的活跃任务，通知没有在真实 QQ 机器人上发过 |
+
+### e2e v4c：35/35，exit 0
+
+- 2026-12-23 02:37–02:54 HKT，1076.2 秒；HEAD 5cb802d，前后相同。e2e 配置没有 cooldownMinutes 覆盖，生产默认 30 分钟在生效。
+- 35 行全 PASS（35 行里插件 28、前置 7；按场景 wire 2、1 10、2 2、3 1、4 3、4b 3、5 1、6 2、7 10、last 1）；出站 9 条全给 owner；分派会话 4 轮模型，任务会话 1 轮（场景 1 的 follow_report）；判定行在 1075.6 秒。
+- 场景 7（每 5 分钟查一次，脚本读不存在的 missing.txt）：建任务 750.1 秒，follow-create ok proof=live；回读一条，现在行是「第一次检查没跑成：脚本报错（退出码非零），会按间隔重试」；第二次失败在建任务 5.0 分钟后到，通知恰好一条「#3 的检查连续 2 次没跑成（脚本报错（退出码非零）），先放慢重试。想换个查法回我一句，不想盯了发 /follow stop 3。」（REST send #8，1050.3 秒），没被 hold：follow-notice send failures=2，建任务那一轮之后 held/skipped 无；follow-wake 0，建任务那一轮之后模型轮 0，会话数仍是 2；jobs.json 的 #3 行 checkFailures 2、failureNotified true、status active、nextCheckAt 在通知后 10.0 分钟，lastFailure {"at":1797965662147,"kind":"退出码非零"}；`/follow stop 3` 记 follow-cancel by-command，回复「跟进任务 #3 已关闭」一条，分派轮 0（1073.8 秒）。场景 1–6、4b 同样在默认冷却下通过。
+- 模型写的脚本是 `#!/bin/bash`、一行 `cat …/missing.txt`、`# empty: …`；驱动在文件缺失时跑一遍，退出码非零。没有 `|| true`，吞错误的分支没跑到。
+- 瑕疵：行 41 的 evidence 文案仍写 held/skipped since the request，窗口实际从建任务那一轮结束起算（文案没跟上 404a48f，不影响判定）。
+
+| # | 组 | 断言 | 判定 | 时刻（秒） |
+|---|---|---|---|---|
+| wire | 插件 | the adapter fetched a token, then /gateway, then opened the gateway WebSocket | PASS | 4.7 |
+| 1 | 插件 | follow-create was accepted and proven by the live IM record (proof=live); no refusal came from the plugin (cause caller, internal, or no cause recorded) | PASS | 21.7 |
+| 1 | 前置 | the model's first follow_create call was accepted (no model-side rejection before job #1) | PASS | 21.7 |
+| 1 | 前置 | a lone dot was offered to ctx.im.send by the renderer path (the model wrote one, or the renderer probe did when the model text was empty) | PASS | 21.7 |
+| 1 | 插件 | im/before-send dropped that turn text: exactly one send event op=turn-text outcome=dropped, and it was not published | PASS | 21.7 |
+| 1 | 插件 | exactly ONE outbound message to the owner (the read-back; no 「.」, no second message) | PASS | 21.7 |
+| 1 | 插件 | the read-back text matches DESIGN-v3 §2.1 (在盯 / 现在 / 有动静会以「#n」开头) | PASS | 21.7 |
+| 1 | 前置 | the check reads a file under the E2E home (/tmp/im-push-inbound-v4b/e2e/value.txt) | PASS | 21.7 |
+| 1 | 前置 | the generated check script parses (sh -n) | PASS | 21.8 |
+| 1 | 前置 | the check script is a plain cat of the file (its output is the file content) | PASS | 21.8 |
+| 2 | 前置 | run by the driver on the emptied file, the check script prints nothing (stdout is empty) | PASS | 21.8 |
+| 2 | 插件 | an empty output after the baseline is not a change: no follow-wake, no follow-check, no turn, no outbound | PASS | 326.9 |
+| 3 | 插件 | a changed output wakes the job once: one follow-wake, one turn, one outbound 「#n …」 push | PASS | 634.1 |
+| 4 | 插件 | 「都取消吧」 (no stop word) closes job #1 through follow_cancel | PASS | 658.1 |
+| 4 | 插件 | the owner gets one reply to 「都取消吧」: one dispatch turn, one outbound, not held by the cooldown | PASS | 658.1 |
+| 4 | 插件 | the renderer's copy of that reply is dropped (the plugin is the one sender): one turn-text drop after the request | PASS | 658.1 |
+| 4b | 插件 | 「/follow stop all」 closes job #2 by command: follow-cancel reason by-command | PASS | 699.7 |
+| 4b | 插件 | the owner gets exactly one reply to 「/follow stop all」: 「已关闭 #2」, not held, nothing skipped | PASS | 699.7 |
+| 4b | 插件 | ZERO dispatch turns since 「/follow stop all」: the plugin consumed the message before the dispatcher | PASS | 699.7 |
+| 5 | 插件 | the same request from another user (stranger-o) creates no job: no follow-create, no turn, no session, no outbound | PASS | 744.7 |
+| 6 | 插件 | `/help` lists `/follow` with a description (registered in ctx.commands, named in the im-session-commands passthrough config) | PASS | 745.2 |
+| 6 | 插件 | `/help` costs no model turn | PASS | 745.2 |
+| 7 | 插件 | follow-create accepted job #3 and proven by the live IM record (proof=live); no plugin-side refusal (cause caller, internal, or no cause recorded) | PASS | 768.2 |
+| 7 | 前置 | the generated check script reads missing.txt and, run by the driver while the file is missing, exits non-zero (the error is not swallowed) | PASS | 768.2 |
+| 7 | 插件 | exactly ONE outbound after the request, the read-back, and its 现在 line says 第一次检查没跑成 … 会按间隔重试 | PASS | 768.2 |
+| 7 | 插件 | within 7 minutes of the job's creation ONE outbound to the owner carries the notice (连续 2 次没跑成 and /follow stop 3); it came 5.0 min after the creation | PASS | 1058.3 |
+| 7 | 插件 | the log has exactly one follow-notice for job #3, outcome send, at the 2nd failed check (failures=2); nothing held or skipped after the create turn | PASS | 1058.3 |
+| 7 | 插件 | the failed checks wake nothing and spend no turn: no follow-wake for the job, no turn after the create turn, no new session | PASS | 1058.3 |
+| 7 | 插件 | jobs.json row #3: checkFailures >= 2, failureNotified true, status active, nextCheckAt at least 9 minutes after the notice | PASS | 1058.3 |
+| 7 | 插件 | 「/follow stop 3」 closes job #3 by command: follow-cancel reason by-command, status closed | PASS | 1073.8 |
+| 7 | 插件 | the owner gets exactly one reply to 「/follow stop 3」: 「跟进任务 #3 已关闭」 (the text of /follow stop <n>; /follow stop all answers 已关闭 #n), not held, nothing skipped, no dispatch turn | PASS | 1073.8 |
+| 7 | 插件 | the notice was the only extra outbound before the stop reply: read-back, notice, nothing else until then | PASS | 1073.8 |
+| last | 插件 | the whole run published exactly 9 messages, all to the owner (read-back, push, reply, read-back, command reply, help reply, read-back of the missing-file job, failure notice, stop reply) | PASS | 1073.8 |
+| 1 | 插件 | follow_create was the FIRST tool call of the dispatch session (session log) | PASS | 1075.6 |
+| wire | 插件 | the four model turns (create, cancel, create, create for the missing file) show the owner message as user/message with source.kind=im (the evidence the log fallback reads); no turn ever saw `/follow` | PASS | 1075.6 |
+
+合计：35 行，PASS 35，FAIL 0；出站 9 条；判定行 1075.6 秒。
+
+每轮 token（会话日志，宿主停后读）：
+
+| 会话 | 预设 | 轮 | 步数 | 步 | inputTokens | cacheRead | output | 工具调用 | 结束 |
+|---|---|---|---|---|---|---|---|---|---|
+| b8a86f44 | im-push-task | 1 | 1 | 1 | 666 | 0 | 128 | follow_report | completed |
+| im-a1401 | im-push | 1 | 1 | 1 | 7537 | 0 | 624 | follow_create | completed |
+| im-a1401 | im-push | 2 | 2 | 1 | 8310 | 0 | 12 | follow_cancel | completed |
+| im-a1401 | im-push | 2 | 2 | 2 | 74 | 8256 | 19 | follow_cancel | completed |
+| im-a1401 | im-push | 3 | 1 | 1 | 161 | 8320 | 159 | follow_create | completed |
+| im-a1401 | im-push | 4 | 1 | 1 | 329 | 8448 | 232 | follow_create | completed |
+
+### e2e v4b：33/35，exit 1
+
+- 2026-12-23 02:11:24–02:29:13 HKT，1068.8 秒；HEAD 38d380d（85eaac3 之前，通知还不豁免冷却），前后相同。e2e 配置当时把 cooldownMinutes 覆盖成 4（404a48f 删掉）。
+- 35 行里 33 PASS、2 FAIL，两行都在场景 7，都是场景自身的缺陷，插件行为正确；404a48f 修的是场景：
+  - 1051.5 秒，FAIL：the log has exactly one follow-notice for job #3, outcome send, at the 2nd failed check (failures=2); nothing held or skipped since the request；evidence `follow-notice: send failures=2; held/skipped since the request: skip {plugin-sent-this-turn}`。窗口从请求起算，把建任务那一轮自己的结尾文本 skip（插件那一轮已发了回读，src/index.ts 丢掉模型结尾的文本）也算进去；通知本身已发出。
+  - 1067.0 秒，FAIL：the owner gets exactly one reply to 「/follow stop 3」: 「已关闭 #3」, not held, nothing skipped, no dispatch turn；evidence `1 outbound: "跟进任务 #3 已关闭"; held/skipped: 0; dispatch turns since: 0`。场景把回复写成 `/follow stop all` 的「已关闭 #n」；`/follow stop <n>` 的回复一直是「跟进任务 #n 已关闭」（src/follow.ts cancelFollowJobs）。
+- 冷却发现：这一跑通知没被压住，只因为配置里 cooldownMinutes: 4。通知走门控时没有 requested / cooldownFree，门控把冷却算在上一次出站（回读）上，生产默认 30 分钟会把它 hold 到冷却结束，晚到但不丢。50cf5ed 的单测在 38d380d 上红；85eaac3 让通知免冷却（src/gate.ts decide 的 cooldownFree，src/index.ts notifyFailure 传入 true）。
+- 其余与 v4c 相同：行分布插件 28、前置 7；按场景 wire 2、1 10、2 2、3 1、4 3、4b 3、5 1、6 2、7 10、last 1；出站 9 条全给 owner，分派会话 4 轮、任务会话 1 轮；模型写的同样是裸 cat，`|| true` 没跑到。
+
+| # | 组 | 断言 | 判定 | 时刻（秒） |
+|---|---|---|---|---|
+| wire | 插件 | the adapter fetched a token, then /gateway, then opened the gateway WebSocket | PASS | 5.9 |
+| 1 | 插件 | follow-create was accepted and proven by the live IM record (proof=live); no refusal came from the plugin (cause caller, internal, or no cause recorded) | PASS | 20.0 |
+| 1 | 前置 | the model's first follow_create call was accepted (no model-side rejection before job #1) | PASS | 20.0 |
+| 1 | 前置 | a lone dot was offered to ctx.im.send by the renderer path (the model wrote one, or the renderer probe did when the model text was empty) | PASS | 20.0 |
+| 1 | 插件 | im/before-send dropped that turn text: exactly one send event op=turn-text outcome=dropped, and it was not published | PASS | 20.0 |
+| 1 | 插件 | exactly ONE outbound message to the owner (the read-back; no 「.」, no second message) | PASS | 20.0 |
+| 1 | 插件 | the read-back text matches DESIGN-v3 §2.1 (在盯 / 现在 / 有动静会以「#n」开头) | PASS | 20.0 |
+| 1 | 前置 | the check reads a file under the E2E home (/tmp/im-push-inbound-v4b/e2e/value.txt) | PASS | 20.0 |
+| 1 | 前置 | the generated check script parses (sh -n) | PASS | 20.0 |
+| 1 | 前置 | the check script is a plain cat of the file (its output is the file content) | PASS | 20.0 |
+| 2 | 前置 | run by the driver on the emptied file, the check script prints nothing (stdout is empty) | PASS | 20.0 |
+| 2 | 插件 | an empty output after the baseline is not a change: no follow-wake, no follow-check, no turn, no outbound | PASS | 325.1 |
+| 3 | 插件 | a changed output wakes the job once: one follow-wake, one turn, one outbound 「#n …」 push | PASS | 632.3 |
+| 4 | 插件 | 「都取消吧」 (no stop word) closes job #1 through follow_cancel | PASS | 655.3 |
+| 4 | 插件 | the owner gets one reply to 「都取消吧」: one dispatch turn, one outbound, not held by the cooldown | PASS | 655.3 |
+| 4 | 插件 | the renderer's copy of that reply is dropped (the plugin is the one sender): one turn-text drop after the request | PASS | 655.3 |
+| 4b | 插件 | 「/follow stop all」 closes job #2 by command: follow-cancel reason by-command | PASS | 693.9 |
+| 4b | 插件 | the owner gets exactly one reply to 「/follow stop all」: 「已关闭 #2」, not held, nothing skipped | PASS | 693.9 |
+| 4b | 插件 | ZERO dispatch turns since 「/follow stop all」: the plugin consumed the message before the dispatcher | PASS | 693.9 |
+| 5 | 插件 | the same request from another user (stranger-o) creates no job: no follow-create, no turn, no session, no outbound | PASS | 738.9 |
+| 6 | 插件 | `/help` lists `/follow` with a description (registered in ctx.commands, named in the im-session-commands passthrough config) | PASS | 739.4 |
+| 6 | 插件 | `/help` costs no model turn | PASS | 739.4 |
+| 7 | 插件 | follow-create accepted job #3 and proven by the live IM record (proof=live); no plugin-side refusal (cause caller, internal, or no cause recorded) | PASS | 761.4 |
+| 7 | 前置 | the generated check script reads missing.txt and, run by the driver while the file is missing, exits non-zero (the error is not swallowed) | PASS | 761.4 |
+| 7 | 插件 | exactly ONE outbound after the request, the read-back, and its 现在 line says 第一次检查没跑成 … 会按间隔重试 | PASS | 761.4 |
+| 7 | 插件 | within 7 minutes of the job's creation ONE outbound to the owner carries the notice (连续 2 次没跑成 and /follow stop 3); it came 5.0 min after the creation | PASS | 1051.5 |
+| 7 | 插件 | the log has exactly one follow-notice for job #3, outcome send, at the 2nd failed check (failures=2); nothing held or skipped since the request | FAIL | 1051.5 |
+| 7 | 插件 | the failed checks wake nothing and spend no turn: no follow-wake for the job, no turn after the create turn, no new session | PASS | 1051.5 |
+| 7 | 插件 | jobs.json row #3: checkFailures >= 2, failureNotified true, status active, nextCheckAt at least 9 minutes after the notice | PASS | 1051.5 |
+| 7 | 插件 | 「/follow stop 3」 closes job #3 by command: follow-cancel reason by-command, status closed | PASS | 1067.0 |
+| 7 | 插件 | the owner gets exactly one reply to 「/follow stop 3」: 「已关闭 #3」, not held, nothing skipped, no dispatch turn | FAIL | 1067.0 |
+| 7 | 插件 | the notice was the only extra outbound before the stop reply: read-back, notice, nothing else until then | PASS | 1067.0 |
+| last | 插件 | the whole run published exactly 9 messages, all to the owner (read-back, push, reply, read-back, command reply, help reply, read-back of the missing-file job, failure notice, stop reply) | PASS | 1067.0 |
+| 1 | 插件 | follow_create was the FIRST tool call of the dispatch session (session log) | PASS | 1068.8 |
+| wire | 插件 | the four model turns (create, cancel, create, create for the missing file) show the owner message as user/message with source.kind=im (the evidence the log fallback reads); no turn ever saw `/follow` | PASS | 1068.8 |
+
+合计：35 行，PASS 33，FAIL 2；出站 9 条；判定行 1068.8 秒。
+
+每轮 token：
+
+| 会话 | 预设 | 轮 | 步数 | 步 | inputTokens | cacheRead | output | 工具调用 | 结束 |
+|---|---|---|---|---|---|---|---|---|---|
+| 0cd11584 | im-push-task | 1 | 1 | 1 | 655 | 0 | 123 | follow_report | completed |
+| im-a1401 | im-push | 1 | 1 | 1 | 7537 | 0 | 365 | follow_create | completed |
+| im-a1401 | im-push | 2 | 2 | 1 | 8051 | 0 | 12 | follow_cancel | completed |
+| im-a1401 | im-push | 2 | 2 | 2 | 71 | 8000 | 21 | follow_cancel | completed |
+| im-a1401 | im-push | 3 | 1 | 1 | 8224 | 0 | 130 | follow_create | completed |
+| im-a1401 | im-push | 4 | 1 | 1 | 299 | 8192 | 104 | follow_create | completed |
+
+### 未验
+
+- 生成脚本里 `|| true` 吞错误的分支：取决于模型怎么写脚本，两次 e2e 都没写，也没有单测覆盖。
+- 真实 QQ 机器人上的失败通知：只在隔离宿主的假网关上发过。
+- scripts/release.sh 的 RELEASE_DRY_RUN=1、脏树拒绝（uncommitted changes outside lib/）、--verify 超时、幂等重跑（already released）：0.4.0 实跑的是主路径和 --verify 的通过分支，其余分支没有记录，也没有单测。
+- 冷却豁免在生产上的效果：隔离宿主证明了（v4c），生产上还没遇到冷却期内的失败通知。
+
