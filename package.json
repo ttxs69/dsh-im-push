@@ -17,7 +17,8 @@
     "check": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "prepack": "npm run build",
-    "e2e:inbound": "node scripts/e2e-inbound.mjs"
+    "e2e:inbound": "node scripts/e2e-inbound.mjs",
+    "release": "scripts/release.sh"
   },
   "private": true,
   "devDependencies": {
