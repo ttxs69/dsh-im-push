@@ -72,7 +72,7 @@ owner 私聊里以 `/follow` 开头的消息由插件直接处理，不进分派
 | 项 | 默认 | 含义 |
 |---|---|---|
 | quietHours | 无 | 形如 `22:00-08:00`，期间不发，攒到结束后合并成一条 |
-| dailyLimit | 6 | 每天最多发 6 条（含重试） |
+| dailyLimit | 6 | 每天最多主动发 6 条（含重试）；你发消息后对你的回复、/follow 的回答、建任务的回读不占这个数 |
 | cooldownMinutes | 30 | 两条推送至少间隔 30 分钟，期间的内容进合并 |
 | maxChars | 1500 | 单条上限，超出截断并标「截断 N 字」 |
 | dailyInputTokens | 200000 | 推送预设会话一天消耗的输入 token（未命中缓存部分）达到即停 |
@@ -85,7 +85,7 @@ owner 私聊里以 `/follow` 开头的消息由插件直接处理，不进分派
 
 已知限制：热重载期间在途的暂停不会记入 state，这类任务要手动启用（日志里 `pause` 行带任务 id，可对照）；跨重载的在途发送成功后新实例不计数，每次重载最多少计一条；重载落在 turn 中间的那一轮记 `skip:untracked-turn`，不推。多个宿主共用同一个 `DSH_HOME` 时，第二个实例拒绝加载并记 error。
 
-决策顺序：disabled → 静默（空或只有一个点）→ 预算 → 熔断 → 静默期 → 冷却 → 60 分钟内重复 → 日上限 → 未绑定 → 聊天记录不存在 → 发送。由 owner 自己那条消息开的 turn 跳过静默期、冷却和日上限（owner 醒着、刚写过）；任务命中（follow_report）不是 owner 刚要的回复：静默期照常 hold、日上限照常 skip，只免冷却和 token 预算；`/follow` 命令的回复另外不受预算和 60 分钟内重复的判定（同一条 `/follow list` 问两次答两次）；熔断、未绑定、没有聊天记录照常拦。预算耗尽通知和脚本失败通知只免冷却，静默期照常 hold。
+决策顺序：disabled → 静默（空或只有一个点）→ 预算 → 熔断 → 静默期 → 冷却 → 60 分钟内重复 → 日上限 → 未绑定 → 聊天记录不存在 → 发送。由 owner 自己那条消息开的 turn 跳过静默期、冷却和日上限（owner 醒着、刚写过），也不占日上限的计数；建任务的回读同样不占，所以与 owner 聊天不会用掉当天的推送额度；任务命中（follow_report）不是 owner 刚要的回复：静默期照常 hold、日上限照常 skip，只免冷却和 token 预算；`/follow` 命令的回复另外不受预算和 60 分钟内重复的判定（同一条 `/follow list` 问两次答两次）；熔断、未绑定、没有聊天记录照常拦。预算耗尽通知和脚本失败通知只免冷却，静默期照常 hold。
 
 ## 发送与重试
 
@@ -100,7 +100,7 @@ owner 私聊里以 `/follow` 开头的消息由插件直接处理，不进分派
 ## 文件
 
 - `$DSH_HOME/logs/im-push.jsonl`：每行一个事件，`ts` 是 epoch 毫秒。loaded / turn / send / result / retry / circuit / hold（reason=quiet|cooldown|circuit）/ digest / digest-dropped / truncated / budget / pause / resume / rollover / skip / hint / error；跟进任务：follow-create（ok|failed|script-syntax；failed 与 script-syntax 带 cause: caller|internal|input|limit|budget——前两者是插件要负责的，后三者是模型的调用或被配置的额度；ok 时带 proof: live|log：证明 owner 的证据是本实例亲眼看到的入站消息，还是回读会话日志）/ follow-drop（加载时丢弃的非法行）/ follow-check（outcome=failed 带 reason、failures、next；reason=skipped:budget|circuit|limit；零点 rollover 时每个任务一行 reason=day …）/ follow-wake（ok|failed|held）/ follow-report / follow-close / follow-cancel / follow-notice（job、outcome=send|hold|skip、failures；skip 带 reason）。skip 的 reason=notice-stale 是队列里的失败通知在发出前被丢，任务已恢复或已关闭；held-dropped 是合并队列满 25 条挤掉的条目，job 与 ts_of 指向被挤掉的那条。不含正文、openid、chat key。
-- `$DSH_HOME/im-push/state.json`（0600，目录 0700）：当天计数、最近 10 条、held、boundTo、circuitOpenAt、paused 任务 id、holder pid。损坏或被另一个活着的进程持有时拒绝加载并记 error，不猜预算。
+- `$DSH_HOME/im-push/state.json`（0600，目录 0700）：当天主动推送计数（回复与命令答案不计）、最近 10 条、held、boundTo、circuitOpenAt、paused 任务 id、holder pid。损坏或被另一个活着的进程持有时拒绝加载并记 error，不猜预算。
 - `$DSH_HOME/im-push/jobs.json`（0600）：跟进任务表。每个任务带：编号、状态（active / reported / closed）、origin（聊天 key、owner 那条消息的 key、时间、正文前 500 字）、watch、check（脚本路径和 args，或 model 型的问题）、everyMinutes、end、脚本输出基线、下次检查时间、任务会话 id、schedule id、连续失败次数 failures、连续脚本失败次数 checkFailures、failureNotified（这段连续失败已把通知交给门控）、failureStreak、最近一次脚本失败的时间与类型 lastFailure、结果和反馈的时间与消息 key。不含 openid。
 - `$DSH_HOME/im-push/checks/`（0700）：检查脚本。
 
@@ -121,7 +121,7 @@ cat ~/.dsh/im-push/state.json | jq '{day, held: (.held|length), circuitOpenAt, p
 
 | 现象 | 看哪里 |
 |---|---|
-| 一条都没发 | loaded 的 bound 是否 true；skip 的 reason：unbound / no-chat / quiet / budget / daily-limit |
+| 一条都没发 | loaded 的 bound 是否 true；skip 的 reason：unbound / no-chat / quiet / budget / daily-limit（当天的主动推送额度已用完，回复不占） |
 | 该来的没来 | turn 行的 reason（当天 token 与 turn 数）；pause 行（任务被暂停） |
 | 发了但 QQ 没收到 | result 行 outcome：failed:refused（用户关了主动消息）/ failed:too-long / uncertain |
 | 一直合并不发 | hold 行的 reason；digest-dropped 表示发失败已放回 |
@@ -129,7 +129,7 @@ cat ~/.dsh/im-push/state.json | jq '{day, held: (.held|length), circuitOpenAt, p
 
 ## 验证
 
-`npm test`（tsc --noEmit、构建 lib、node --test，210 条；开发依赖只有 typescript 和 @types/node）。隔离宿主 e2e：
+`npm test`（tsc --noEmit、构建 lib、node --test，216 条；开发依赖只有 typescript 和 @types/node）。隔离宿主 e2e：
 
 ```sh
 DSH_HOME=/tmp/im-push-home dsh web --patch spike/e2e.patch.yml --port 3139 --no-open
