@@ -6,15 +6,20 @@
 
 ## 安装（bundle）
 
-需要 DSH 0.3.0-rc.4 或更新（自带 `@deepseek-ai/dsh-im-bundle` 与 `dsh-schedule`），并且已经在「机器人」页建好一个 dsh-im 机器人（QQ 或飞书），白名单里只有你自己。打包用的 DSH 版本是 0.3.0-rc.4；更老的宿主没验证过，所以包里声明了 `engines.dsh: "^0.3.0-rc.4"`，更老的宿主会拒绝加载并说明原因。
+本包还没发到 npm，所以先装本地包；发布后把下面的 tgz 路径换成 `dsh-im-push`。
 
-1. 把本包装进 profile：`dsh plugin --profile web add dsh-im-push`（本地 tgz 就传路径，或在插件管理器里安装这个包）。新装的包带 `dsh.bundle`，DSH 会把它记为 bundle 并自动叠加它带的 `cordis.patch.yml`；不用手写任何行。
-   从 0.4.x 升级：先 `dsh plugin --profile web remove dsh-im-push`，再 add。原地升级不会激活 bundle 层（DSH 的插件管理器只对新出现的依赖名检查 bundle），而且你手写的三行必须删掉，否则 bundle 的行与它们合并后 `im-push` 行的 config 会被清空。或者不升，继续用 0.4.x 的手写行。
-2. bundle 带入三行：`preset-im-push`（推送会话的预设）、`preset-im-push-task`（跟进任务的判断预设）和 `im-push` 插件行（`inject: [im, schedule, tools]`）。
-3. 空配置可用，但只认一种情况：`preset` 默认 `im-push`；`bot` 与 `ownerOpenId` 都留空时，插件读 dsh-im 的准入规则，只采用「这个 bot 的每条规则都只准同一个人」的 bot；同 bot 另有一条放行其他人的规则、或者有多个这样的 bot，就拒绝加载并说清该填什么（日志 `loaded` 行带 `identity=auto`）。这个推导只对 QQ 单聊成立：dsh-im 里 QQ 单聊的 chat id 是 `user:<openid>`，插件用它拼出推送目标；飞书单聊的 chat id 是另一个值，所以飞书必须显式写 `bot` 与 `ownerOpenId`，且 `ownerOpenId` 填那个单聊会话的 chat id（见下）。
-4. 装完对机器人发一句「盯着 <仓库> 的 main，有新提交告诉我」。要看是否加载，`tail -1 ~/.dsh/logs/im-push.jsonl` 的 `loaded` 行应含 `identity=auto`（或 `identity=config`）。
+1. 确认 DSH 版本：`dsh --version` 不低于 0.3.0-rc.4（本包声明 `engines.dsh: "^0.3.0-rc.4"`，更老的宿主会拒绝加载）。`dsh-schedule` 随 DSH 出厂，不用另装。
+2. profile 里还没有 IM 时先装官方 IM bundle：`dsh plugin --profile web add @deepseek-ai/dsh-im-bundle@next`（2026-12-25 的 `next` 是 0.3.0-rc.5，与 0.3.0 线宿主配套；裸包名会装到 `latest` 0.2.x，不配套）。DSH 不随附 IM，缺了它本插件的 `inject: [im]` 不满足，不会加载也没有报错。
+3. 在 DSH 的「机器人」页建一个机器人。访问范围必须是「仅我」：扫码创建并勾选「仅扫码者可以与它对话」，或建完后改成「仅我」。用 appId + secret 直接建的机器人默认所有人可聊，本插件会拒绝加载。
+4. 取包并安装：`git clone <仓库地址> && cd dsh-im-push && npm install && npm pack`，再 `dsh plugin --profile web add ./dsh-im-push-0.5.0.tgz`（或在插件管理器里装这个 tgz）。新装的包带 `dsh.bundle`，DSH 会把它记为 bundle 并自动叠加它带的 `cordis.patch.yml`，不用手写任何行。
+   从 0.4.x 升级：先 `dsh plugin --profile web remove dsh-im-push`，再 add。原地升级不会激活 bundle 层（DSH 的插件管理器只对新出现的依赖名检查 bundle），而且 0.4.x 手写的三行必须删掉：bundle 的行与它们合并后，`im-push` 行的 config 会被清空，变成空配置。
+5. 看是否加载：`tail -1 ~/.dsh/logs/im-push.jsonl` 的 `loaded` 行应含 `identity=auto`（或 `identity=config`）。没有 `loaded` 行说明插件没加载或 apply 被拒，报错在宿主日志和插件管理器里，不在本插件的 jsonl 里。apply 被拒的两种常见原因：机器人访问范围不是「仅我」（`no dsh-im bot allows exactly one user`）；同一 bot 另有一条放行其他人的规则（`no dsh-im bot admits only one user`）。
+6. 绑定：用 owner 账号私聊机器人发任意一条。绑定前一律不推。
+7. 建任务：对机器人发「盯着 <仓库> 的 main，有新提交告诉我」。
 
-要固定身份、改阈值，在 profile 的 `cordis.patch.yml` 里按行 id 覆盖（`config` 整块替换）：
+空配置的适用范围：`preset` 默认 `im-push`；`bot` 与 `ownerOpenId` 都留空时，插件读 dsh-im 的准入规则，只采用「这个 bot 的每条规则都只准同一个人」的 bot。这个推导只对 QQ 单聊成立：dsh-im 里 QQ 单聊的 chat id 是 `user:<openid>`，插件用它拼出推送目标；飞书单聊的 chat id 是另一个值，所以飞书必须显式写 `bot` 与 `ownerOpenId`，且 `ownerOpenId` 填那个单聊会话的 chat id。
+
+要固定身份、改阈值，在 `~/.dsh/profiles/web/cordis.patch.yml` 里按行 id 覆盖。只写要改的键，其余回落默认值；写出来的 `config` 整块替换 bundle 的 config（bundle 本来就没有 config，所以只影响你列出的键）：
 
 ```yaml
 - id: im-push
@@ -24,6 +29,8 @@
     quietHours: "22:00-08:00"
     dailyLimit: 12
 ```
+
+默认值：`quietHours` 无、`dailyLimit` 6、`timeZone` Asia/Hong_Kong；上面的样例值（22:00-08:00、12）不是默认值。完整默认值见「门控与默认值」。
 
 ## 手动装配（不用 bundle 时）
 
@@ -47,7 +54,7 @@
   inject: [im, schedule, tools]
   config:
     bot: qq:<appId>             # dsh-im 的 bot id：<platform>:<appId>，不是 im_connector.json 里的 bot-… 存储 id
-    ownerOpenId: XXXX          # 该 bot 的 owner openid（~/.dsh/storages/im_connector.json → bots.<id>.owner）
+    ownerOpenId: XXXX          # QQ 单聊：owner 的 openid；飞书：那个单聊会话的 chat id（不是 bots.<id>.owner 里的创建者 open_id）
     preset: im-push            # 只推这个预设的会话；默认就是 bundle 自带的 im-push
     taskPreset: im-push-task   # 跟进任务的判断会话用这个预设，默认 im-push-task；宿主不认识它时记 task-preset-missing 并改用 preset
 ```
@@ -98,6 +105,7 @@ owner 私聊里以 `/follow` 开头的消息由插件直接处理，不进分派
 | maxChars | 1500 | 单条上限，超出截断并标「截断 N 字」 |
 | dailyInputTokens | 200000 | 推送预设会话一天消耗的输入 token（未命中缓存部分）达到即停 |
 | maxTurnsPerDay | 12 | 推送预设会话一天的 turn 数达到即停 |
+| timeZone | Asia/Hong_Kong | 判断「今天」与静默时段用的时区 |
 
 预算或熔断时暂停的是目标为 `preset` 或 `taskPreset` 的 active 定时任务；建任务只要还剩一轮预算。
 
@@ -134,7 +142,7 @@ dsh-im 会把 bot 收发的每条消息明文写进 `~/.dsh/storages/im_messages
 日志在 `$DSH_HOME/logs/im-push.jsonl`，先看最后一行 `loaded`：它带 held 条数、熔断开关、被暂停的任务数。常用查询：
 
 ```sh
-tail -1 ~/.dsh/logs/im-push.jsonl            # loaded：preset / taskPreset / bound / held / circuit / paused
+tail -1 ~/.dsh/logs/im-push.jsonl            # loaded：preset / identity / bound / held / circuit / pausedBudget / pausedCircuit / day
 grep '"event":"skip"' ~/.dsh/logs/im-push.jsonl | tail -5   # 为什么没发：reason 字段
 grep -E '"event":"(circuit|budget|pause|resume)"' ~/.dsh/logs/im-push.jsonl | tail -10
 cat ~/.dsh/im-push/state.json | jq '{day, held: (.held|length), circuitOpenAt, paused}'
@@ -142,6 +150,7 @@ cat ~/.dsh/im-push/state.json | jq '{day, held: (.held|length), circuitOpenAt, p
 
 | 现象 | 看哪里 |
 |---|---|
+| 没有 `loaded` 行 | 插件没加载或 apply 被拒；报错在宿主日志与插件管理器里，不在本插件的 jsonl 里。常见原因：机器人访问范围不是「仅我」（`no dsh-im bot allows exactly one user`）、同一 bot 另有放行他人的规则（`no dsh-im bot admits only one user`）、DSH 版本低于 0.3.0-rc.4（engines 拒绝） |
 | 一条都没发 | loaded 的 bound 是否 true；skip 的 reason：unbound / no-chat / quiet / budget / daily-limit（当天的主动推送额度已用完，回复不占） |
 | 该来的没来 | turn 行的 reason（当天 token 与 turn 数）；pause 行（任务被暂停） |
 | 发了但 QQ 没收到 | result 行 outcome：failed:refused（用户关了主动消息）/ failed:too-long / uncertain |
