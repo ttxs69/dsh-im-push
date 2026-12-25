@@ -38,6 +38,8 @@
 `preset` 缺省用 `im-push`；给了但不是非空字符串仍报错（`im-push: config "preset" must not be blank; omit it to use the bundled preset`）。`enabled: false` 在身份解析之前直接返回。
 loaded 事件 reason 带 `identity=auto|config`。
 
+**何时读 status（2026-12-25 实测后补）**：真实宿主里 connector 在 `[Service.init]` 才 `provideSource`，比本插件 apply 晚约 300ms（隔离宿主探针：apply 时 sources=[]，t+300ms 起有一条）。所以 `apply` 首次解析失败且错误是「no dsh-im bot …」（还没有可用规则）时，返回一个 Promise：每 50ms 重试 `ctx.im.status()`，最多 3 秒；拿到唯一解就照常启动并记 `identity=auto`。cordis 会 await apply 的 thenable 返回值。匹配到多个 bot/user 的错误立刻抛（更多 source 不会让歧义消失）；显式配置永远同步返回。3 秒仍无解则用最后一次错误拒绝。超时后就没有第二次机会（不会在 source 迟来后自动加载）。
+
 为什么只自动取「users 恰 1 人」：自动取到多人或空 allowlist（任何人）会把 owner 的推送发给别人或变成谁都能触发；多候选时要人明确选。显式配置永远优先，保持 0.4.1 行为不变。
 
 ## 5. 安装与验证
@@ -56,10 +58,11 @@ loaded 事件 reason 带 `identity=auto|config`。
 ## 7. 验证
 
 - 单测：test/config.test.ts（身份解析）、test/bundle.test.ts（apply 走 resolveIdentity）。`npm test` 223 通过。
-- 干净宿主：隔离 `DSH_HOME` → `dsh plugin --profile web add <tgz>` → `--dump-config` 看到三行由 bundle 带出 → 无 source 时 loaded 失败原因 → 放一个假的单人 im source（或假 `im_connector.json`）后 loaded `identity=auto`。见后续验证记录。
+- 干净宿主（2026-12-25）：隔离 `DSH_HOME` → `dsh plugin --profile web add <tgz>` → `--dump-config` 看到三行由 bundle 带出 → 无 source 时 loaded 失败（cannot tell whom to push to）→ 放一个假的单人 im source（假 `im_connector.json`，owner 为 32 位 hex）后：修复前 loaded 失败（sources=[]），加等待后 loaded `identity=auto`（日志 ts 1798187825370）。单测 225 通过。
 
 ## 8. 未验证 / 风险
 
-- `ctx.im.status().sources` 在 apply 那一刻是否已经有 connector 的 source：connector 在 `[Service.init]` 里 provide，和本插件 apply 的先后取决于 cordis 调度。干净宿主实测才算数；若为空，需改成懒解析或在 source 出现后重试。
+- 真实 connector 下 `identity=auto` 只在隔离宿主用假 `im_connector.json` 验过，没在安装真实 IM 插件并登录的生产等价环境验过。
+- 轮询等待期间插件被停用/重载：未验证（subscribe 不在方案里）。
 - npm 发布：`npm whoami` 401，不能 `npm publish`。`gh` 已登录 ttxs69；是否公开到 GitHub / 换 npm token 由用户决定。
 - Plugin Manager 的自动表单（settings）对空 config 的展示未验证。
