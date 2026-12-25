@@ -6,11 +6,12 @@
 
 ## 安装（bundle）
 
-需要 DSH 0.3.0-rc.4 或更新（自带 `@deepseek-ai/dsh-im-bundle` 与 `dsh-schedule`），并且已经在「机器人」页建好一个 dsh-im 机器人（QQ 或飞书），白名单里只有你自己。
+需要 DSH 0.3.0-rc.4 或更新（自带 `@deepseek-ai/dsh-im-bundle` 与 `dsh-schedule`），并且已经在「机器人」页建好一个 dsh-im 机器人（QQ 或飞书），白名单里只有你自己。打包用的 DSH 版本是 0.3.0-rc.4；更老的宿主没验证过，所以包里声明了 `engines.dsh: "^0.3.0-rc.4"`，更老的宿主会拒绝加载并说明原因。
 
 1. 把本包装进 profile：`dsh plugin --profile web add dsh-im-push`（本地 tgz 就传路径，或在插件管理器里安装这个包）。新装的包带 `dsh.bundle`，DSH 会把它记为 bundle 并自动叠加它带的 `cordis.patch.yml`；不用手写任何行。
+   从 0.4.x 升级：先 `dsh plugin --profile web remove dsh-im-push`，再 add。原地升级不会激活 bundle 层（DSH 的插件管理器只对新出现的依赖名检查 bundle），而且你手写的三行必须删掉，否则 bundle 的行与它们合并后 `im-push` 行的 config 会被清空。或者不升，继续用 0.4.x 的手写行。
 2. bundle 带入三行：`preset-im-push`（推送会话的预设）、`preset-im-push-task`（跟进任务的判断预设）和 `im-push` 插件行（`inject: [im, schedule, tools]`）。
-3. 空配置即可用：`preset` 默认 `im-push`；`bot` 与 `ownerOpenId` 留空时，插件从 dsh-im 的准入规则里找 `users` 恰好一个人的机器人，唯一命中就采用（日志 `loaded` 行带 `identity=auto`）。有多个候选、或有机器人没设单人白名单时它会拒绝加载并说清该填什么，不替你猜。
+3. 空配置可用，但只认一种情况：`preset` 默认 `im-push`；`bot` 与 `ownerOpenId` 都留空时，插件读 dsh-im 的准入规则，只采用「这个 bot 的每条规则都只准同一个人」的 bot；同 bot 另有一条放行其他人的规则、或者有多个这样的 bot，就拒绝加载并说清该填什么（日志 `loaded` 行带 `identity=auto`）。这个推导只对 QQ 单聊成立：dsh-im 里 QQ 单聊的 chat id 是 `user:<openid>`，插件用它拼出推送目标；飞书单聊的 chat id 是另一个值，所以飞书必须显式写 `bot` 与 `ownerOpenId`，且 `ownerOpenId` 填那个单聊会话的 chat id（见下）。
 4. 装完对机器人发一句「盯着 <仓库> 的 main，有新提交告诉我」。要看是否加载，`tail -1 ~/.dsh/logs/im-push.jsonl` 的 `loaded` 行应含 `identity=auto`（或 `identity=config`）。
 
 要固定身份、改阈值，在 profile 的 `cordis.patch.yml` 里按行 id 覆盖（`config` 整块替换）：
@@ -149,7 +150,7 @@ cat ~/.dsh/im-push/state.json | jq '{day, held: (.held|length), circuitOpenAt, p
 
 ## 验证
 
-`npm test`（tsc --noEmit、构建 lib、node --test，216 条；开发依赖只有 typescript 和 @types/node）。隔离宿主 e2e：
+`npm test`（tsc --noEmit、构建 lib、node --test，227 条；开发依赖只有 typescript 和 @types/node）。隔离宿主 e2e：
 
 ```sh
 DSH_HOME=/tmp/im-push-home dsh web --patch spike/e2e.patch.yml --port 3139 --no-open

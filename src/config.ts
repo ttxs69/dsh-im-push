@@ -102,9 +102,12 @@ export function resolveIdentity(raw: RawConfig | undefined, status: ImStatusLike
   const single = sources.flatMap((s) => {
     const bot = typeof s?.bot === 'string' ? s.bot.trim() : ''
     const u = Array.isArray(s?.users) && s.users.length === 1 && typeof s.users[0] === 'string' ? s.users[0].trim() : ''
-    return bot !== '' && u !== '' ? [{ bot, owner: u }] : []
+    return bot !== '' && u !== '' && bot !== '*' ? [{ bot, owner: u }] : []
   })
-  let cands = single
+  // Admission in dsh-im is first-match and an empty `users` admits anyone, so a single-user rule only names an owner when
+  // every rule for that bot names the same person; one wider rule on the same bot would let someone else in.
+  const owned = single.filter((c) => sources.every((s) => s?.bot?.trim() !== c.bot || (s.users?.length === 1 && s.users[0]?.trim() === c.owner)))
+  let cands = owned
   if (wantBot !== undefined) cands = cands.filter((c) => c.bot === wantBot)
   if (wantOwner !== undefined) cands = cands.filter((c) => c.owner === wantOwner)
   const bots = [...new Set(cands.map((c) => c.bot))]
@@ -116,6 +119,7 @@ export function resolveIdentity(raw: RawConfig | undefined, status: ImStatusLike
   const what = hints.length ? ` (config: ${hints.join(', ')})` : ''
   let why: string
   if (single.length === 0) why = 'no dsh-im bot allows exactly one user; give the bot an allowlist of one, or set both "bot" and "ownerOpenId" in the im-push config'
+  else if (owned.length === 0) why = 'no dsh-im bot admits only one user: each candidate bot also has a rule that admits others; set both "bot" and "ownerOpenId" in the im-push config'
   else if (bots.length > 1) why = `${bots.length} bots match${what}; set "bot"`
   else if (owners.length > 1) why = `${owners.length} users match for that bot${what}; set "ownerOpenId"`
   else why = `no dsh-im bot with a single allowed user matches${what}; set both "bot" and "ownerOpenId" in the im-push config`

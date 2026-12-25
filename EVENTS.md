@@ -1,4 +1,5 @@
 # EVENTS
+- 16:20–16:50 把 bundle 化的 0.5.0 改成只采用「每条规则都只准同一个人」的 bot：dsh-im 的准入是 first-match、users 为空即放行任何人（dsh-im/src/intake.ts:629-631、732-734），所以同 bot 另有一条宽规则时，单人规则里的 user 不能证明是唯一被准入的人。resolveIdentity 新增 owned 候选与错误分支「no dsh-im bot admits only one user」；bot '*' 不再算候选；轮询期间被停用不再启动也不报错；补 4 个测试（auto 排除有宽规则的 bot、同 bot 两个 owner、无 users 规则、'*' 规则、轮询中途 dispose），npm test 227 通过。README 的升级路径改成 remove→add（原地升级不激活 bundle 层，dsh-plugin-manager/lib/index.js:455 只对新依赖名检查 bundle），空配置收窄到 QQ 单聊；加 engines.dsh ^0.3.0-rc.4；icon 改 36x36 无底板；node_modules 不再跟踪。b1-identity/b2-package 的 Major 全部处理，b3-docs 尚未回报。
 
 ## 2026-12-21
 

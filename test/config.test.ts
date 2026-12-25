@@ -55,8 +55,15 @@ test('identity: ambiguity is an error, never a guess', () => {
   assert.match(r3.error, /no dsh-im bot with a single allowed user matches \(config: bot=qq:3\)/)
   const both = { sources: [{ bot: 'qq:1', users: ['o1'] }, { bot: 'qq:1', users: ['o2'] }] }
   const r4 = resolveIdentity({}, both) as { error: string }
-  assert.match(r4.error, /2 users match for that bot/)
-  assert.match(r4.error, /set "ownerOpenId"/)
+  assert.match(r4.error, /no dsh-im bot admits only one user.*set both "bot" and "ownerOpenId"/)
+  // With bot qq:1 given, its two rules name two different owners, so neither rule proves an exclusive owner either.
+  const r4b = resolveIdentity({ bot: 'qq:1' }, both) as { error: string }
+  assert.match(r4b.error, /no dsh-im bot admits only one user/)
+  // A rule with no users admits anyone; that bot has no provable owner.
+  const r4c = resolveIdentity({}, { sources: [{ bot: 'qq:1', users: ['o1'] }, { bot: 'qq:1' }] }) as { error: string }
+  assert.match(r4c.error, /no dsh-im bot admits only one user/)
+  const r4d = resolveIdentity({}, { sources: [{ bot: '*', users: ['o1'] }] }) as { error: string }
+  assert.match(r4d.error, /no dsh-im bot allows exactly one user/)
   for (const status of [undefined, {}, { sources: [] }, { sources: [{ bot: 'qq:1', users: [] }, { bot: 'qq:2' }] }]) {
     const r = resolveIdentity({}, status as any) as { error: string }
     assert.match(r.error, /no dsh-im bot allows exactly one user/)

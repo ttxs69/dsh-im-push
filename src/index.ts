@@ -85,11 +85,12 @@ function readStatus(ctx: ContextLike): ImStatusLike | undefined {
 export const IDENTITY_POLL_MS = 50
 export const IDENTITY_WAIT_MS = 3_000
 
-export async function waitForIdentity(ctx: ContextLike, r: RawConfig, firstError: string, waitMs = IDENTITY_WAIT_MS): Promise<Identity | { error: string }> {
+export async function waitForIdentity(ctx: ContextLike, r: RawConfig, firstError: string, waitMs = IDENTITY_WAIT_MS, alive: () => boolean = () => true): Promise<Identity | { error: string }> {
   const until = Date.now() + waitMs
   let identity: Identity | { error: string } = { error: firstError }
   while (Date.now() < until) {
     await new Promise((done) => setTimeout(done, IDENTITY_POLL_MS))
+    if (!alive()) return identity
     identity = resolveIdentity(r, readStatus(ctx))
     if (!('error' in identity)) return identity
   }
@@ -105,12 +106,20 @@ export function apply(ctx: ContextLike, raw: RawConfig): ApplySeam | undefined |
   if (r.enabled === false) return
   // A bundle install starts with an empty config: the bot whose allowlist names exactly one user tells us both values.
   const explicit = typeof r.bot === 'string' && r.bot.trim() !== '' && typeof r.ownerOpenId === 'string' && r.ownerOpenId.trim() !== ''
+  // Set as soon as the host drops this plugin (reload or disable) while the identity wait below is still pending.
+  let disposed = false
+  ctx.effect(() => () => {
+    disposed = true
+  })
   const identity = resolveIdentity(r, explicit ? undefined : readStatus(ctx))
   if ('error' in identity) {
     // Two bots or two users match: more sources cannot make that unambiguous, so fail now.
     // "no ..." only means the connector has not published its rules yet; give it a moment.
     if (explicit || !identity.error.startsWith('no dsh-im bot')) throw new Error(`im-push: cannot tell whom to push to: ${identity.error}`)
-    return waitForIdentity(ctx, r, identity.error).then((late) => {
+    return waitForIdentity(ctx, r, identity.error, IDENTITY_WAIT_MS, () => !disposed).then((late) => {
+      // Dropped by the host while waiting: nothing to boot and nothing to complain about.
+      if (disposed) return undefined
+      // Still unknown after the wait: this plugin is unusable until the bot or the config changes.
       if ('error' in late) throw new Error(`im-push: cannot tell whom to push to: ${late.error}`)
       return boot(ctx, r, late)
     })

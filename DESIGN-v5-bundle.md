@@ -57,8 +57,8 @@ loaded 事件 reason 带 `identity=auto|config`。
 
 ## 7. 验证
 
-- 单测：test/config.test.ts（身份解析）、test/bundle.test.ts（apply 走 resolveIdentity）。`npm test` 223 通过。
-- 干净宿主（2026-12-25）：隔离 `DSH_HOME` → `dsh plugin --profile web add <tgz>` → `--dump-config` 看到三行由 bundle 带出 → 无 source 时 loaded 失败（cannot tell whom to push to）→ 放一个假的单人 im source（假 `im_connector.json`，owner 为 32 位 hex）后：修复前 loaded 失败（sources=[]），加等待后 loaded `identity=auto`（日志 ts 1798187825370）。单测 225 通过。
+- 单测：test/config.test.ts（身份解析）、test/bundle.test.ts（apply 走 resolveIdentity）。`npm test` 227 通过（含身份规则 13 例）。
+- 干净宿主（2026-12-25）：隔离 `DSH_HOME` → `dsh plugin --profile web add <tgz>` → `--dump-config` 看到三行由 bundle 带出 → 无 source 时 loaded 失败（cannot tell whom to push to）→ 放一个假的单人 im source（假 `im_connector.json`，owner 为 32 位 hex）后：修复前 loaded 失败（sources=[]），加等待后 loaded `identity=auto`（日志 ts 1798187825370）。单测 227 通过。
 
 ## 8. 未验证 / 风险
 
