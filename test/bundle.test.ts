@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { apply } from '../src/index.ts'
+import { apply, waitForIdentity } from '../src/index.ts'
 
 function run(t: { after(f: () => void): void }, config: Record<string, unknown>, sources: unknown) {
   const home = mkdtempSync(join(tmpdir(), 'im-push-bundle-'))
@@ -57,17 +57,40 @@ test('explicit identity skips status and is reported as config', (t) => {
   h.dispose()
 })
 
-test('ambiguous or empty admission rules refuse to load', (t) => {
+test('waits for the connector to publish its sources before adopting the owner', async (t) => {
+  // In a real host the im connector provides admission rules from its own async start-up, after this plugin applies.
+  const h = run(t, {}, [])
+  let calls = 0
+  h.ctx.im.status = () => ({ sources: calls++ < 3 ? [] : [{ bot: 'qq:9', users: ['owner9'] }] })
+  const seam = await apply(h.ctx, {})
+  assert.ok(seam && typeof seam.wake === 'function')
+  assert.match(h.log().find((l) => l.event === 'loaded').reason, /identity=auto /)
+  h.dispose()
+})
+
+test('ambiguous rules refuse at once; missing or unmatched rules refuse after the wait', async (t) => {
   const a = run(t, {}, [{ bot: 'qq:1', users: ['o1'] }, { bot: 'qq:2', users: ['o2'] }])
   assert.throws(() => apply(a.ctx, {}), /cannot tell whom to push to: 2 bots match.*set "bot"/)
   const b = run(t, {}, [])
-  assert.throws(() => apply(b.ctx, {}), /no dsh-im bot allows exactly one user/)
+  await assert.rejects(Promise.resolve(apply(b.ctx, {})), /no dsh-im bot allows exactly one user/)
   const c = run(t, {}, [{ bot: 'qq:1', users: ['o1'] }])
-  assert.throws(() => apply(c.ctx, { bot: 'qq:3' }), /no dsh-im bot with a single allowed user matches/)
+  const cid = await waitForIdentity(c.ctx, { bot: 'qq:3' }, 'seed', 120)
+  assert.ok('error' in cid)
+  assert.match(cid.error, /no dsh-im bot with a single allowed user matches/)
   // A host whose im service has no status() yet (older host) behaves like an empty status.
   const d = run(t, {}, [])
   delete (d.ctx.im as any).status
-  assert.throws(() => apply(d.ctx, {}), /no dsh-im bot allows exactly one user/)
+  const did = await waitForIdentity(d.ctx, {}, 'seed', 120)
+  assert.ok('error' in did)
+  assert.match(did.error, /no dsh-im bot allows exactly one user/)
+})
+
+test('reports the latest error when no source ever shows up', async (t) => {
+  const h = run(t, {}, [])
+  h.ctx.im.status = () => ({ sources: [{ bot: 'qq:1', users: ['o1'] }] })
+  const id = await waitForIdentity(h.ctx, { bot: 'qq:2' }, 'seed', 120)
+  assert.ok('error' in id)
+  assert.match(id.error, /no dsh-im bot with a single allowed user matches \(config: bot=qq:2\)/)
 })
 
 test('disabled stays a no-op even without an identity', (t) => {

@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, mkdirSync, openSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { resolveConfig, resolveIdentity, type ImStatusLike, type RawConfig } from './config.ts'
+import { resolveConfig, resolveIdentity, type Identity, type ImStatusLike, type RawConfig } from './config.ts'
 import { cancelInputOf, COMMAND_NAME, commandOfText, followCommand, FOLLOW_USAGE, parseFollowCommand, type FollowCommand } from './command.ts'
 import { cancelFollowJobs, imChatHeader, listFollowJobs, registerFollowTools, startCheckTimer } from './follow.ts'
 import { isQuietText } from './gate.ts'
@@ -70,22 +70,55 @@ async function listAll(schedule: any): Promise<any[]> {
   return out
 }
 
+export type ApplySeam = { wake: (n: number) => void; skipWaits: () => void }
+
+/** Read the host's current admission rules; a host without status() behaves as "none published yet". */
+function readStatus(ctx: ContextLike): ImStatusLike | undefined {
+  try {
+    return ctx.im?.status?.()
+  } catch {
+    return undefined
+  }
+}
+
+/** Sources are published by the connector during its own async start-up, which can finish after this plugin applies. */
+export const IDENTITY_POLL_MS = 50
+export const IDENTITY_WAIT_MS = 3_000
+
+export async function waitForIdentity(ctx: ContextLike, r: RawConfig, firstError: string, waitMs = IDENTITY_WAIT_MS): Promise<Identity | { error: string }> {
+  const until = Date.now() + waitMs
+  let identity: Identity | { error: string } = { error: firstError }
+  while (Date.now() < until) {
+    await new Promise((done) => setTimeout(done, IDENTITY_POLL_MS))
+    identity = resolveIdentity(r, readStatus(ctx))
+    if (!('error' in identity)) return identity
+  }
+  return identity
+}
+
+/** Explicit bot + owner: always resolves on the spot, so the seam is never a promise. */
+export function apply(ctx: ContextLike, raw: RawConfig & { bot: string; ownerOpenId: string }): ApplySeam | undefined
+export function apply(ctx: ContextLike, raw: RawConfig): ApplySeam | undefined | Promise<ApplySeam | undefined>
 /** The host calls this with the plugin's scope. All registration goes through ctx.effect. */
-export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => void; skipWaits: () => void } | undefined {
+export function apply(ctx: ContextLike, raw: RawConfig): ApplySeam | undefined | Promise<ApplySeam | undefined> {
   const r = raw ?? {}
   if (r.enabled === false) return
   // A bundle install starts with an empty config: the bot whose allowlist names exactly one user tells us both values.
   const explicit = typeof r.bot === 'string' && r.bot.trim() !== '' && typeof r.ownerOpenId === 'string' && r.ownerOpenId.trim() !== ''
-  let status: ImStatusLike | undefined
-  if (!explicit) {
-    try {
-      status = ctx.im?.status?.()
-    } catch {
-      status = undefined
-    }
+  const identity = resolveIdentity(r, explicit ? undefined : readStatus(ctx))
+  if ('error' in identity) {
+    // Two bots or two users match: more sources cannot make that unambiguous, so fail now.
+    // "no ..." only means the connector has not published its rules yet; give it a moment.
+    if (explicit || !identity.error.startsWith('no dsh-im bot')) throw new Error(`im-push: cannot tell whom to push to: ${identity.error}`)
+    return waitForIdentity(ctx, r, identity.error).then((late) => {
+      if ('error' in late) throw new Error(`im-push: cannot tell whom to push to: ${late.error}`)
+      return boot(ctx, r, late)
+    })
   }
-  const identity = resolveIdentity(r, status)
-  if ('error' in identity) throw new Error(`im-push: cannot tell whom to push to: ${identity.error}`)
+  return boot(ctx, r, identity)
+}
+
+function boot(ctx: ContextLike, r: RawConfig, identity: Identity): ApplySeam | undefined {
   const config = resolveConfig({ ...r, bot: identity.bot, ownerOpenId: identity.ownerOpenId })
   if (!config.enabled) return
   const statePath = stateFile()
