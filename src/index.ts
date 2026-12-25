@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, mkdirSync, openSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { resolveConfig, type RawConfig } from './config.ts'
+import { resolveConfig, resolveIdentity, type ImStatusLike, type RawConfig } from './config.ts'
 import { cancelInputOf, COMMAND_NAME, commandOfText, followCommand, FOLLOW_USAGE, parseFollowCommand, type FollowCommand } from './command.ts'
 import { cancelFollowJobs, imChatHeader, listFollowJobs, registerFollowTools, startCheckTimer } from './follow.ts'
 import { isQuietText } from './gate.ts'
@@ -24,6 +24,8 @@ export interface ContextLike {
   im?: {
     send(chat: string, content: unknown, options?: { operationId?: string; quote?: string }): Promise<any>
     chat(key: string): unknown
+    /** Optional: hosts that expose it let the plugin learn the owner from the bot's allowlist. */
+    status?(): ImStatusLike
   }
   get(name: string): any
   tools?: { register(tool: unknown): unknown }
@@ -70,7 +72,21 @@ async function listAll(schedule: any): Promise<any[]> {
 
 /** The host calls this with the plugin's scope. All registration goes through ctx.effect. */
 export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => void; skipWaits: () => void } | undefined {
-  const config = resolveConfig(raw)
+  const r = raw ?? {}
+  if (r.enabled === false) return
+  // A bundle install starts with an empty config: the bot whose allowlist names exactly one user tells us both values.
+  const explicit = typeof r.bot === 'string' && r.bot.trim() !== '' && typeof r.ownerOpenId === 'string' && r.ownerOpenId.trim() !== ''
+  let status: ImStatusLike | undefined
+  if (!explicit) {
+    try {
+      status = ctx.im?.status?.()
+    } catch {
+      status = undefined
+    }
+  }
+  const identity = resolveIdentity(r, status)
+  if ('error' in identity) throw new Error(`im-push: cannot tell whom to push to: ${identity.error}`)
+  const config = resolveConfig({ ...r, bot: identity.bot, ownerOpenId: identity.ownerOpenId })
   if (!config.enabled) return
   const statePath = stateFile()
   const logPath = logFile()
@@ -910,7 +926,7 @@ export function apply(ctx: ContextLike, raw: RawConfig): { wake: (n: number) => 
   emit({
     ts: now(),
     event: 'loaded',
-    reason: `preset=${config.preset} bound=${state.boundTo === key} held=${state.held.length} circuit=${state.circuitOpenAt === undefined ? 'closed' : 'open'} pausedBudget=${state.paused.budget.length} pausedCircuit=${state.paused.circuit.length} day=${state.day.date}`,
+    reason: `preset=${config.preset} identity=${identity.auto ? 'auto' : 'config'} bound=${state.boundTo === key} held=${state.held.length} circuit=${state.circuitOpenAt === undefined ? 'closed' : 'open'} pausedBudget=${state.paused.budget.length} pausedCircuit=${state.paused.circuit.length} day=${state.day.date}`,
   })
   /** Test seam: owes job n a wake, so its next turn is handled as the wake-up turn. */
   return {

@@ -4,7 +4,27 @@
 
 为什么不是别的做法：无模型定时推送与 launchd + curl 等价，还多一个「宿主活着」的依赖，所以放弃；这里只做「有判断的推送」，判断由会话里的模型做，门控全部在代码里，不花 token。
 
-## 怎么跑
+## 安装（bundle）
+
+需要 DSH 0.3.0-rc.4 或更新（自带 `@deepseek-ai/dsh-im-bundle` 与 `dsh-schedule`），并且已经在「机器人」页建好一个 dsh-im 机器人（QQ 或飞书），白名单里只有你自己。
+
+1. 把本包装进 profile：`dsh plugin --profile web add dsh-im-push`（本地 tgz 就传路径，或在插件管理器里安装这个包）。新装的包带 `dsh.bundle`，DSH 会把它记为 bundle 并自动叠加它带的 `cordis.patch.yml`；不用手写任何行。
+2. bundle 带入三行：`preset-im-push`（推送会话的预设）、`preset-im-push-task`（跟进任务的判断预设）和 `im-push` 插件行（`inject: [im, schedule, tools]`）。
+3. 空配置即可用：`preset` 默认 `im-push`；`bot` 与 `ownerOpenId` 留空时，插件从 dsh-im 的准入规则里找 `users` 恰好一个人的机器人，唯一命中就采用（日志 `loaded` 行带 `identity=auto`）。有多个候选、或有机器人没设单人白名单时它会拒绝加载并说清该填什么，不替你猜。
+4. 装完对机器人发一句「盯着 <仓库> 的 main，有新提交告诉我」。要看是否加载，`tail -1 ~/.dsh/logs/im-push.jsonl` 的 `loaded` 行应含 `identity=auto`（或 `identity=config`）。
+
+要固定身份、改阈值，在 profile 的 `cordis.patch.yml` 里按行 id 覆盖（`config` 整块替换）：
+
+```yaml
+- id: im-push
+  config:
+    bot: qq:<appId>             # dsh-im 的 bot id：<platform>:<appId>，不是 im_connector.json 里的 bot-… 存储 id
+    ownerOpenId: XXXX
+    quietHours: "22:00-08:00"
+    dailyLimit: 12
+```
+
+## 手动装配（不用 bundle 时）
 
 1. 声明两个预设：`im-push` 给推送会话，`im-push-task` 给跟进任务的判断会话。各自只挂需要的插件（例子：只挂 time-context，模型只回一句话）：
 
@@ -18,7 +38,7 @@
         name: '@deepseek-ai/dsh-time-context'
 ```
 
-2. 装插件（`npm pack` 会先 `tsc` 编译到 `lib/`；宿主不能加载 `node_modules` 里的 `.ts`），配置三项必填，第四项可选：
+2. 装插件（`npm pack` 会先 `tsc` 编译到 `lib/`；宿主不能加载 `node_modules` 里的 `.ts`）。`bot` 与 `ownerOpenId` 必填（bundle 自动解析见上），`preset` 默认 `im-push`，`taskPreset` 默认 `im-push-task`：
 
 ```yaml
 - id: im-push
@@ -27,7 +47,7 @@
   config:
     bot: qq:<appId>             # dsh-im 的 bot id：<platform>:<appId>，不是 im_connector.json 里的 bot-… 存储 id
     ownerOpenId: XXXX          # 该 bot 的 owner openid（~/.dsh/storages/im_connector.json → bots.<id>.owner）
-    preset: im-push            # 只推这个预设的会话
+    preset: im-push            # 只推这个预设的会话；默认就是 bundle 自带的 im-push
     taskPreset: im-push-task   # 跟进任务的判断会话用这个预设，默认 im-push-task；宿主不认识它时记 task-preset-missing 并改用 preset
 ```
 

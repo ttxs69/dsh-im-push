@@ -29,3 +29,6 @@
 - [ ] r9 M7（旧有）：额度用尽通知总是进 hold（src/gate.ts:65、src/index.ts:572，nextReleaseAt src/gate.ts:96，exhaustedTold src/index.ts:560），只能拼进 digest 晚到。
 - [ ] r9 M8（旧有）：额度提示早一条（src/index.ts:505 `state.day.count + 1 >= config.dailyLimit`，deliver 在 await 之前就加 src/deliver.ts:85）；改成 `state.day.count >= config.dailyLimit`。
 - [ ] owner 开的 turn 也花共用的 turn 预算（maxTurnsPerDay 12，src/index.ts:625-626）：一天 13 个 owner turn 会让检查停到零点；要不要分开算，单独决定。
+- [ ] bundle 干净宿主验证：隔离 DSH_HOME → dsh plugin --profile web add <0.5.0 tgz> → 看 --dump-config 是否由 bundle 带出三行；无 source 时 apply 报错文案；放一个单人 source 后 loaded identity=auto。前置风险：ctx.im.status().sources 在 apply 时是否已经有 connector 的 source（connector 在 [Service.init] 里 provide）。
+- [ ] 生产升级到 0.5.0 前先删 profile cordis.patch.yml 里手写的 preset-im-push / preset-im-push-task / im-push 三行，否则与 bundle 的三行重复 id。
+- [ ] 发布路径未定：npm whoami 401 不能 npm publish；gh 登录 ttxs69。要不要公开到 GitHub 或换 npm token 等用户定。

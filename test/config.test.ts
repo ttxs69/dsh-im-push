@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { resolveConfig } from '../src/config.ts'
+import { resolveConfig, resolveIdentity } from '../src/config.ts'
 
 test('required keys fail loud', () => {
   assert.throws(() => resolveConfig(undefined), /"bot" is required/)
   assert.throws(() => resolveConfig({ bot: 'stub:1' }), /"ownerOpenId" is required/)
-  assert.throws(() => resolveConfig({ bot: 'stub:1', ownerOpenId: 'o' }), /"preset" is required/)
+  // preset is optional: it defaults to the bundled preset.
+  assert.equal(resolveConfig({ bot: 'stub:1', ownerOpenId: 'o' }).preset, 'im-push')
+  assert.throws(() => resolveConfig({ bot: 'stub:1', ownerOpenId: 'o', preset: '  ' }), /"preset" must not be blank/)
   assert.throws(() => resolveConfig({ bot: 'stub:1', ownerOpenId: ' ', preset: 'p' }), /"ownerOpenId" is required/)
 })
 
@@ -27,4 +29,40 @@ test('defaults and validation', () => {
   assert.throws(() => resolveConfig({ bot: 'stub:1', ownerOpenId: 'o', preset: 'p', timeZone: 'Mars/Olympus' }), /timeZone/)
   assert.throws(() => resolveConfig({ bot: 'stub:1', ownerOpenId: 'o', preset: 'p', dailyLimit: 0 }), /dailyLimit/)
   assert.throws(() => resolveConfig({ bot: 'stub:1', ownerOpenId: 'o', preset: 'p', maxChars: 10 }), /maxChars/)
+})
+
+test('identity: explicit values win and status is not consulted', () => {
+  const id = resolveIdentity({ bot: 'qq:1', ownerOpenId: 'o1' }, { sources: [{ bot: 'qq:1', users: ['o1', 'o2'] }] })
+  assert.deepEqual(id, { bot: 'qq:1', ownerOpenId: 'o1', auto: false })
+})
+
+test('identity: the only single-user source supplies bot and owner', () => {
+  const status = { sources: [{ bot: 'qq:1', users: ['o1', 'o2'] }, { bot: 'qq:2', users: [] }, { bot: 'lark:3', users: ['ok3'] }] }
+  assert.deepEqual(resolveIdentity({}, status), { bot: 'lark:3', ownerOpenId: 'ok3', auto: true })
+  assert.deepEqual(resolveIdentity({ bot: 'lark:3' }, status), { bot: 'lark:3', ownerOpenId: 'ok3', auto: true })
+  assert.deepEqual(resolveIdentity({ ownerOpenId: 'ok3' }, status), { bot: 'lark:3', ownerOpenId: 'ok3', auto: true })
+  assert.deepEqual(resolveIdentity(undefined, status), { bot: 'lark:3', ownerOpenId: 'ok3', auto: true })
+})
+
+test('identity: ambiguity is an error, never a guess', () => {
+  const many = { sources: [{ bot: 'qq:1', users: ['o1'] }, { bot: 'qq:2', users: ['o2'] }] }
+  const r1 = resolveIdentity({}, many) as { error: string }
+  assert.match(r1.error, /2 bots match/)
+  assert.match(r1.error, /set "bot"/)
+  const r2 = resolveIdentity({ bot: 'qq:1' }, many)
+  assert.deepEqual(r2, { bot: 'qq:1', ownerOpenId: 'o1', auto: true })
+  const r3 = resolveIdentity({ bot: 'qq:3' }, many) as { error: string }
+  assert.match(r3.error, /no dsh-im bot with a single allowed user matches \(config: bot=qq:3\)/)
+  const both = { sources: [{ bot: 'qq:1', users: ['o1'] }, { bot: 'qq:1', users: ['o2'] }] }
+  const r4 = resolveIdentity({}, both) as { error: string }
+  assert.match(r4.error, /2 users match for that bot/)
+  assert.match(r4.error, /set "ownerOpenId"/)
+  for (const status of [undefined, {}, { sources: [] }, { sources: [{ bot: 'qq:1', users: [] }, { bot: 'qq:2' }] }]) {
+    const r = resolveIdentity({}, status as any) as { error: string }
+    assert.match(r.error, /no dsh-im bot allows exactly one user/)
+  }
+  const inconsistent = resolveIdentity({ ownerOpenId: 'o9' }, many) as { error: string }
+  assert.match(inconsistent.error, /no dsh-im bot with a single allowed user matches \(config: ownerOpenId set\)/)
+  // Both values given is a deliberate choice and is used verbatim, allowlist or not.
+  assert.deepEqual(resolveIdentity({ bot: 'qq:1', ownerOpenId: 'o9' }, many), { bot: 'qq:1', ownerOpenId: 'o9', auto: false })
 })

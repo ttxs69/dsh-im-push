@@ -1,0 +1,43 @@
+# dsh-im-push as a bundle: two agent presets plus the plugin row.
+# A profile's cordis.patch.yml may override any field by row id (config is replaced whole).
+- insert:
+    - id: preset-im-push
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: im-push
+        order: 3
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow:
+                [
+                  follow_create,
+                  follow_list,
+                  follow_cancel,
+                  follow_report,
+                  im_send,
+                  im_reply,
+                  im_send_file,
+                  im_history,
+                  im_read,
+                ]
+    - id: preset-im-push-task
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: im-push-task
+        order: 3
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow: [ follow_report ]
+          - id: task-preset
+            name: 'dsh-im-push/task-preset'
+    - id: im-push
+      name: dsh-im-push
+      inject: [ im, schedule, tools ]
